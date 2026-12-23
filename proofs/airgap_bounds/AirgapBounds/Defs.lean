@@ -216,4 +216,229 @@ def cyclicGrade3 (t : Nat) : ParityGrade :=
   | 1 => (false, true)
   | _ => (true, true)
 
+/-! ### `AIRGAP_2.0` (`DPW-Tree`) Scale-Continuous `64x64` Super-Cell & `Q12` Definitions -/
+
+/-- Exact finite integer range sum `sum_{k = 0}^{n - 1} g(k)`. -/
+def sumRange : Nat → (Nat → Int) → Int
+  | 0, _ => 0
+  | n + 1, g => sumRange n g + g n
+
+/-- Exact finite integer sum over `Fin n`. -/
+def sumFin {n : Nat} (f : Fin n → Int) : Int :=
+  sumRange n (fun k => if h : k < n then f ⟨k, h⟩ else 0)
+
+/-- 2D `64x64` super-cell integer field (`Z^{64x64} ~= Z^{4096}`, zero floats). -/
+abbrev Cell64 := Fin 64 → Fin 64 → Int
+
+/-- Spatially constant DC `64x64` super-cell. -/
+def cellConst64 (c : Int) : Cell64 :=
+  fun _ _ => c
+
+/-- Unit DC `64x64` super-cell (`1` everywhere). -/
+def cellOne64 : Cell64 :=
+  cellConst64 1
+
+/-- 1D center-reflection index involution `k |-> 63 - k` on `Fin 64`. -/
+def rev64 (k : Fin 64) : Fin 64 :=
+  ⟨63 - k.val, by omega⟩
+
+/-- 2D horizontal center-reflection `(R_x f)(x, y) = f(63 - x, y)` on `Cell64`. -/
+def reflectX64 (f : Cell64) : Cell64 :=
+  fun x y => f (rev64 x) y
+
+/-- 2D vertical center-reflection `(R_y f)(x, y) = f(x, 63 - y)` on `Cell64`. -/
+def reflectY64 (f : Cell64) : Cell64 :=
+  fun x y => f x (rev64 y)
+
+/-- `F_2^2` Klein-four reflection-parity eigenspace `V_a` on `Cell64`. -/
+def inParitySubspace64 (a : ParityGrade) (f : Cell64) : Prop :=
+  (∀ x y : Fin 64, reflectX64 f x y = paritySign a.1 * f x y) ∧
+  (∀ x y : Fin 64, reflectY64 f x y = paritySign a.2 * f x y)
+
+/-- Horizontal-only reflection-parity predicate `R_x f = paritySign(p_x) * f` on `Cell64`. -/
+def hasHorizParity64 (px : Bool) (f : Cell64) : Prop :=
+  ∀ x y : Fin 64, reflectX64 f x y = paritySign px * f x y
+
+/-- Exact 2D Frobenius inner product on `Z^{64x64}` (`Z^{4096}`). -/
+def inner64 (f g : Cell64) : Int :=
+  sumFin (fun x : Fin 64 => sumFin (fun y : Fin 64 => f x y * g x y))
+
+/-- Rolling-shutter row-weighted 2D inner product `sum_{x, y} alpha(y) * f(x, y) * g(x, y)`. -/
+def rowWeightedInner64 (alpha : Fin 64 → Int) (f g : Cell64) : Int :=
+  sumFin (fun x : Fin 64 => sumFin (fun y : Fin 64 => alpha y * f x y * g x y))
+
+/-- `Q12` full-scale rail (`4096` represents `1.0` in centered `[-1, +1]` or `[0, 1]` coordinates). -/
+def q12Scale : Int := 4096
+
+/-- Master `V_{0,0}` even-headroom envelope predicate in `Q12`:
+    `phi(-u) = phi(u)` for all `u`, and `0 <= phi(u) <= 4096 - |u|` on `[-4096, +4096]`. -/
+def IsEvenHeadroomQ12 (phi : Int → Int) : Prop :=
+  (∀ u : Int, phi (-u) = phi u) ∧
+  (∀ u : Int, (u.natAbs : Int) ≤ 4096 → 0 ≤ phi u ∧ phi u ≤ 4096 - (u.natAbs : Int))
+
+/-- Carbon maximal piecewise-linear `V_{0,0}` headroom envelope `Phi_lin(u) = max(0, 4096 - |u|)`. -/
+def phiLinearQ12 (u : Int) : Int :=
+  if (u.natAbs : Int) ≤ 4096 then 4096 - (u.natAbs : Int) else 0
+
+/-- Astra smooth concave quadratic `V_{0,0}` envelope `Phi_quad(g, u) = tdiv(2 * g * (4096^2 - u^2), 4096^2)`. -/
+def phiConcaveQ12 (g u : Int) : Int :=
+  if (u.natAbs : Int) ≤ 4096 then
+    Int.tdiv (2 * g * (4096 * 4096 - u * u)) (4096 * 4096)
+  else
+    0
+
+/-- Denominator-free `Q24`-scaled `V_{0,0}` headroom update `4096 * C + phi(C) * F`. -/
+def dpwStepScaledQ12 (phi : Int → Int) (c f : Cell64) : Cell64 :=
+  fun x y => 4096 * c x y + phi (c x y) * f x y
+
+/-- Symmetric-truncating (`Int.tdiv`, matching C++20 `/ 4096`) `Q12` headroom update `C + tdiv(phi(C) * F, 4096)`. -/
+def dpwStepTdivQ12 (phi : Int → Int) (c f : Cell64) : Cell64 :=
+  fun x y => c x y + Int.tdiv (phi (c x y) * f x y) 4096
+
+/-- Rectangular sub-block pixel sum on `Cell64` over `[x0, x0 + w) x [y0, y0 + h)`. -/
+def blockSum64 (x0 y0 w h : Nat) (f : Cell64) : Int :=
+  sumRange w (fun dx =>
+    sumRange h (fun dy =>
+      if hx : x0 + dx < 64 then
+        if hy : y0 + dy < 64 then f ⟨x0 + dx, hx⟩ ⟨y0 + dy, hy⟩ else 0
+      else 0))
+
+/-- Astra `[0, 4096]` (`[0, 1]`) concave child-mean split step `tdiv(4 * g * m * (4096 - m), 4096^2)`. -/
+def concaveSplitDeltaQ12 (g m : Int) : Int :=
+  Int.tdiv (4 * g * m * (4096 - m)) (4096 * 4096)
+
+/-- Single inner `gamma_c`-tube concave split step `c + e * tdiv(2 * g * (gamma^2 - c^2), 4096 * gamma)`. -/
+def tubeSplitStepQ12 (gamma g e c : Int) : Int :=
+  c + e * Int.tdiv (2 * g * (gamma * gamma - c * c)) (4096 * gamma)
+
+/-- Arbitrary-depth recursive `gamma_c`-tube coarse split cascade (`steps` = list of `(g_l, e_l)`). -/
+def tubeCascadeQ12 (gamma : Int) : List (Int × Int) → Int → Int
+  | [], c => c
+  | (g, e) :: rest, c => tubeCascadeQ12 gamma rest (tubeSplitStepQ12 gamma g e c)
+
+/-- The 3 local `DPW-Tree` basis branches on each dyadic `2p x 2p` square (`2` Even + `1` Odd). -/
+inductive DpwBranch where
+  | evenTop
+  | evenBot
+  | oddVert
+deriving DecidableEq, Repr
+
+/-- Mode address `(level l in 0..5, square (bx, byIdx), branch)` in the `4,095`-DoF `DPW-Tree`. -/
+structure DpwModeIdx where
+  level  : Fin 6
+  bx     : Nat
+  byIdx  : Nat
+  branch : DpwBranch
+deriving DecidableEq, Repr
+
+/-- Half-square quadrant pitch `p = 32 >> l in {32, 16, 8, 4, 2, 1}` at tree level `l`. -/
+def dpwHalfPitch (l : Fin 6) : Nat :=
+  32 >>> l.val
+
+/-- Number of `2p x 2p` squares along each axis `2^l in {1, 2, 4, 8, 16, 32}` at level `l`. -/
+def dpwGridDim (l : Fin 6) : Nat :=
+  1 <<< l.val
+
+/-- Total number of `2p x 2p` dyadic squares across all 6 levels (`1 + 4 + 16 + 64 + 256 + 1024 = 1365`). -/
+def totalDpwSquares : Nat :=
+  (dpwGridDim ⟨0, by decide⟩) * (dpwGridDim ⟨0, by decide⟩) +
+  (dpwGridDim ⟨1, by decide⟩) * (dpwGridDim ⟨1, by decide⟩) +
+  (dpwGridDim ⟨2, by decide⟩) * (dpwGridDim ⟨2, by decide⟩) +
+  (dpwGridDim ⟨3, by decide⟩) * (dpwGridDim ⟨3, by decide⟩) +
+  (dpwGridDim ⟨4, by decide⟩) * (dpwGridDim ⟨4, by decide⟩) +
+  (dpwGridDim ⟨5, by decide⟩) * (dpwGridDim ⟨5, by decide⟩)
+
+/-- Validity predicate `0 <= bx, byIdx < 2^l` for a `DPW-Tree` mode address. -/
+def validDpwMode (m : DpwModeIdx) : Prop :=
+  m.bx < dpwGridDim m.level ∧ m.byIdx < dpwGridDim m.level
+
+/-- Realization of `DPW-Tree` Haar-parity basis mode `m` on `Cell64`. -/
+def dpwMode64 (m : DpwModeIdx) : Cell64 :=
+  let p := dpwHalfPitch m.level
+  let x0 := 2 * p * m.bx
+  let y0 := 2 * p * m.byIdx
+  fun x y =>
+    if x0 ≤ x.val && x.val < x0 + 2 * p && y0 ≤ y.val && y.val < y0 + 2 * p then
+      let rightHalf := x0 + p ≤ x.val
+      let botHalf   := y0 + p ≤ y.val
+      match m.branch with
+      | .evenTop => if !botHalf then (if rightHalf then -1 else 1) else 0
+      | .evenBot => if botHalf  then (if rightHalf then -1 else 1) else 0
+      | .oddVert => if botHalf  then -1 else 1
+    else
+      0
+
+/-- Norm value `2 * p^2` for Even-Top/Bot and `4 * p^2` for Odd-Vert. -/
+def dpwModeNormSq (m : DpwModeIdx) : Int :=
+  let p : Int := (dpwHalfPitch m.level : Int)
+  match m.branch with
+  | .evenTop => 2 * p * p
+  | .evenBot => 2 * p * p
+  | .oddVert => 4 * p * p
+
+/-- `80 x 64` border metadata bit cell (`Z^{80x64}`) for Klein-parity `(t_even, t_odd)` sync. -/
+abbrev HeaderCell := Fin 80 → Fin 64 → Int
+
+/-- Antipolar bit sign (`true |-> +1`, `false |-> -1`). -/
+def bitSign (b : Bool) : Int :=
+  if b then 1 else -1
+
+/-- Even-refresh (`2t`) horizontal-split border bit cell (`+amp * bitSign(be)` on `lx < 40`, negated on `lx >= 40`). -/
+def encodeHeaderEvenBit (amp : Int) (be : Bool) : HeaderCell :=
+  fun x _ => if x.val < 40 then amp * bitSign be else -(amp * bitSign be)
+
+/-- Odd-refresh (`2t + 1`) vertical-split border bit cell (`+amp * bitSign(bo)` on `y < 32`, negated on `y >= 32`). -/
+def encodeHeaderOddBit (amp : Int) (bo : Bool) : HeaderCell :=
+  fun _ y => if y.val < 32 then amp * bitSign bo else -(amp * bitSign bo)
+
+/-- Blended border observation `w0 * f0 + w1 * f1 + dc`. -/
+def blendHeaderCell (w0 : Int) (f0 : HeaderCell) (w1 : Int) (f1 : HeaderCell) (dc : Int) : HeaderCell :=
+  fun x y => w0 * f0 x y + w1 * f1 x y + dc
+
+/-- Horizontal half-difference demodulator on an `80 x 64` Klein-parity header cell. -/
+def demodHeaderEven (f : HeaderCell) : Int :=
+  sumFin (fun x : Fin 80 =>
+    sumFin (fun y : Fin 64 =>
+      if x.val < 40 then f x y else -(f x y)))
+
+/-- Vertical half-difference demodulator on an `80 x 64` Klein-parity header cell. -/
+def demodHeaderOdd (f : HeaderCell) : Int :=
+  sumFin (fun x : Fin 80 =>
+    sumFin (fun y : Fin 64 =>
+      if y.val < 32 then f x y else -(f x y)))
+
+
+/-- Slow-LCD pair-exposure observation `cA * aCurr + cB * bCurr + cP * bPrev + gDc` on `Cell64`,
+    modeling persistence `cP` of prior Odd refresh `bPrev in V_{0,1}` across `A_t -> B_t`. -/
+def lcdGhostPairObs64 (cA : Int) (aCurr : Cell64) (cB : Int) (bCurr : Cell64)
+    (cP : Int) (bPrev : Cell64) (gDc : Cell64) : Cell64 :=
+  fun x y => cA * aCurr x y + cB * bCurr x y + cP * bPrev x y + gDc x y
+
+/-- 1-tap temporal decision-feedback equalizer (DFE) correlator subtracting `cP * inner64 v bPrev`
+    from raw `V_{0,1}` correlation `inner64 v yObs`. -/
+def lcdGhostDfeDemod64 (v yObs bPrev : Cell64) (cP : Int) : Int :=
+  inner64 v yObs - cP * inner64 v bPrev
+
+/-- Strictly increasing 5-patch radiometric stair knot vector `(v0 < v1 < v2 < v3 < v4)`. -/
+structure Pwl5Knots where
+  v0 : Int
+  v1 : Int
+  v2 : Int
+  v3 : Int
+  v4 : Int
+
+/-- Strict monotonicity predicate `v0 < v1 < v2 < v3 < v4` for measured static calibration patches. -/
+def validPwl5Knots (k : Pwl5Knots) : Prop :=
+  k.v0 < k.v1 ∧ k.v1 < k.v2 ∧ k.v2 < k.v3 ∧ k.v3 < k.v4
+
+/-- Zero-parameter 5-knot piecewise-linear inverse LUT mapping measured sensor intensity `z`
+    into `[0, 4096]` (`Q12` `{0, 1024, 2048, 3072, 4096}` at `{v0, v1, v2, v3, v4}`). -/
+def pwl5InvQ12 (k : Pwl5Knots) (z : Int) : Int :=
+  if z ≤ k.v0 then 0
+  else if z ≤ k.v1 then (1024 * (z - k.v0)) / (k.v1 - k.v0)
+  else if z ≤ k.v2 then 1024 + (1024 * (z - k.v1)) / (k.v2 - k.v1)
+  else if z ≤ k.v3 then 2048 + (1024 * (z - k.v2)) / (k.v3 - k.v2)
+  else if z ≤ k.v4 then 3072 + (1024 * (z - k.v3)) / (k.v4 - k.v3)
+  else 4096
+
 end AirgapBounds

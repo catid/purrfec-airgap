@@ -1,5 +1,5 @@
 /*
- * purrfec-airgap (AIRGAP_1.0 v1.1.0) — Zero-Dependency Offline Browser Multi-Grid & Duplex App
+ * purrfec-airgap (AIRGAP_1.0 v2.0.0) — Zero-Dependency Offline Browser Multi-Grid & Duplex App
  * Copyright (c) 2026 Christopher A. Taylor.  All rights reserved.
  * SPDX-License-Identifier: BSD-3-Clause
  */
@@ -16,7 +16,7 @@ import {
   loadAirgapWasm,
 } from "../bindings/wasm/airgap.mjs";
 
-const PRESET_NAMES = ["Safe (K=3)", "Balanced (K=2)", "Turbo (K=2)", "Naive"];
+const PRESET_NAMES = ["Safe (K=3)", "Balanced (K=2)", "Turbo (K=2)", "Naive", "Continuous (60 Hz DPW-Tree)"];
 const GRID_NAMES = {
   0: "Auto",
   1: "Coarse 69×40 (24px)",
@@ -48,7 +48,7 @@ let txStartMs = 0;
 let txImageData = null;
 let txRgbaView = null;
 let txActiveGrid = AirgapGrid.DENSE_208X120;
-let txActivePreset = AirgapPreset.BALANCED;
+let txActivePreset = AirgapPreset.CONTINUOUS;
 
 let txBeaconStream = null;
 let txBeaconEnabled = false;
@@ -104,6 +104,7 @@ async function initWasm() {
   el("loopbackBtn").disabled = false;
   el("rxResetBtn").disabled = false;
   el("txBeaconCamBtn").disabled = false;
+  syncGridSelectState();
 }
 
 function ensureReceiver(maxW = 1920, maxH = 1200) {
@@ -118,8 +119,17 @@ function ensureReceiver(maxW = 1920, maxH = 1200) {
   });
 }
 
+function syncGridSelectState() {
+  const isCont = (Number(el("presetSelect").value) >>> 0) === AirgapPreset.CONTINUOUS;
+  el("gridSelect").disabled = isCont;
+}
+
 function updateTxModeHud() {
   if (!airgapMod) return;
+  if (txActivePreset === AirgapPreset.CONTINUOUS) {
+    el("txModeInfo").textContent = "64×64 DPW-Tree (6 Octaves · 4,095 DoF) · Continuous";
+    return;
+  }
   const ginfo = airgapMod.gridInfo(txActiveGrid);
   el("txModeInfo").textContent =
     `${GRID_NAMES[txActiveGrid]} · ${PRESET_NAMES[txActivePreset]} (${ginfo.stripCount} strips)`;
@@ -216,8 +226,9 @@ function txLoop(nowMs) {
 
     if ((txFrameSeq & 7) === 0) {
       const pinfo = airgapMod.presetInfo(txActivePreset);
-      const ginfo = airgapMod.gridInfo(txActiveGrid);
-      const frameBytes = pinfo.stripPayloadBytes * ginfo.stripCount;
+      const frameBytes = txActivePreset === AirgapPreset.CONTINUOUS
+        ? pinfo.framePayloadBytes
+        : pinfo.stripPayloadBytes * airgapMod.gridInfo(txActiveGrid).stripCount;
       const elapsedS = Math.max(0.001, (nowMs - txStartMs) / 1000);
       const mbps = (txFrameSeq * frameBytes) / (elapsedS * 1e6);
       el("txFrameSeq").textContent = String(txFrameSeq);
@@ -252,10 +263,11 @@ function updateReceiverHud(st, frameW, frameH) {
     : 0;
   el("rxProgress").value = permille;
   el("rxGeom").textContent = `${st.anchorsDetected} / 4 · ${st.saddlesTracked} saddles`;
-  el("rxPresetK1").textContent =
-    `${GRID_NAMES[st.detectedGrid] || "?"} · ${PRESET_NAMES[st.detectedPreset] || "?"} (k1=${st.estimatedRadialK1.toFixed(2)})`;
-  el("rxScaleHud").textContent = st.anchorsDetected >= 3
-    ? `${st.measuredPxPerCell.toFixed(1)} px/cell → ${GRID_NAMES[st.recommendedGrid] || "?"}`
+  el("rxPresetK1").textContent = st.detectedPreset === AirgapPreset.CONTINUOUS
+    ? `64×64 DPW-Tree · Continuous (k1=${st.estimatedRadialK1.toFixed(2)})`
+    : `${GRID_NAMES[st.detectedGrid] || "?"} · ${PRESET_NAMES[st.detectedPreset] || "?"} (k1=${st.estimatedRadialK1.toFixed(2)})`;
+  el("rxScaleHud").textContent = (st.anchorsDetected >= 3 || st.measuredPxPerCell > 4.0)
+    ? `${st.measuredPxPerCell.toFixed(1)} px/tile → ${GRID_NAMES[st.recommendedGrid] || "?"}`
     : "Searching…";
   el("rxStripsHud").textContent =
     `${st.stripsDecodedThisFrame} dec / ${st.stripsMrcCombinedThisFrame} mrc / ${st.stripsDfgcApplied} dfgc`;
@@ -271,7 +283,7 @@ function updateReceiverHud(st, frameW, frameH) {
   }
   const octx = ov.getContext("2d");
   octx.clearRect(0, 0, frameW, frameH);
-  if (st.anchorsDetected >= 3) {
+  if (st.anchorsDetected >= 3 || st.measuredPxPerCell > 4.0) {
     octx.strokeStyle = st.status === AirgapStatus.COMPLETE ? "#22c55e" : "#38bdf8";
     octx.lineWidth = 4;
     octx.beginPath();
@@ -346,6 +358,7 @@ el("demoFileBtn").addEventListener("click", () => {
 });
 
 el("presetSelect").addEventListener("change", () => {
+  syncGridSelectState();
   if (currentPayload) loadPayloadBytes(currentPayload, currentFilename);
 });
 

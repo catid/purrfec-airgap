@@ -142,4 +142,139 @@ def stmt_04_three_phase_cyclic_exposure_ghost_separation : Prop :=
         (cellAdd (h (cellLinComb3 beta fPrev (scale - alpha - beta) fCurr alpha fNext)) gDc) =
       alpha * inner2D vNext (h fNext)))
 
+
+/-- Ledger `05`: Master `V_{0,0}` Even-Envelope Headroom & Klein-Parity Closure Theorem (`Q12`). -/
+def stmt_05_even_envelope_v00_klein_parity_closure : Prop :=
+  IsEvenHeadroomQ12 phiLinearQ12 ∧
+  (∀ g : Int, 0 ≤ g → g ≤ 1024 →
+    IsEvenHeadroomQ12 (phiConcaveQ12 g) ∧ (∀ u : Int, phiConcaveQ12 g u ≤ phiLinearQ12 u)) ∧
+  (∀ (phi : Int → Int), IsEvenHeadroomQ12 phi →
+    (∀ (c f : Cell64) (x y : Fin 64),
+      ((c x y).natAbs : Int) ≤ 4096 → ((f x y).natAbs : Int) ≤ 4096 →
+      (((dpwStepTdivQ12 phi c f x y).natAbs : Int) ≤ 4096 ∧
+       ((dpwStepScaledQ12 phi c f x y).natAbs : Int) ≤ 4096 * 4096)) ∧
+    (∀ (a : ParityGrade) (c : Cell64),
+      inParitySubspace64 a c →
+      inParitySubspace64 (false, false) (fun x y => phi (c x y))) ∧
+    (∀ (a : ParityGrade) (c f : Cell64),
+      inParitySubspace64 a c → inParitySubspace64 a f →
+      inParitySubspace64 a (dpwStepTdivQ12 phi c f) ∧
+      inParitySubspace64 a (dpwStepScaledQ12 phi c f)) ∧
+    (∀ (a b : ParityGrade) (c f g : Cell64),
+      a ≠ b → inParitySubspace64 a c → inParitySubspace64 a f → inParitySubspace64 b g →
+      inner64 (dpwStepTdivQ12 phi c f) g = 0 ∧
+      inner64 (dpwStepScaledQ12 phi c f) g = 0) ∧
+    (∀ (x0 y0 w h : Nat) (c0 : Int) (c f : Cell64),
+      (∀ x y : Fin 64, x0 ≤ x.val → x.val < x0 + w → y0 ≤ y.val → y.val < y0 + h → c x y = c0) →
+      x0 + w ≤ 64 → y0 + h ≤ 64 →
+      blockSum64 x0 y0 w h f = 0 →
+      blockSum64 x0 y0 w h (dpwStepScaledQ12 phi c f) = (w : Int) * (h : Int) * (4096 * c0)) ∧
+    (∀ (c0 e : Int),
+      0 < phi c0 → (e = 1 ∨ e = -1) →
+      let diff := (c0 + e * phi c0) - (c0 - e * phi c0)
+      diff = 2 * e * phi c0 ∧ (0 < diff ↔ e = 1)))
+
+/-- Ledger `06`: Astra `[0, 4096]` Concave Child-Mean Split Rail Safety & Quadratic Energy Bound. -/
+def stmt_06_astra_concave_split_q12_bounds_and_variance : Prop :=
+  ∀ (m g : Int),
+    0 ≤ m → m ≤ 4096 → 0 ≤ g → g ≤ 1024 →
+    let d := concaveSplitDeltaQ12 g m
+    0 ≤ d ∧
+    d ≤ m ∧
+    d ≤ 4096 - m ∧
+    0 ≤ m - d ∧
+    m + d ≤ 4096 ∧
+    (m - d) + (m + d) = 2 * m ∧
+    m * (4096 - m) ≤ 2048 * 2048 ∧
+    (m - d) * (m - d) + (m + d) * (m + d) = 2 * (m * m + d * d) ∧
+    m * m + d * d ≤ 4096 * m
+
+/-- Ledger `07`: Arbitrary-Depth Inner `[-gamma_c, +gamma_c]` Concave Tube & Fine Headroom Floor. -/
+def stmt_07_gamma_tube_minimum_fine_headroom_floor : Prop :=
+  ∀ (gamma : Int) (steps : List (Int × Int)) (c0 : Int),
+    0 < gamma → gamma < 4096 →
+    (c0.natAbs : Int) ≤ gamma →
+    (∀ p ∈ steps, 0 ≤ p.1 ∧ p.1 ≤ 1024 ∧ (p.2 = 1 ∨ p.2 = -1)) →
+    let ck := tubeCascadeQ12 gamma steps c0
+    (ck.natAbs : Int) ≤ gamma ∧
+    4096 - gamma ≤ phiLinearQ12 ck ∧
+    0 < phiLinearQ12 ck
+
+/-- Ledger `08`: `4,095`-DoF (`2,730 + 1,365`) `60 Hz` `DPW-Tree` Completeness & Rolling-Tear Zero Cross-Talk. -/
+def stmt_08_dpw_tree_4095_dof_completeness_and_row_ramp_orthogonality : Prop :=
+  totalDpwSquares = 1365 ∧
+  2 * totalDpwSquares + totalDpwSquares = 4095 ∧
+  4095 + 1 = 64 * 64 ∧
+  (∀ m : DpwModeIdx, validDpwMode m →
+    inner64 cellOne64 (dpwMode64 m) = 0 ∧
+    inner64 (dpwMode64 m) (dpwMode64 m) = dpwModeNormSq m ∧
+    0 < dpwModeNormSq m) ∧
+  (∀ m1 m2 : DpwModeIdx, validDpwMode m1 → validDpwMode m2 → m1 ≠ m2 →
+    inner64 (dpwMode64 m1) (dpwMode64 m2) = 0) ∧
+  (∀ (alpha : Fin 64 → Int) (scale : Int) (uEven uOdd gRow vEven : Cell64),
+    hasHorizParity64 true uEven →
+    hasHorizParity64 false uOdd →
+    hasHorizParity64 false gRow →
+    hasHorizParity64 true vEven →
+    rowWeightedInner64 alpha uEven uOdd = 0 ∧
+    inner64 vEven (fun x y => alpha y * uEven x y + (scale - alpha y) * uOdd x y + gRow x y) =
+      inner64 vEven (fun x y => alpha y * uEven x y))
+
+/-- Ledger `09`: `80 x 64` Klein-Parity Border Header Intra-Pair & Cross-Pair Straddle Invariance. -/
+def stmt_09_klein_parity_header_pair_straddle_invariance : Prop :=
+  ∀ (scale alpha amp dc : Int) (be bo beNext : Bool),
+    0 < amp → 0 < alpha → alpha < scale →
+    let yIntra := blendHeaderCell alpha (encodeHeaderEvenBit amp be)
+                    (scale - alpha) (encodeHeaderOddBit amp bo) dc
+    let yStrad := blendHeaderCell alpha (encodeHeaderOddBit amp bo)
+                    (scale - alpha) (encodeHeaderEvenBit amp beNext) dc
+    demodHeaderEven yIntra = 5120 * (alpha * amp) * bitSign be ∧
+    demodHeaderOdd  yIntra = 5120 * ((scale - alpha) * amp) * bitSign bo ∧
+    (0 < demodHeaderEven yIntra ↔ be = true) ∧
+    (0 < demodHeaderOdd  yIntra ↔ bo = true) ∧
+    demodHeaderEven yStrad = 5120 * ((scale - alpha) * amp) * bitSign beNext ∧
+    demodHeaderOdd  yStrad = 5120 * (alpha * amp) * bitSign bo ∧
+    (0 < demodHeaderEven yStrad ↔ beNext = true) ∧
+    (0 < demodHeaderOdd  yStrad ↔ bo = true)
+
+/-- Ledger `10`: Finite-Simplex Integer Minimax LP Weak Duality (`priceBound`). -/
+def stmt_10_minimax_lp_weak_duality_q24 : Prop :=
+  ∀ {M N : Nat} (A : Fin M → Fin N → Int) (x : Fin N → Int) (y : Fin M → Int) (S v u : Int),
+    0 < S →
+    (∀ j : Fin N, 0 ≤ x j) →
+    (∀ i : Fin M, 0 ≤ y i) →
+    sumFin x = S →
+    sumFin y = S →
+    (∀ i : Fin M, v * S ≤ sumFin (fun j : Fin N => A i j * x j)) →
+    (∀ j : Fin N, sumFin (fun i : Fin M => y i * A i j) ≤ u * S) →
+    let val := sumFin (fun i : Fin M => y i * sumFin (fun j : Fin N => A i j * x j))
+    val = sumFin (fun j : Fin N => sumFin (fun i : Fin M => y i * A i j) * x j) ∧
+    v * (S * S) ≤ val ∧
+    val ≤ u * (S * S) ∧
+    v ≤ u
+
+
+/-- Ledger `11`: Slow-LCD Intra-Parity Ghosting 1-Tap DFE Cancellation + 2-Patch Pilot & Zero-Parameter 5-Knot PWL Radiometric Inverse LUT Monotonicity (`Q12`). -/
+def stmt_11_lcd_ghosting_dfe_and_pwl5_monotonic_inversion : Prop :=
+  (∀ (cA cB cP : Int) (aCurr bCurr bPrev gDc vEven vOdd : Cell64),
+    inParitySubspace64 (true, false) aCurr →
+    inParitySubspace64 (false, true) bCurr →
+    inParitySubspace64 (false, true) bPrev →
+    inParitySubspace64 (false, false) gDc →
+    inParitySubspace64 (true, false) vEven →
+    inParitySubspace64 (false, true) vOdd →
+    let yObs := lcdGhostPairObs64 cA aCurr cB bCurr cP bPrev gDc
+    inner64 vEven yObs = cA * inner64 vEven aCurr ∧
+    lcdGhostDfeDemod64 vOdd yObs bPrev cP = cB * inner64 vOdd bCurr) ∧
+  (∀ (amp cP dc : Int),
+    ((dc + cP * amp) - (dc - cP * amp)) = 2 * amp * cP) ∧
+  (∀ (k : Pwl5Knots), validPwl5Knots k →
+    (pwl5InvQ12 k k.v0 = 0 ∧
+     pwl5InvQ12 k k.v1 = 1024 ∧
+     pwl5InvQ12 k k.v2 = 2048 ∧
+     pwl5InvQ12 k k.v3 = 3072 ∧
+     pwl5InvQ12 k k.v4 = 4096) ∧
+    (∀ z : Int, 0 ≤ pwl5InvQ12 k z ∧ pwl5InvQ12 k z ≤ 4096) ∧
+    (∀ z1 z2 : Int, z1 ≤ z2 → pwl5InvQ12 k z1 ≤ pwl5InvQ12 k z2))
+
 end Challenge

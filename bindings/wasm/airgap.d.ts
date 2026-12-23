@@ -28,6 +28,7 @@ export declare const AirgapPreset: {
   readonly BALANCED: 1;
   readonly TURBO: 2;
   readonly NAIVE_CONTROL: 3;
+  readonly CONTINUOUS: 4;
 };
 
 export declare const AirgapGrid: {
@@ -42,6 +43,7 @@ export declare const AirgapFlags: {
   readonly NONE: 0;
   readonly ENABLE_BEACON_RX: 1;
   readonly ADAPTIVE_STREAM: 2;
+  readonly CONTINUOUS_FAR: 4;
 };
 
 export declare const AirgapBackend: {

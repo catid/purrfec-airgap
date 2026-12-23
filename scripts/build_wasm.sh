@@ -153,6 +153,27 @@ int cms_coarse(const int8_t samples[64], cms_backend backend, cms_score *out) {
 int cms_available(cms_backend backend) {
   return (backend == CARACAL_SCALAR || backend == CARACAL_WASM_SIMD128) ? 1 : 0;
 }
+
+#if __has_include("../caracal_sc2.hpp")
+#include "../caracal_sc2.hpp"
+namespace caracal {
+int sc2_ink(int, double, double, double) noexcept { return -1; }
+caracal_status_t sc2_render_gray(const caracal_render_options_t *, uint8_t *, int, size_t) noexcept {
+  return CARACAL_INVALID_ARGUMENT;
+}
+caracal_status_t sc2_render_svg(const caracal_render_options_t *, char *, size_t, size_t *) noexcept {
+  return CARACAL_INVALID_ARGUMENT;
+}
+int sc2_detect_one(const caracal_config_t &, const caracal_camera_t &, caracal_workspace_t,
+                   const uint8_t *, int, int, int, caracal_detection_t &, double *) noexcept {
+  return -1;
+}
+int sc2_extract_points(const caracal_config_t &, caracal_workspace_t, const uint8_t *, int, int, int,
+                       const caracal_detection_t &, caracal_point_t *, int) noexcept {
+  return -1;
+}
+} // namespace caracal
+#endif
 CMSEOF
 
 # 3. Generate trimmed Bobcat LDPC ParentId==15 (C2_1024_2048) table for WASM (< 300 KiB budget)
@@ -297,7 +318,11 @@ build_variant() {
     -c "${GEN_DIR}/wasi_freestanding_stubs.c" -o "${objdir}/wasi_stubs.o"
 
   # Caracal FAR / core TUs (scalar baseline) + CMS stub
-  for cu in api calibrate code detect fwht_scalar mesh pose position render; do
+  local caracal_tus=(api calibrate code detect fwht_scalar mesh pose position render)
+  if [[ -f "${CARACAL_DIR}/src/caracal/blur.cpp" ]]; then
+    caracal_tus+=(blur)
+  fi
+  for cu in "${caracal_tus[@]}"; do
     run_bg "${CLANGXX_BIN}" "${COMMON_FLAGS[@]}" -std=c++20 -fno-rtti -mno-simd128 \
       "${caracal_defs[@]}" -I"${CARACAL_DIR}/include" -I"${CARACAL_DIR}/src/caracal" \
       -c "${CARACAL_DIR}/src/caracal/${cu}.cpp" -o "${objdir}/caracal_${cu}.o"
@@ -350,7 +375,7 @@ build_variant() {
   fi
 
   # purrfec-airgap core + SIMD128 TUs
-  for au in airgap_common airgap_geometry airgap_sender airgap_receiver kernels/airgap_kernels_scalar; do
+  for au in airgap_common airgap_geometry airgap_sender airgap_receiver airgap_continuous kernels/airgap_kernels_scalar; do
     run_bg "${CLANGXX_BIN}" "${COMMON_FLAGS[@]}" -std=c++20 -fno-rtti -mno-simd128 \
       "${airgap_defs[@]}" \
       -I"${REPO_ROOT}/include" -I"${REPO_ROOT}/src" \

@@ -170,9 +170,16 @@ def check_source_tree(repo: Path) -> list[str]:
     # 6. Verify every kernel table slot in AirgapKernelTable has non-test production callers
     recv_cpp = repo / "src" / "airgap_receiver.cpp"
     comm_cpp = repo / "src" / "airgap_common.cpp"
-    if recv_cpp.is_file() and comm_cpp.is_file():
-        combined = recv_cpp.read_text(encoding="utf-8") + "\n" + comm_cpp.read_text(encoding="utf-8")
-        for fn in ["fwht8x8_q12", "fwht8x8_batch_q12", "mrc_accumulate_i16"]:
+    cont_cpp = repo / "src" / "airgap_continuous.cpp"
+    if recv_cpp.is_file() and comm_cpp.is_file() and cont_cpp.is_file():
+        combined = (
+            recv_cpp.read_text(encoding="utf-8")
+            + "\n"
+            + comm_cpp.read_text(encoding="utf-8")
+            + "\n"
+            + cont_cpp.read_text(encoding="utf-8")
+        )
+        for fn in ["fwht8x8_q12", "fwht8x8_batch_q12", "mrc_accumulate_i16", "dpw_tree64_q12", "dpw_tree64_batch_q12"]:
             if fn not in combined:
                 errs.append(f"Kernel slot {fn!r} has zero production callers in src/")
 
@@ -211,6 +218,7 @@ def run_self_test() -> None:
         )
         (troot / "src" / "airgap_common.cpp").write_text("fwht8x8_q12(); mrc_accumulate_i16();\n", encoding="utf-8")
         (troot / "src" / "airgap_receiver.cpp").write_text("fwht8x8_batch_q12(); mrc_accumulate_i16();\n", encoding="utf-8")
+        (troot / "src" / "airgap_continuous.cpp").write_text("dpw_tree64_q12(); dpw_tree64_batch_q12();\n", encoding="utf-8")
 
         errs_ok = check_source_tree(troot)
         ensure(len(errs_ok) == 0, f"Self-test expected 0 errors on valid skeleton, got: {errs_ok}")

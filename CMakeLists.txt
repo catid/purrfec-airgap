@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(purrfec_airgap VERSION 1.1.0 LANGUAGES C CXX)
+project(purrfec_airgap VERSION 2.0.0 LANGUAGES C CXX)
 
 set(CMAKE_C_STANDARD 99)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -141,6 +141,7 @@ set(AIRGAP_CORE_SRCS
     src/airgap_geometry.cpp
     src/airgap_sender.cpp
     src/airgap_receiver.cpp
+    src/airgap_continuous.cpp
     src/kernels/airgap_kernels_scalar.cpp
 )
 

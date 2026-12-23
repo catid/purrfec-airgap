@@ -1,8 +1,8 @@
-# `airgap_bounds` — Zero-Mathlib Lean 4 Formal Verification Suite for `AIRGAP_1.0`
+# `airgap_bounds` — Zero-Mathlib Lean 4 Formal Verification Suite for `AIRGAP_1.0` & `AIRGAP_2.0` (`DPW-Tree`)
 
-`airgap_bounds` is a self-contained, **Zero-Mathlib (`Init`-only)** Lean 4 (`leanprover/lean4:v4.35.0-rc2`) formal proof package verifying all **4** foundational reflection-parity 2D Walsh modulation, optical defocus-PSF invariance, $`\mathbb{F}_2^2`$-graded unknown-quadratic-gamma immunity, and 3-phase cyclic exposure-blend + LCD-ghost orthogonal separation theorems underlying `purrfec-airgap` (`AIRGAP_1.0`).
+`airgap_bounds` is a self-contained, **Zero-Mathlib (`Init`-only)** Lean 4 (`leanprover/lean4:v4.35.0-rc2`) formal proof package verifying all **11** foundational reflection-parity 2D Walsh modulation (`01..04`, `AIRGAP_1.0`) and scale-continuous $`V_{0,0}`$ even-envelope `4,095`-DoF `60 Hz` `DPW-Tree`, rolling-shutter row-tear immunity, Klein-parity pair-straddle header sync, minimax LP duality, slow-LCD 1-tap DFE ghost cancellation, and 5-knot piecewise-linear radiometric inversion theorems (`05..11`, `AIRGAP_2.0`) underlying `purrfec-airgap`.
 
-Every theorem is checked over exact integer arithmetic (`Int`, zero floating-point approximations) with **`0` external dependencies** (`packages = []` in [lake-manifest.json](lake-manifest.json)), **`0` `sorry`**, **`0` custom axioms** (only Lean's standard kernel foundations `{propext, Quot.sound, Classical.choice}`), and **`0` compiler-trust reductions** (`0` `native_decide` / `Lean.ofReduceBool` / `Lean.trustCompiler`), and is independently verified by `leanchecker` and `con-ron --verified`.
+Every theorem is checked over exact integer arithmetic (`Int`, zero floating-point approximations) with **`0` external dependencies** (`packages = []` in [lake-manifest.json](lake-manifest.json)), **`0` `sorry`**, **`0` custom axioms** (only Lean's standard kernel foundations `{propext, Quot.sound, Classical.choice}`), and **`0` compiler-trust reductions** (`0` `native_decide` / `Lean.ofReduceBool` / `Lean.trustCompiler`), and is independently verified across four independent proof kernels (`lean`, `leanchecker`, `nanoda_bin`, and `con-ron --verified`).
 
 ---
 
@@ -17,14 +17,21 @@ Every theorem is checked over exact integer arithmetic (`Int`, zero floating-poi
 | [AirgapBounds/SymmetricPsf.lean](AirgapBounds/SymmetricPsf.lean) | **Theorem `02` (`symmetric_psf_preserves_parity_orthogonality`):** Subspace invariance $`h(V_a) \subseteq V_a`$, zero cross-subspace inner product $`\langle v_b, h(u_a) \rangle = 0`$ ($`a \neq b`$), projector commutation, and concrete realization for every radial/shift-even 2D spatial PSF kernel |
 | [AirgapBounds/QuadraticGamma.lean](AirgapBounds/QuadraticGamma.lean) | **Theorem `03` (`quadratic_gamma_zero_crosstalk_oe_eo`):** $`\mathbb{F}_2^2`$-graded pointwise algebra $`V_a \cdot V_b \subseteq V_{a \oplus b}`$ and exact `0` interference from unknown quadratic display/ISP gamma $`\Phi(z) = c_0 + c_1 z + c_2 z^2`$ + symmetric PSF $`h`$ on $`V_{1,0} \leftrightarrow V_{0,1}`$ |
 | [AirgapBounds/CyclicGhost.lean](AirgapBounds/CyclicGhost.lean) | **Theorem `04` (`three_phase_cyclic_exposure_ghost_separation`):** Exact orthogonal separation of consecutive frame triples $`(F_{t-1}, F_t, F_{t+1})`$ under $`t \bmod 3`$ cyclic scheduling and arbitrary LCD-ghost + exposure-blend weights $`(\beta,\, \mathrm{scale} - \alpha - \beta,\, \alpha)`$ |
-| [Challenge.lean](Challenge.lean) | Definition-only specification ledger (`stmt_01 .. stmt_04`), importing `AirgapBounds.Defs` and `AirgapBounds.Fixtures` **only** |
-| [Solution.lean](Solution.lean) | Direct `isDefEq` theorem bindings (`sol_01 .. sol_04`) exported for external multi-kernel verification via [comparator.json](comparator.json) |
-| [AxiomAudit.lean](AxiomAudit.lean) | Fail-closed compile-time metaprogramming audit enforcing 6 kernel invariants + **4/4** unconditional ground non-vacuity witnesses (`witness_01 .. witness_04`) |
+| [AirgapBounds/SumFinLemmas.lean](AirgapBounds/SumFinLemmas.lean) | Pure `Init`-only finite-sum (`sumRange`, `sumFin`), Fubini sum-exchange, reflection-bijection (`rev64`), `Int.tdiv` odd-symmetry, and $`64 \times 64`$ parity-orthogonality lemmas |
+| [AirgapBounds/EvenEnvelope.lean](AirgapBounds/EvenEnvelope.lean) | **Theorem `05` (`even_envelope_v00_klein_parity_closure`):** Master $`V_{0,0}`$ even-envelope headroom & Klein-parity closure over $`\mathbb{Z}^{64 \times 64}`$ (`Q12` rail safety, linear/concave unification, $`V_{0,0}`$ envelope, `60 Hz` cross-grade orthogonality, dyadic block mean conservation, and parent-independent child-difference sign) |
+| [AirgapBounds/ConcaveTube.lean](AirgapBounds/ConcaveTube.lean) | **Theorems `06..07` (`astra_concave_split_q12_bounds_and_variance`, `gamma_tube_minimum_fine_headroom_floor`):** Concave child-mean split `[0, 4096]` rail safety & Bernoulli detail-energy bound, plus arbitrary-depth $`[-\gamma_c, +\gamma_c]`$ coarse tube invariance and $`4096 - \gamma_c`$ fine-shell `Q12` headroom floor |
+| [AirgapBounds/DpwTree4095.lean](AirgapBounds/DpwTree4095.lean) | **Theorem `08` (`dpw_tree_4095_dof_completeness_and_row_ramp_orthogonality`):** Exact `1,365`-square (`2,730` Even + `1,365` Odd = `4,095` non-DC) `60 Hz` `DPW-Tree` DoF completeness, positive norms, universal pairwise orthogonality across all 6 dyadic scales, and arbitrary rolling-shutter row-tear $`\alpha(y)`$ zero cross-talk |
+| [AirgapBounds/HeaderStraddle.lean](AirgapBounds/HeaderStraddle.lean) | **Theorem `09` (`klein_parity_header_pair_straddle_invariance`):** Exact `80 × 64` Klein-parity border header bit recovery across both intra-pair $`(2t, 2t+1)`$ and cross-pair straddled $`(2t+1, 2t+2)`$ exposures |
+| [AirgapBounds/MinimaxDuality.lean](AirgapBounds/MinimaxDuality.lean) | **Theorem `10` (`minimax_lp_weak_duality_q24`):** Finite-simplex integer minimax LP weak duality ($`v \le u`$) via bilinear Fubini sum exchange |
+| [AirgapBounds/LcdGhostPwl5.lean](AirgapBounds/LcdGhostPwl5.lean) | **Theorem `11` (`lcd_ghosting_dfe_and_pwl5_monotonic_inversion`):** Zero Even-refresh leakage under slow-LCD persistence, 2-patch differential step-pilot identification, 1-tap temporal DFE Odd-refresh cancellation, and 5-knot piecewise-linear (`PWL-5`) radiometric inverse LUT knot exactness, `[0, 4096]` bounds, and monotonicity |
+| [Challenge.lean](Challenge.lean) | Definition-only specification ledger (`stmt_01 .. stmt_11`), importing `AirgapBounds.Defs` and `AirgapBounds.Fixtures` **only** |
+| [Solution.lean](Solution.lean) | Direct `isDefEq` theorem bindings (`sol_01 .. sol_11`) exported for external multi-kernel verification via [comparator.json](comparator.json) |
+| [AxiomAudit.lean](AxiomAudit.lean) | Fail-closed compile-time metaprogramming audit enforcing 6 kernel invariants + **11/11** unconditional ground non-vacuity witnesses (`witness_01 .. witness_11`) |
 | [formalization.yaml](formalization.yaml) | Machine-readable `formalization.yaml` (`v0.4`) declaration manifest synchronized with [comparator.json](comparator.json) |
 
 ---
 
-## 2. Complete Theorem Ledger (`01..04`)
+## 2. Complete Theorem Ledger (`01..11`)
 
 | ID | Theorem (`AirgapBounds.*`) | Module | Core Verified Guarantee |
 | :-: | :--- | :--- | :--- |
@@ -32,6 +39,13 @@ Every theorem is checked over exact integer arithmetic (`Int`, zero floating-poi
 | `02` | `symmetric_psf_preserves_parity_orthogonality` | `SymmetricPsf` | Every $`(R_x, R_y)`$-commuting $`\mathbb{Z}`$-linear operator $`h`$ satisfies $`h(V_a) \subseteq V_a`$, $`\langle v_b, h(u_a) \rangle = 0`$ ($`a \neq b \in \mathbb{F}_2^2`$), and $`\Pi_a^{(4)}(h f) = h(\Pi_a^{(4)} f)`$; every shift-even 2D PSF $`K(x,y,x',y') = w(\lvert x - x'\rvert, \lvert y - y'\rvert)`$ is $`\mathbb{Z}`$-linear and $`(R_x, R_y)`$-commuting |
 | `03` | `quadratic_gamma_zero_crosstalk_oe_eo` | `QuadraticGamma` | Pointwise product grading $`u \in V_a, v \in V_b \Rightarrow u \cdot v \in V_{a \oplus b}`$ ($`u^2 \in V_{0,0}`$, $`c_0 \in V_{0,0}`$, $`u_{1,0} \cdot u_{0,1} \in V_{1,1}`$), proving $`\Pi_{V_{1,0}}^{(4)}(h(\Phi(a_0 u_0 + a_1 u_1))) = 4 c_1 a_0\,h(u_0)`$ and $`\Pi_{V_{0,1}}^{(4)}(h(\Phi(a_0 u_0 + a_1 u_1))) = 4 c_1 a_1\,h(u_1)`$ with exact `0` interference from $`c_0`$ and $`c_2`$ |
 | `04` | `three_phase_cyclic_exposure_ghost_separation` | `CyclicGhost` | Under $`\phi(t \bmod 3) \in \{V_{1,0}, V_{0,1}, V_{1,1}\}`$, consecutive triples $`(\phi(t-1), \phi(t), \phi(t+1))`$ are pairwise distinct and disjoint from $`V_{0,0}`$, and $`Y = h(\beta F_{t-1} + (\mathrm{scale} - \alpha - \beta) F_t + \alpha F_{t+1}) + G_{\mathrm{DC}}`$ separates orthogonally with exact `0` cross-frame leakage |
+| `05` | `even_envelope_v00_klein_parity_closure` | `EvenEnvelope` | Both $`\Phi_{\mathrm{lin}}(u) = 4096 - \lvert u \rvert`$ and $`\Phi_{\mathrm{quad},g}(u)`$ ($`0 \le g \le 1024`$) satisfy `IsEvenHeadroomQ12` with $`\Phi_{\mathrm{quad},g} \le \Phi_{\mathrm{lin}}`$; for any even `Q12` envelope $`\Phi`$, `dpwStepTdivQ12` and `dpwStepScaledQ12` preserve $`\lvert X \rvert \le 4096`$, $`\Phi(C) \in V_{0,0}`$, $`X \in V_a`$, cross-grade orthogonality ($`a \neq b`$), block-constant mean on zero-sum refinements, and parent-independent child-difference sign |
+| `06` | `astra_concave_split_q12_bounds_and_variance` | `ConcaveTube` | For $`m \in [0, 4096]`$ and $`g \in [0, 1024]`$, $`d = \mathrm{tdiv}(4 g m(4096 - m), 4096^2)`$ satisfies $`0 \le m - d`$, $`m + d \le 4096`$, $`(m - d) + (m + d) = 2 m`$, $`m(4096 - m) \le 2048^2`$, and $`m^2 + d^2 \le 4096 m`$ |
+| `07` | `gamma_tube_minimum_fine_headroom_floor` | `ConcaveTube` | For $`0 \lt \gamma_c \lt 4096`$ and any arbitrary-depth cascade of valid $`[-\gamma_c, +\gamma_c]`$ concave coarse splits, $`\lvert C_k \rvert \le \gamma_c`$ and fine-shell headroom satisfies $`\Phi_{\mathrm{lin}}(C_k) \ge 4096 - \gamma_c \gt 0`$ |
+| `08` | `dpw_tree_4095_dof_completeness_and_row_ramp_orthogonality` | `DpwTree4095` | `1,365` dyadic squares (`2,730` Even + `1,365` Odd = `4,095` non-DC + `1` DC = `64 × 64`), zero DC sum, positive norms ($`2 p^2`$, $`4 p^2`$), universal pairwise orthogonality across all 6 levels, and exact `0` Even/Odd cross-talk under any row-dependent rolling-shutter profile $`\alpha : \mathrm{Fin}\,64 \to \mathbb{Z}`$ and horizontal-even row glare |
+| `09` | `klein_parity_header_pair_straddle_invariance` | `HeaderStraddle` | On `80 × 64` Klein-parity border cells, horizontal and vertical half-differences recover $`(b_{\mathrm{even}}, b_{\mathrm{odd}})`$ with positive margin $`5120 \alpha A`$ and $`5120(\mathrm{scale} - \alpha) A`$ across both intra-pair $`(2t, 2t+1)`$ and straddled $`(2t+1, 2t+2)`$ blends |
+| `10` | `minimax_lp_weak_duality_q24` | `MinimaxDuality` | Over finite integer simplexes ($`x, y \ge 0`$, $`\sum x = \sum y = S \gt 0`$), $`(\forall i,\, v S \le (Ax)_i)`$ and $`(\forall j,\, (y^\top A)_j \le u S)`$ imply bilinear Fubini equality and $`v \le u`$ |
+| `11` | `lcd_ghosting_dfe_and_pwl5_monotonic_inversion` | `LcdGhostPwl5` | Under slow-LCD persistence $`Y = c_A A_t + c_B B_t + c_P B_{t-1} + G_{\mathrm{DC}}`$, Even refresh $`A_t \in V_{1,0}`$ suffers `0` $`B_{t-1}`$ leak, 2-patch differential pilots isolate $`2 A c_P`$, 1-tap DFE recovers $`c_B \langle v_{\mathrm{odd}}, B_t \rangle`$ identically, and the 5-knot `PWL-5` inverse LUT is exact at all 5 knots, bounded in $`[0, 4096]`$, and monotonically non-decreasing |
 
 ---
 
@@ -74,7 +88,14 @@ lake env leanexport Solution -- \
   Solution.sol_01_walsh8_reflection_parity_grading \
   Solution.sol_02_symmetric_psf_preserves_parity_orthogonality \
   Solution.sol_03_quadratic_gamma_zero_crosstalk_oe_eo \
-  Solution.sol_04_three_phase_cyclic_exposure_ghost_separation > /tmp/airgap_cone.export
+  Solution.sol_04_three_phase_cyclic_exposure_ghost_separation \
+  Solution.sol_05_even_envelope_v00_klein_parity_closure \
+  Solution.sol_06_astra_concave_split_q12_bounds_and_variance \
+  Solution.sol_07_gamma_tube_minimum_fine_headroom_floor \
+  Solution.sol_08_dpw_tree_4095_dof_completeness_and_row_ramp_orthogonality \
+  Solution.sol_09_klein_parity_header_pair_straddle_invariance \
+  Solution.sol_10_minimax_lp_weak_duality_q24 \
+  Solution.sol_11_lcd_ghosting_dfe_and_pwl5_monotonic_inversion > /tmp/airgap_cone.export
 lake env con-ron --verified /tmp/airgap_cone.export
 rm -f /tmp/airgap_cone.export
 ```

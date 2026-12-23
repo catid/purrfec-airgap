@@ -5,7 +5,14 @@
     "AirgapBounds.walsh8_reflection_parity_grading",
     "AirgapBounds.symmetric_psf_preserves_parity_orthogonality",
     "AirgapBounds.quadratic_gamma_zero_crosstalk_oe_eo",
-    "AirgapBounds.three_phase_cyclic_exposure_ghost_separation"
+    "AirgapBounds.three_phase_cyclic_exposure_ghost_separation",
+    "AirgapBounds.even_envelope_v00_klein_parity_closure",
+    "AirgapBounds.astra_concave_split_q12_bounds_and_variance",
+    "AirgapBounds.gamma_tube_minimum_fine_headroom_floor",
+    "AirgapBounds.dpw_tree_4095_dof_completeness_and_row_ramp_orthogonality",
+    "AirgapBounds.klein_parity_header_pair_straddle_invariance",
+    "AirgapBounds.minimax_lp_weak_duality_q24",
+    "AirgapBounds.lcd_ghosting_dfe_and_pwl5_monotonic_inversion"
   ],
   "permitted_axioms": [
     "propext",

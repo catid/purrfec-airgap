@@ -28,6 +28,7 @@ export const AirgapPreset = Object.freeze({
   BALANCED: 1,
   TURBO: 2,
   NAIVE_CONTROL: 3,
+  CONTINUOUS: 4,
 });
 
 export const AirgapGrid = Object.freeze({
@@ -42,6 +43,7 @@ export const AirgapFlags = Object.freeze({
   NONE: 0,
   ENABLE_BEACON_RX: 1,
   ADAPTIVE_STREAM: 2,
+  CONTINUOUS_FAR: 4,
 });
 
 export const AirgapBackend = Object.freeze({

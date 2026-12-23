@@ -4,12 +4,14 @@ version: "v0.4"
 project:
   name: "AirgapBounds"
   description: >-
-    Complete zero-Mathlib (Init-only) Lean 4 formalization of the AIRGAP_1.0
-    (purrfec-airgap) reflection-parity 8x8 2D Walsh modulation, symmetric optical
-    defocus-PSF subspace invariance, F_2^2-graded unknown-quadratic-gamma cross-talk
-    immunity, and 3-phase cyclic exposure-blend + LCD-ghost orthogonal separation
-    (all 4 public theorems 01..04 across ParityWalsh, SymmetricPsf, QuadraticGamma,
-    and CyclicGhost).
+    Complete zero-Mathlib (Init-only) Lean 4 formalization of purrfec-airgap
+    (AIRGAP_1.0 and AIRGAP_2.0 DPW-Tree): reflection-parity 8x8 2D Walsh modulation,
+    symmetric optical defocus-PSF subspace invariance, F_2^2-graded unknown-quadratic-gamma
+    cross-talk immunity, 3-phase cyclic exposure-blend + LCD-ghost separation,
+    V_{0,0} even-envelope headroom & Klein-parity closure, concave split rail/energy bounds,
+    gamma_c-tube fine-headroom floor, 4,095-DoF 60 Hz DPW-Tree completeness & rolling-tear
+    orthogonality, Klein-parity header pair-straddle invariance, and minimax LP weak duality
+    (all 10 public theorems 01..10).
   authors:
     - "Christopher A. Taylor"
   license: "BSD-3-Clause"
@@ -39,17 +41,46 @@ formalizations:
         lean: "AirgapBounds.walsh8_reflection_parity_grading"
         module: "AirgapBounds.ParityWalsh"
         status: "proved"
-      - source: "Ledger 02: Reflection-Symmetric 2D PSF Subspace Preservation (h(V_a) subseteq V_a), Zero Cross-Subspace Inner Product (inner(v_b, h(u_a)) = 0 for a != b), Projector Commutation, and Radial/Even Spatial Convolution Realization"
+      - source: "Ledger 02: Reflection-Symmetric 2D PSF Subspace Preservation (h(V_a) subseteq V_a), Zero Cross-Subspace Inner Product, Projector Commutation, and Radial/Even Spatial Convolution Realization"
         lean: "AirgapBounds.symmetric_psf_preserves_parity_orthogonality"
         module: "AirgapBounds.SymmetricPsf"
         status: "proved"
-      - source: "Ledger 03: F_2^2-Graded Pointwise Algebra (V_a * V_b subseteq V_{a xor b}) and Exact Zero Interference from Unknown Quadratic Display/ISP Gamma Phi(z) = c_0 + c_1 z + c_2 z^2 + Symmetric PSF h on V_{1,0} <-> V_{0,1}"
+      - source: "Ledger 03: F_2^2-Graded Pointwise Algebra (V_a * V_b subseteq V_{a xor b}) and Exact Zero Interference from Unknown Quadratic Display/ISP Gamma + Symmetric PSF on V_{1,0} <-> V_{0,1}"
         lean: "AirgapBounds.quadratic_gamma_zero_crosstalk_oe_eo"
         module: "AirgapBounds.QuadraticGamma"
         status: "proved"
-      - source: "Ledger 04: Three-Phase t mod 3 Cyclic Subspace Schedule (V_{1,0}, V_{0,1}, V_{1,1}) Orthogonal Separation of Consecutive Frame Triples (F_{t-1}, F_t, F_{t+1}) Under Arbitrary LCD-Ghost + Exposure-Blend Weights (beta, scale - alpha - beta, alpha)"
+      - source: "Ledger 04: Three-Phase t mod 3 Cyclic Subspace Schedule Orthogonal Separation of Consecutive Frame Triples Under Arbitrary LCD-Ghost + Exposure-Blend Weights"
         lean: "AirgapBounds.three_phase_cyclic_exposure_ghost_separation"
         module: "AirgapBounds.CyclicGhost"
+        status: "proved"
+      - source: "Ledger 05: Master V_{0,0} Even-Envelope Headroom & Klein-Parity Closure Theorem over Z^{64x64} (Q12 Rail Safety, V_{0,0} Envelope, 60 Hz Subspace Closure, Block Mean Conservation, and Parent-Independent Difference Sign)"
+        lean: "AirgapBounds.even_envelope_v00_klein_parity_closure"
+        module: "AirgapBounds.EvenEnvelope"
+        status: "proved"
+      - source: "Ledger 06: Astra Concave Child-Mean Split [0, 4096] Rail Safety, Parent-Mean Conservation, Midpoint Attainment, and Bernoulli-Bounded Quadratic Detail Energy"
+        lean: "AirgapBounds.astra_concave_split_q12_bounds_and_variance"
+        module: "AirgapBounds.ConcaveTube"
+        status: "proved"
+      - source: "Ledger 07: Arbitrary-Depth Inner [-gamma_c, +gamma_c] Concave Tube Invariance and Strict Positive 4096 - gamma_c Fine-Shell Q12 Headroom Floor"
+        lean: "AirgapBounds.gamma_tube_minimum_fine_headroom_floor"
+        module: "AirgapBounds.ConcaveTube"
+        status: "proved"
+      - source: "Ledger 08: 4,095-DoF (2,730 Even + 1,365 Odd) 60 Hz DPW-Tree Completeness, Positive Norms, Pairwise Orthogonality Across All 6 Scales, and Arbitrary Rolling-Shutter Row-Tear Zero Cross-Talk"
+        lean: "AirgapBounds.dpw_tree_4095_dof_completeness_and_row_ramp_orthogonality"
+        module: "AirgapBounds.DpwTree4095"
+        status: "proved"
+      - source: "Ledger 09: 80 x 64 Klein-Parity Border Header Intra-Pair (2t, 2t + 1) and Cross-Pair Straddled (2t + 1, 2t + 2) Demodulation Invariance"
+        lean: "AirgapBounds.klein_parity_header_pair_straddle_invariance"
+        module: "AirgapBounds.HeaderStraddle"
+        status: "proved"
+      - source: "Ledger 10: Finite-Simplex Integer Minimax LP Weak Duality and Bilinear Fubini Sum Exchange (priceBound)"
+        lean: "AirgapBounds.minimax_lp_weak_duality_q24"
+        module: "AirgapBounds.MinimaxDuality"
+        status: "proved"
+
+      - source: "Ledger 11: Slow-LCD Intra-Parity Ghosting 1-Tap DFE Cancellation + 2-Patch Pilot & Zero-Parameter 5-Knot PWL Radiometric Inverse LUT Monotonicity (Q12)"
+        lean: "AirgapBounds.lcd_ghosting_dfe_and_pwl5_monotonic_inversion"
+        module: "AirgapBounds.LcdGhostPwl5"
         status: "proved"
 
 acknowledgements: >-

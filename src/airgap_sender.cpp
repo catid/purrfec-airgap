@@ -4,67 +4,11 @@
  * SPDX-License-Identifier: BSD-3-Clause
  */
 
-#include "airgap_internal.hpp"
+#include "airgap_state.hpp"
 #include <algorithm>
 
 namespace airgap::internal {
-
-struct FrameScheduleEntry {
-  uint32_t valid;
-  uint32_t frame_seq;
-  uint32_t base_packet_id;
-  uint32_t grid;
-  uint32_t preset;
-};
-
-} // namespace airgap::internal
-
-struct alignas(64) airgap_sender_t {
-  uint64_t magic;
-  airgap_config_t cfg;
-  airgap_backend_t active_backend;
-  uint32_t active_preset;
-  uint32_t active_grid;
-  bool adaptive_subblocks;
-  bool beacon_rx_enabled;
-  bool has_stepped_mode;
-  bool transfer_complete;
-  uint32_t mode_word7;
-  uint32_t fountain_block_bytes;
-  uint32_t raw_fountain_bytes;
-  uint32_t padded_fountain_bytes;
-  uint32_t next_packet_id;
-
-  // Hysteresis state for upward grid/preset steps from return optical beacon
-  uint32_t pending_up_grid;
-  uint32_t pending_up_preset;
-  uint32_t pending_up_count;
-
-  airgap_manifest_t manifest;
-  bobcat_context_t bobcat_ctx;
-  WirehairV3Descriptor wh_desc;
-  WirehairV3Encoder *wh_enc;
-  uint8_t *bobcat_ws;
-  size_t bobcat_ws_bytes;
-
-  // Optional zero-alloc webcam scratch for airgap_sender_ingest_beacon
-  uint8_t *cam_luma_buf;
-  size_t cam_luma_cap;
-  uint8_t *caracal_ws;
-  size_t caracal_ws_bytes;
-  caracal_detection_t *det_scratch16;
-
-  airgap::internal::FrameScheduleEntry frame_ring[16];
-  uint8_t corner_anchors[4][airgap::internal::kMaxAnchorPixels * airgap::internal::kMaxAnchorPixels];
-  alignas(64) uint8_t strip_msg_buf[airgap::internal::kMaxInnerDataBytes + 64u];
-  alignas(64) uint8_t strip_cw_buf[airgap::internal::kMaxWireBytesPerStrip + 64u];
-  alignas(64) uint8_t strip_interleaved_buf[airgap::internal::kMaxWireBytesPerStrip + 64u];
-};
-
-namespace airgap::internal {
 namespace {
-
-static constexpr uint64_t kSenderMagic = 0x4149524753454E44ULL; // "AIRGSEND"
 
 static bool query_sender_bobcat_ws(uint32_t preset, bool all_presets, size_t *out_ws) noexcept {
   size_t max_ws = 0u;
@@ -120,6 +64,8 @@ struct SenderArenaLayout {
   size_t off_wh;
   size_t off_bws;
   size_t bobcat_ws_bytes;
+  size_t off_cont;
+  size_t cont_bytes;
   size_t off_luma;
   size_t luma_bytes;
   size_t off_caracal;
@@ -140,11 +86,14 @@ static bool compute_sender_layout(
     return false;
   }
 
+  const uint64_t raw_fb = static_cast<uint64_t>(AIRGAP_MANIFEST_WIRE_BYTES) + payload_bytes;
   L->adaptive_subblocks = (cfg->flags & AIRGAP_FLAG_ADAPTIVE_STREAM) != 0u;
   L->beacon_rx = L->adaptive_subblocks || ((cfg->flags & AIRGAP_FLAG_ENABLE_BEACON_RX) != 0u);
-  L->fountain_block_bytes = L->adaptive_subblocks ? kSafePayloadBytes : pinfo.strip_payload_bytes;
-
-  const uint64_t raw_fb = static_cast<uint64_t>(AIRGAP_MANIFEST_WIRE_BYTES) + payload_bytes;
+  if (cfg->preset == AIRGAP_PRESET_CONTINUOUS) {
+    L->fountain_block_bytes = continuous_fountain_block_bytes(raw_fb);
+  } else {
+    L->fountain_block_bytes = L->adaptive_subblocks ? kSafePayloadBytes : pinfo.strip_payload_bytes;
+  }
   const uint64_t min_fb = static_cast<uint64_t>(L->fountain_block_bytes) * 2ULL;
   const uint64_t padded_fb = (raw_fb < min_fb) ? min_fb : raw_fb;
   if (padded_fb > UINT32_MAX) return false;
@@ -162,7 +111,8 @@ static bool compute_sender_layout(
   if (wirehair_v3_encoder_requirements(&L->wh_desc, &eopt, &L->wh_req) != WirehairV3_Success) {
     return false;
   }
-  if (!query_sender_bobcat_ws(cfg->preset, L->adaptive_subblocks, &L->bobcat_ws_bytes)) {
+  const bool need_all_codecs = L->adaptive_subblocks || (cfg->preset == AIRGAP_PRESET_CONTINUOUS);
+  if (!query_sender_bobcat_ws(cfg->preset, need_all_codecs, &L->bobcat_ws_bytes)) {
     return false;
   }
 
@@ -178,6 +128,12 @@ static bool compute_sender_layout(
 
   L->off_bws = cur;
   cur += L->bobcat_ws_bytes;
+
+  if (cfg->preset == AIRGAP_PRESET_CONTINUOUS) {
+    L->off_cont = cur;
+    L->cont_bytes = align_up_64(continuous_tx_scratch_bytes());
+    cur += L->cont_bytes;
+  }
 
   if (L->beacon_rx) {
     L->off_luma = cur;
@@ -202,22 +158,31 @@ static bool compute_sender_layout(
 }
 
 static bool refresh_sender_anchors(airgap_sender_t *s) noexcept {
-  s->mode_word7 = pack_mode_word7(
-      s->active_preset, s->active_grid, s->adaptive_subblocks, s->cfg.session_epoch);
+  const bool is_cont = (s->active_preset == AIRGAP_PRESET_CONTINUOUS);
+  if (is_cont) {
+    const bool far_p = (s->cfg.flags & AIRGAP_FLAG_CONTINUOUS_FAR) != 0u;
+    s->mode_word7 = pack_continuous_word6(far_p, s->adaptive_subblocks, s->cfg.session_epoch);
+  } else {
+    s->mode_word7 = pack_mode_word7(
+        s->active_preset, s->active_grid, s->adaptive_subblocks, s->cfg.session_epoch);
+  }
   const GridSpec &gsp = grid_spec(s->active_grid);
-  const int32_t anchor_ids[4] = {
-      0, 1, 2, kCornerBlBaseId + static_cast<int32_t>(s->mode_word7)};
+  const uint32_t apx = is_cont ? kContinuousAnchorPx : gsp.anchor_px;
+  const int32_t bl_id = is_cont
+      ? (kContinuousBlBaseId + static_cast<int32_t>(s->mode_word7))
+      : (kCornerBlBaseId + static_cast<int32_t>(s->mode_word7));
+  const int32_t anchor_ids[4] = {0, 1, 2, bl_id};
   for (uint32_t a = 0u; a < 4u; ++a) {
     caracal_render_options_t ro{};
     caracal_render_options_init(&ro);
     ro.profile = CARACAL_FAR;
     ro.id = anchor_ids[a];
-    ro.pixels = static_cast<int>(gsp.anchor_px);
+    ro.pixels = static_cast<int>(apx);
     ro.black = 12u;
     ro.white = 235u;
     ro.quiet = 0.125;
     if (caracal_render_gray(
-            &ro, s->corner_anchors[a], static_cast<int>(gsp.anchor_px),
+            &ro, s->corner_anchors[a], static_cast<int>(apx),
             sizeof(s->corner_anchors[a])) != CARACAL_OK) {
       return false;
     }
@@ -522,6 +487,10 @@ airgap_status_t airgap_sender_init(
   s->wh_desc = L.wh_desc;
   s->bobcat_ws = base + L.off_bws;
   s->bobcat_ws_bytes = L.bobcat_ws_bytes;
+  if (L.cont_bytes > 0u) {
+    s->cont_scratch = base + L.off_cont;
+    s->cont_scratch_bytes = L.cont_bytes;
+  }
 
   if (L.beacon_rx) {
     s->cam_luma_buf = base + L.off_luma;
@@ -605,6 +574,11 @@ airgap_status_t airgap_sender_render_frame(
   if (stride_bytes < min_row_bytes) return AIRGAP_ERR_INVALID_ARG;
   const size_t req_buf = stride_bytes * static_cast<size_t>(sender->cfg.canvas_height - 1u) + min_row_bytes;
   if (buffer_bytes < req_buf) return AIRGAP_ERR_BUFFER_TOO_SMALL;
+
+  if (sender->active_preset == AIRGAP_PRESET_CONTINUOUS) {
+    return airgap::internal::render_continuous_frame(
+        sender, frame_seq, pixfmt, pixels_out, stride_bytes);
+  }
 
   // Determine frame's (grid, preset, base_packet_id)
   uint32_t frame_grid = sender->active_grid;
@@ -911,6 +885,27 @@ airgap_status_t airgap_sender_ingest_beacon(
     res.transfer_complete = 1u;
     if (out_result != nullptr) *out_result = res;
     return AIRGAP_COMPLETE;
+  }
+
+  // In Continuous DPW-Tree mode, all 6 spatial octaves already transmit simultaneously on 1 fountain;
+  // keep active_preset == AIRGAP_PRESET_CONTINUOUS and optionally toggle Far/Fast gamma_c tube.
+  if (sender->active_preset == AIRGAP_PRESET_CONTINUOUS) {
+    if (sender->adaptive_subblocks) {
+      const bool want_far = (rec_grid == AIRGAP_GRID_COARSE_69X40);
+      const bool cur_far = (sender->cfg.flags & AIRGAP_FLAG_CONTINUOUS_FAR) != 0u;
+      if (want_far != cur_far) {
+        if (want_far) sender->cfg.flags |= AIRGAP_FLAG_CONTINUOUS_FAR;
+        else sender->cfg.flags &= ~static_cast<uint32_t>(AIRGAP_FLAG_CONTINUOUS_FAR);
+        if (!airgap::internal::refresh_sender_anchors(sender)) {
+          return AIRGAP_ERR_INTERNAL;
+        }
+        res.grid_or_preset_changed = 1u;
+      }
+    }
+    res.active_grid = sender->active_grid;
+    res.active_preset = sender->active_preset;
+    if (out_result != nullptr) *out_result = res;
+    return AIRGAP_OK;
   }
 
   // Only allow preset changes when adaptive_subblocks == true (so 1 Wirehair fountain stays continuous)

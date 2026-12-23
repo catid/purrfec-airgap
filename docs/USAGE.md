@@ -1,14 +1,14 @@
-# `purrfec-airgap` Integration & API Guide (`AIRGAP_1.0` `v1.1.0`)
+# `purrfec-airgap` Integration & API Guide (`AIRGAP_1.0` `v2.0.0`)
 
 `purrfec-airgap` exposes a unified, zero-allocation `28`-symbol C99 ABI ([airgap.h](../include/airgap/airgap.h)), a header-only C++20 `std::span` / `Result<T>` wrapper ([airgap.hpp](../include/airgap/airgap.hpp)), a freestanding zero-import WebAssembly ESM package ([airgap.mjs](../bindings/wasm/airgap.mjs)), an offline browser Send/Receive UI ([web/index.html](../web/index.html)), and a command-line tool ([airgap_cli.cpp](../tools/airgap_cli.cpp)).
 
-Every encoder and decoder instance operates strictly inside a single caller-allocated, 64-byte-aligned workspace buffer (`0` hot-path `malloc`/`free`, `0` exceptions, `0` RTTI, `<= 12,288 B` stack frames).
+Every encoder and decoder instance operates strictly inside a single caller-allocated, 64-byte-aligned workspace buffer (`0` hot-path `malloc`/`free`, `0` exceptions, `0` RTTI, `0 B` `.bss`, `<= 12,288 B` stack frames), preserving `100%` binary and struct-layout compatibility with `AIRGAP_1.0`.
 
 ---
 
 ## 1. Building & Linking via CMake
 
-By default, `CMakeLists.txt` resolves `Caracal v1.0`, `Bobcat v2.0`, and `Wirehair V3` automatically (using local checkouts when `AIRGAP_CARACAL_DIR`, `AIRGAP_BOBCAT_DIR`, and `AIRGAP_WIREHAIR_DIR` are supplied, or falling back to GitHub `FetchContent`):
+By default, `CMakeLists.txt` resolves `Caracal`, `Bobcat`, and `Wirehair V3` automatically (using local checkouts when `AIRGAP_CARACAL_DIR`, `AIRGAP_BOBCAT_DIR`, and `AIRGAP_WIREHAIR_DIR` are supplied, or falling back to GitHub `FetchContent`):
 
 ```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON
@@ -19,44 +19,55 @@ ctest --test-dir build --output-on-failure
 In downstream CMake projects:
 
 ```cmake
-find_package(airgap 1.1 REQUIRED)
+find_package(airgap 2.0 REQUIRED)
 target_link_libraries(my_app PRIVATE airgap::airgap)
 ```
 
 ---
 
-## 2. Choosing a Grid Density & Modulation Preset
+## 2. Choosing `AIRGAP_PRESET_CONTINUOUS` vs Discrete Multi-Resolution Grids
 
-All four cell grids share the `1664 x 960` display canvas and carry **exact `2,048` data cells + `72` Golay header cells per strip**. Both the active grid and inner FEC preset are encoded into the Bottom-Left `CARACAL_FAR` corner anchor ID (`64..191`), so any receiver configured with `AIRGAP_GRID_AUTO` auto-detects both with zero configuration:
+### Flagship Scale-Continuous `60 Hz` `DPW-Tree` (`AIRGAP_PRESET_CONTINUOUS = 4`)
+
+`AIRGAP_PRESET_CONTINUOUS` is the recommended one-way preset whenever working distance, camera resolution, lens focus, display gamma, or LCD panel speed are unknown in advance:
+
+- **Six Simultaneous Spatial Octaves (`64 px` down to `2 px`):** Partitions the `1664 x 960` canvas into `296` active `64 x 64` super-cells (`256` payload + `40` dedicated pilot super-cells, `0.00 dB` pilot amplitude tax on data super-cells), four `180 x 180` `CARACAL_FAR` corner anchors + bright outer acquisition plateaus (for subpixel 4-edge trapezoid fallback at `8x..16x` distance), dual-band (`Top` + `Bottom`) Klein-parity `M17` Golay headers, a `5`-knot static gray staircase (`m = {0.00, 0.25, 0.50, 0.75, 1.00}`), and a `2`-patch temporal step pilot (`0->1->1->0` and `1->0->0->1`).
+- **Automatic Fountain Block Sizing:** Files up to `256 KiB` use `112 B` fine fountain blocks (`1` block per `L0..L3` `LDPC` unit, `14` blocks per `L4` `TPC` unit, `31` blocks per `L5` `RS1B` unit) so even a single coarse octave completes small payloads at `8x..16x` range; larger transfers automatically switch to `496 B` blocks and signal that choice in the Bottom-Left `CARACAL_FAR` anchor (`IDs 256..319`).
+- **Optional Ultra-Far Envelope Flag (`AIRGAP_FLAG_CONTINUOUS_FAR = 2`):** Switches the coarse `L0..L3` split from the default unified additive schedule (`wc = {0.310, 0.150, 0.110, 0.090}`, `3.16 MB/s @ 60 Hz`) to the constant-tube `gamma_c = 0.72` concave profile for dedicated across-the-auditorium links.
+
+### Discrete Multi-Resolution Cell Grids (`Safe`, `Balanced`, `Turbo`)
+
+All four `v1.1` discrete cell grids carry **exact `2,048` data cells + `72` Golay header cells per strip** and are auto-detected on every frame from the Bottom-Left `CARACAL_FAR` anchor (`IDs 64..191`):
 
 | Grid Constant | Cell Pitch | Strips / Frame | Corner Anchor | Best Operating Regime |
 | :--- | :-: | :-: | :-: | :--- |
 | `AIRGAP_GRID_COARSE_69X40` (`1`) | `24 x 24 px` | `1` | `180 x 180 px` | `~3x` working distance · `480p`–`720p` webcams across a room |
-| `AIRGAP_GRID_WIDE_104X60` (`2`) | `16 x 16 px` | `2` | `150 x 150 px` | `~2x` working distance · **default for 1-way `Safe`** · built-in `720p` laptop webcams |
+| `AIRGAP_GRID_WIDE_104X60` (`2`) | `16 x 16 px` | `2` | `150 x 150 px` | `~2x` working distance · default for 1-way `Safe` · `720p` laptop webcams |
 | `AIRGAP_GRID_MED_138X80` (`3`) | `12 x 12 px` | `4` | `135 x 135 px` | `~1.5x` working distance · angled desktop or mid-range `1080p` scanning |
-| `AIRGAP_GRID_DENSE_208X120` (`4`) | `8 x 8 px` | `8` | `120 x 120 px` | `1x` nominal close-up · **default for `Balanced` & `Turbo`** · max throughput (`100%` `v1.0` layout) |
+| `AIRGAP_GRID_DENSE_208X120` (`4`) | `8 x 8 px` | `8` | `120 x 120 px` | `1x` nominal close-up · default for `Balanced` & `Turbo` |
 
-| Preset Constant | Phases `K` | Color Space | Inner `Bobcat v2.0` Soft FEC | Strip Payload | `Dense` Frame Payload |
+| Preset Constant | Refreshes `K` | Color Space | Inner `Bobcat` Soft FEC | Unit / Strip Payload | Frame Payload @ `60 Hz` |
 | :--- | :-: | :---: | :--- | ---: | ---: |
-| `AIRGAP_PRESET_SAFE` (`0`) | `3` | Monochrome `Y` | `BOBCAT_LDPC_C2_1024_2048` (`4` words, rate `1/2`) | `496 B` | `3,968 B` (`992 B` on `Wide`) |
-| `AIRGAP_PRESET_BALANCED` (`1`) | `2` | `YCoCg-R` | `BOBCAT_TPC_128X128_CRC32C` (`1` block, rate `0.78`) | `1,576 B` | `12,608 B` |
-| `AIRGAP_PRESET_TURBO` (`2`) | `2` | `YCoCg-R` | `BOBCAT_CODEC_RS1B` `(255, 223)` `BOBCAT_RS_GMD_CHASE` (`16` words) | `3,552 B` | `28,416 B` |
+| `AIRGAP_PRESET_CONTINUOUS` (`4`) | `2` | Monochrome `Y` (`64x64` `DPW-Tree`) | `LDPC 1/2` + `TPC 128x128` + `Soft RS(255,223)` | `112 B` (`<= 256 KiB`) / `496 B` | `52,710 B` avg (`3.16 MB/s`) |
+| `AIRGAP_PRESET_SAFE` (`0`) | `3` | Monochrome `Y` (`8x8` Walsh) | `BOBCAT_LDPC_C2_1024_2048` (`4` words, rate `1/2`) | `496 B` | `3,968 B` (`Dense`) / `992 B` (`Wide`) |
+| `AIRGAP_PRESET_BALANCED` (`1`) | `2` | `YCoCg-R` (`8x8` Walsh) | `BOBCAT_TPC_128X128_CRC32C` (`1` block, rate `0.78`) | `1,576 B` | `12,608 B` (`Dense`) |
+| `AIRGAP_PRESET_TURBO` (`2`) | `2` | `YCoCg-R` (`8x8` Walsh) | `BOBCAT_CODEC_RS1B` `(255, 223)` `BOBCAT_RS_GMD_CHASE` | `3,552 B` | `28,416 B` (`Dense`) |
 
 ---
 
-## 3. C99 Zero-Allocation Quick Start (1-Way & Optional 2-Laptop Duplex)
+## 3. C99 Zero-Allocation Quick Start (1-Way `Continuous` & Optional 2-Laptop Duplex)
 
-### Optical Fountain Sender
+### Scale-Continuous `60 Hz` `DPW-Tree` Sender & Auto-Detecting Receiver
 
 ```c
 #include "airgap/airgap.h"
 #include <stdlib.h>
 
-int render_optical_stream(const uint8_t *file_data, size_t file_len, uint8_t *rgba_canvas) {
+int render_continuous_stream(const uint8_t *file_data, size_t file_len, uint8_t *rgba_canvas) {
   airgap_config_t cfg;
   airgap_config_init(&cfg);
-  cfg.preset = AIRGAP_PRESET_BALANCED;
-  cfg.grid   = AIRGAP_GRID_AUTO;
+  cfg.preset = AIRGAP_PRESET_CONTINUOUS;
+  /* Optional ultra-far boost: cfg.flags |= AIRGAP_FLAG_CONTINUOUS_FAR; */
 
   size_t ws_bytes = 0;
   if (airgap_sender_workspace_size(&cfg, file_len, &ws_bytes) != AIRGAP_OK) {
@@ -86,14 +97,16 @@ int render_optical_stream(const uint8_t *file_data, size_t file_len, uint8_t *rg
 }
 ```
 
+Any receiver initialized with `airgap_config_init(&rx_cfg)` (`AIRGAP_GRID_AUTO`) automatically recognizes `AIRGAP_PRESET_CONTINUOUS` as well as all four discrete `Safe`/`Balanced`/`Turbo` cell grids with zero manual mode configuration.
+
 ### Optional Two-Laptop Optical Return Beacon Handshake
 
-When two laptops face each other, pass `cfg.flags = AIRGAP_FLAG_ADAPTIVE_STREAM` on the sender. All three presets then emit `1`, `3`, or `7` canonical `496 B` sub-blocks per strip from **one continuous `Wirehair V3` fountain** (`0` wasted blocks across live grid/preset transitions), and the sender halts automatically (`AIRGAP_COMPLETE`) as soon as the receiver's `10`-bit `SHA-256` `DONE` tag is verified:
+When two laptops face each other, pass `cfg.flags |= AIRGAP_FLAG_ADAPTIVE_STREAM` on the sender. Discrete presets step grid density and FEC rate live on one continuous `Wirehair V3` fountain, and **both `Continuous` and discrete senders** halt automatically (`AIRGAP_COMPLETE`) the instant the receiver's `10`-bit `SHA-256` `DONE` beacon tag is verified:
 
 ```c
 /* On Receiver Laptop: query live link state and render high-contrast 2-tag return beacon */
 airgap_beacon_state_t bstate;
-airgap_receiver_feedback(rx, &bstate);
+airgap_receiver_feedback(receiver, &bstate);
 airgap_beacon_render(
     &bstate, AIRGAP_PIXFMT_RGBA8, 640u, 320u,
     beacon_rgba, 640u * 4u, 640u * 320u * 4u);
@@ -110,14 +123,12 @@ if (airgap_sender_ingest_beacon(
 
 ## 4. Header-Only C++20 Wrapper (`airgap.hpp`)
 
-`include/airgap/airgap.hpp` wraps the C99 ABI with `std::span` and `airgap::Result<T>` while remaining 100% compatible with `-fno-exceptions -fno-rtti`:
+`include/airgap/airgap.hpp` wraps the C99 ABI with `std::span` and `airgap::Result<T>` while remaining `100%` compatible with `-fno-exceptions -fno-rtti`:
 
 ```cpp
 #include "airgap/airgap.hpp"
 
-airgap_config_t cfg = airgap::default_config(
-    AIRGAP_PRESET_SAFE, AIRGAP_BACKEND_AUTO, AIRGAP_GRID_WIDE_104X60);
-cfg.flags = AIRGAP_FLAG_ADAPTIVE_STREAM;
+airgap_config_t cfg = airgap::default_config(AIRGAP_PRESET_CONTINUOUS, AIRGAP_BACKEND_AUTO);
 size_t tx_ws_bytes = airgap::sender_workspace_bytes(cfg, payload.size()).value;
 // Pass any 64-byte-aligned std::span<uint8_t> arena to airgap::SenderView::init(...)
 ```
@@ -139,7 +150,6 @@ In Node.js (`>= 20`) or browser WebWorkers:
 import {
   loadAirgapWasm,
   AirgapPreset,
-  AirgapGrid,
   AirgapFlags,
   AirgapPixelFormat,
 } from "./bindings/wasm/airgap.mjs";
@@ -147,9 +157,8 @@ import {
 const airgap = await loadAirgapWasm(new URL("./purrfec_airgap_simd128.wasm", import.meta.url));
 
 const sender = airgap.createSender(fileBytes, {
-  preset: AirgapPreset.SAFE,
-  grid: AirgapGrid.WIDE_104X60,
-  flags: AirgapFlags.ADAPTIVE_STREAM,
+  preset: AirgapPreset.CONTINUOUS,
+  flags: AirgapFlags.NONE,
   filename: "key.age",
 });
 const frameRgba = sender.renderFrame(0, null, AirgapPixelFormat.RGBA8);
@@ -157,20 +166,20 @@ const frameRgba = sender.renderFrame(0, null, AirgapPixelFormat.RGBA8);
 sender.destroy();
 ```
 
-To run the offline browser Send/Receive UI locally, serve the repository root over any static HTTP server (for camera `getUserMedia` secure-context access on `localhost`) and open `http://localhost:8080/web/`.
+To run the offline browser Send/Receive UI locally (defaulting to `Continuous (60 Hz DPW-Tree)` with built-in in-browser WASM loopback verification), serve the repository root over any local static HTTP server and open `http://localhost:8080/web/`.
 
 ---
 
 ## 6. Command-Line Tool (`airgap_cli`)
 
 ```bash
-# Inspect active SIMD backend, 4 cell grids, and preset capacities:
+# Inspect active SIMD backend, Continuous DPW-Tree + 4 discrete grids, and preset capacities:
 ./build/airgap_cli info
 
-# Run single-thread frame synthesis & full camera ingest benchmark:
+# Run single-thread frame synthesis & full camera ingest benchmark across all 4 presets:
 ./build/airgap_cli bench
 
-# Render a file into a sequence of portable PPM frames on any grid and decode them back:
-./build/airgap_cli send secret.bin /tmp/frames_dir --preset safe --grid coarse --extra-frames 4
+# Render a file into portable PPM frames using Continuous 60 Hz DPW-Tree (or safe/balanced/turbo):
+./build/airgap_cli send secret.bin /tmp/frames_dir --preset continuous --extra-frames 2
 ./build/airgap_cli recv /tmp/frames_dir recovered.bin
 ```

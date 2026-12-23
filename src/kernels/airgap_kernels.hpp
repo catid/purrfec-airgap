@@ -17,12 +17,16 @@ using Fwht8x8Fn = void (*)(const int16_t in_q12[64], int16_t out_walsh[64]) noex
 using Fwht8x8BatchFn = void (*)(const int16_t *in_q12, int16_t *out_walsh, size_t cell_count) noexcept;
 using MrcAccumFn = void (*)(
     int16_t *accum, const int16_t *obs, const uint8_t *glare_erasure_mask, size_t count) noexcept;
+using DpwTree64Fn = void (*)(const int16_t in_q12[4096], int16_t out_modes[4096]) noexcept;
+using DpwTree64BatchFn = void (*)(const int16_t *in_q12, int16_t *out_modes, size_t tile_count) noexcept;
 
 struct KernelTable {
   airgap_backend_t backend;
   Fwht8x8Fn fwht8x8_q12;
   Fwht8x8BatchFn fwht8x8_batch_q12;
   MrcAccumFn mrc_accumulate_i16;
+  DpwTree64Fn dpw_tree64_q12;
+  DpwTree64BatchFn dpw_tree64_batch_q12;
 };
 
 const KernelTable &table_scalar() noexcept;

@@ -4,99 +4,11 @@
  * SPDX-License-Identifier: BSD-3-Clause
  */
 
-#include "airgap_internal.hpp"
+#include "airgap_state.hpp"
 #include <algorithm>
 
 namespace airgap::internal {
-
-struct MrcRingSlot {
-  uint32_t frame_seq;
-  uint32_t preset;
-  uint32_t grid;
-  uint8_t occupied;
-  uint8_t committed;
-  uint16_t obs_count;
-  alignas(64) int16_t accum_llr[kMaxWireBitsPerStrip];
-  alignas(64) uint8_t erasure_mask[kMaxWireBytesPerStrip];
-  alignas(64) uint8_t committed_syms[kMaxWireBytesPerStrip];
-};
-
-struct StripScratch {
-  uint32_t cached_map_grid;
-  uint16_t active_to_mod[kMaxStripActiveCells];
-  uint8_t cell_glare[kMaxModCellsPerStrip];
-  alignas(64) int16_t cells_y_q12[kMaxModCellsPerStrip * 64u];
-  alignas(64) int16_t cells_co_q12[kMaxModCellsPerStrip * 64u];
-  alignas(64) int16_t cells_cg_q12[kMaxModCellsPerStrip * 64u];
-  alignas(64) int16_t walsh_y[kMaxModCellsPerStrip * 64u];
-  alignas(64) int16_t walsh_co[kMaxModCellsPerStrip * 64u];
-  alignas(64) int16_t walsh_cg[kMaxModCellsPerStrip * 64u];
-
-  alignas(64) int16_t obs_llr[kMaxWireBitsPerStrip];
-  alignas(64) uint8_t obs_erasure[kMaxWireBytesPerStrip];
-  alignas(64) int16_t deint_llr[kMaxWireBitsPerStrip];
-  alignas(64) uint8_t deint_erasure[kMaxWireBytesPerStrip];
-  alignas(64) uint8_t dec_wire_buf[kMaxWireBytesPerStrip + 64u];
-  alignas(64) uint8_t dec_msg_buf[kMaxInnerDataBytes + 64u];
-};
-
-} // namespace airgap::internal
-
-struct alignas(64) airgap_receiver_t {
-  uint64_t magic;
-  airgap_config_t cfg;
-  airgap_backend_t active_backend;
-  const airgap::kernels::KernelTable *kt;
-  bobcat_context_t bobcat_ctx;
-
-  // Session & Wirehair V3 fountain decoder state
-  bool fountain_initialized;
-  bool transfer_complete;
-  bool active_adaptive_subblocks;
-  uint32_t active_preset;
-  uint32_t active_grid;
-  uint32_t session_seed;
-  uint32_t raw_fountain_bytes;
-  uint32_t padded_fountain_bytes;
-  uint32_t block_bytes;
-  uint32_t total_blocks;
-  uint32_t final_block_bytes;
-  uint32_t unique_blocks;
-  airgap_manifest_t manifest;
-  WirehairV3Descriptor wh_desc;
-  WirehairV3Decoder *wh_dec;
-
-  // Live optical link telemetry & hysteresis recommender for return Caracal beacon
-  bool last_rx_locked;
-  bool has_snr_ema;
-  uint32_t recommended_grid;
-  uint32_t recommended_preset;
-  uint32_t zero_decode_streak;
-  double last_cam_px_per_disp_px;
-  double last_measured_px_per_cell;
-  double ema_pilot_snr_db;
-
-  // Pointers into caller-owned 64B-aligned arena
-  uint8_t *cam_luma_buf;
-  size_t cam_luma_cap;
-  uint8_t *caracal_ws;
-  size_t caracal_ws_bytes;
-  caracal_detection_t *det_scratch16;
-  uint8_t *bobcat_ws;
-  size_t bobcat_ws_bytes;
-  uint8_t *wh_arena;
-  size_t wh_arena_bytes;
-  uint8_t *completed_payload;
-  size_t completed_payload_cap;
-  airgap::internal::StripScratch *scratch;
-  airgap::internal::MrcRingSlot *mrc_ring; // [AIRGAP_MRC_RING_SLOTS * AIRGAP_MAX_STRIPS]
-  uint64_t seen_packets_bits[4096];
-};
-
-namespace airgap::internal {
 namespace {
-
-static constexpr uint64_t kReceiverMagic = 0x4149524752454356ULL; // "AIRGRECV"
 
 static void ensure_active_to_mod_map(StripScratch &sc, uint32_t concrete_grid) noexcept {
   if (sc.cached_map_grid == concrete_grid) return;
@@ -160,9 +72,13 @@ static bool query_max_receiver_bobcat_ws(size_t *out_ws) noexcept {
 
 static bool query_max_receiver_wh_arena(uint64_t max_transfer_bytes, size_t *out_wh_bytes) noexcept {
   size_t max_arena = 0u;
-  const uint32_t block_sizes[3] = {kSafePayloadBytes, kBalancedPayloadBytes, kTurboPayloadBytes};
+  const uint32_t block_sizes[4] = {
+      kContinuousFineBlockBytes, kSafePayloadBytes, kBalancedPayloadBytes, kTurboPayloadBytes};
   for (uint32_t bsz : block_sizes) {
-    const uint64_t raw_fb = static_cast<uint64_t>(AIRGAP_MANIFEST_WIRE_BYTES) + max_transfer_bytes;
+    const uint64_t cap_xfer = (bsz == kContinuousFineBlockBytes)
+        ? std::min<uint64_t>(max_transfer_bytes, 524288ULL - AIRGAP_MANIFEST_WIRE_BYTES)
+        : max_transfer_bytes;
+    const uint64_t raw_fb = static_cast<uint64_t>(AIRGAP_MANIFEST_WIRE_BYTES) + cap_xfer;
     const uint64_t min_fb = static_cast<uint64_t>(bsz) * 2ULL;
     const uint64_t padded_fb = (raw_fb < min_fb) ? min_fb : raw_fb;
     WirehairV3Descriptor desc{};
@@ -244,8 +160,10 @@ static bool compute_receiver_layout(const airgap_config_t *cfg, ReceiverLayout *
   cur += L->scratch_bytes;
 
   L->off_ring = cur;
-  L->ring_bytes = align_up_64(
+  const size_t disc_ring = align_up_64(
       static_cast<size_t>(AIRGAP_MRC_RING_SLOTS) * AIRGAP_MAX_STRIPS * sizeof(MrcRingSlot));
+  const size_t cont_ring = align_up_64(continuous_rx_state_bytes());
+  L->ring_bytes = (cont_ring > disc_ring) ? cont_ring : disc_ring;
   cur += L->ring_bytes;
 
   L->total_bytes = cur;
@@ -639,11 +557,18 @@ static bool ensure_fountain_decoder(
     uint32_t raw_fbytes, uint32_t seed) noexcept {
   airgap_preset_info_t pinfo{};
   if (airgap_preset_info(preset, &pinfo) != AIRGAP_OK) return false;
+  const uint32_t blk_sz = (preset == AIRGAP_PRESET_CONTINUOUS)
+      ? continuous_fountain_block_bytes(raw_fbytes)
+      : (adaptive_subblocks ? kSafePayloadBytes : pinfo.strip_payload_bytes);
+  return ensure_receiver_fountain(r, preset, adaptive_subblocks, blk_sz, raw_fbytes, seed);
+}
+
+static bool ensure_receiver_fountain_impl(
+    airgap_receiver_t *r, uint32_t preset, bool adaptive_subblocks,
+    uint32_t blk_sz, uint32_t raw_fbytes, uint32_t seed) noexcept {
   if (raw_fbytes < AIRGAP_MANIFEST_WIRE_BYTES) return false;
   const uint64_t file_est = static_cast<uint64_t>(raw_fbytes) - AIRGAP_MANIFEST_WIRE_BYTES;
   if (file_est > r->cfg.max_transfer_bytes) return false;
-
-  const uint32_t blk_sz = adaptive_subblocks ? kSafePayloadBytes : pinfo.strip_payload_bytes;
   const uint64_t min_fb = static_cast<uint64_t>(blk_sz) * 2ULL;
   const uint64_t padded_fb = (static_cast<uint64_t>(raw_fbytes) < min_fb)
       ? min_fb : static_cast<uint64_t>(raw_fbytes);
@@ -841,68 +766,8 @@ static bool decode_and_ingest_strip_slot(
   }
 
   const uint32_t n_sub = adaptive_subblocks ? subblocks_for_preset_adaptive(r->active_preset) : 1u;
-  for (uint32_t sb = 0u; sb < n_sub && !r->transfer_complete; ++sb) {
-    const uint32_t packet_id = base_packet_id + sb;
-    bool is_new_pkt = true;
-    if (packet_id < 262144u) {
-      const uint64_t bit = uint64_t{1} << (packet_id & 63u);
-      if ((r->seen_packets_bits[packet_id >> 6u] & bit) != 0ULL) {
-        is_new_pkt = false;
-      } else {
-        r->seen_packets_bits[packet_id >> 6u] |= bit;
-      }
-    }
-    if (is_new_pkt) {
-      r->unique_blocks++;
-    }
-
-    const uint32_t pkt_len = (packet_id + 1u == r->total_blocks)
-        ? r->final_block_bytes
-        : r->block_bytes;
-    const WirehairV3Result wr = wirehair_v3_decoder_push_packet(
-        r->wh_dec, packet_id,
-        sc.dec_msg_buf + kStripFrameHdrBytes + sb * r->block_bytes,
-        pkt_len);
-
-    if (wr == WirehairV3_Success) {
-      const void *msg_view = nullptr;
-      uint64_t msg_bytes = 0u;
-      if (wirehair_v3_decoder_message_view(r->wh_dec, &msg_view, &msg_bytes) != WirehairV3_Success ||
-          msg_view == nullptr || msg_bytes < r->raw_fountain_bytes) {
-        return false;
-      }
-      const auto *fmsg = static_cast<const uint8_t *>(msg_view);
-      if (fmsg[0] != 'A' || fmsg[1] != 'G' || fmsg[2] != 'P' || fmsg[3] != '1') {
-        return false;
-      }
-      const uint64_t file_bytes = read_le64(fmsg + 8u);
-      if (file_bytes > r->completed_payload_cap ||
-          AIRGAP_MANIFEST_WIRE_BYTES + file_bytes != r->raw_fountain_bytes) {
-        return false;
-      }
-      uint8_t digest[32] = {};
-      if (airgap_sha256(fmsg + AIRGAP_MANIFEST_WIRE_BYTES,
-                        static_cast<size_t>(file_bytes), digest) != AIRGAP_OK ||
-          std::memcmp(digest, fmsg + 16u, 32u) != 0) {
-        return false;
-      }
-
-      r->manifest.file_bytes = file_bytes;
-      r->manifest.total_blocks = r->total_blocks;
-      r->manifest.block_bytes = r->block_bytes;
-      r->manifest.session_seed = r->session_seed;
-      r->manifest.preset = (fmsg[5]); // original sender manifest preset byte
-      if (r->manifest.preset > AIRGAP_PRESET_NAIVE_CONTROL) r->manifest.preset = r->active_preset;
-      std::memcpy(r->manifest.sha256, fmsg + 16u, 32u);
-      std::memcpy(r->manifest.filename, fmsg + 48u, 16u);
-      r->manifest.filename[15] = '\0';
-      if (file_bytes > 0u) {
-        std::memcpy(r->completed_payload, fmsg + AIRGAP_MANIFEST_WIRE_BYTES, static_cast<size_t>(file_bytes));
-      }
-      r->transfer_complete = true;
-    }
-  }
-  return true;
+  return push_verified_fountain_packets(
+      r, base_packet_id, n_sub, sc.dec_msg_buf + kStripFrameHdrBytes);
 }
 
 static void update_receiver_recommender(
@@ -991,7 +856,89 @@ static void update_receiver_recommender(
   r->recommended_preset = rec_p;
 }
 
+
 } // namespace
+
+bool ensure_receiver_fountain(
+    airgap_receiver_t *r,
+    uint32_t preset,
+    bool adaptive_subblocks,
+    uint32_t blk_sz,
+    uint32_t raw_fbytes,
+    uint32_t seed) noexcept {
+  return ensure_receiver_fountain_impl(r, preset, adaptive_subblocks, blk_sz, raw_fbytes, seed);
+}
+
+bool push_verified_fountain_packets(
+    airgap_receiver_t *r,
+    uint32_t base_packet_id,
+    uint32_t n_sub,
+    const uint8_t *payload_ptr) noexcept {
+  for (uint32_t sb = 0u; sb < n_sub && !r->transfer_complete; ++sb) {
+    const uint32_t packet_id = base_packet_id + sb;
+    bool is_new_pkt = true;
+    if (packet_id < 262144u) {
+      const uint64_t bit = uint64_t{1} << (packet_id & 63u);
+      if ((r->seen_packets_bits[packet_id >> 6u] & bit) != 0ULL) {
+        is_new_pkt = false;
+      } else {
+        r->seen_packets_bits[packet_id >> 6u] |= bit;
+      }
+    }
+    if (!is_new_pkt) {
+      continue;
+    }
+    r->unique_blocks++;
+
+    const uint32_t pkt_len = (packet_id + 1u == r->total_blocks)
+        ? r->final_block_bytes
+        : r->block_bytes;
+    const WirehairV3Result wr = wirehair_v3_decoder_push_packet(
+        r->wh_dec, packet_id,
+        payload_ptr + sb * r->block_bytes,
+        pkt_len);
+
+    if (wr == WirehairV3_Success) {
+      const void *msg_view = nullptr;
+      uint64_t msg_bytes = 0u;
+      if (wirehair_v3_decoder_message_view(r->wh_dec, &msg_view, &msg_bytes) != WirehairV3_Success ||
+          msg_view == nullptr || msg_bytes < r->raw_fountain_bytes) {
+        return false;
+      }
+      const auto *fmsg = static_cast<const uint8_t *>(msg_view);
+      if (fmsg[0] != 'A' || fmsg[1] != 'G' || fmsg[2] != 'P' || fmsg[3] != '1') {
+        return false;
+      }
+      const uint64_t file_bytes = read_le64(fmsg + 8u);
+      if (file_bytes > r->completed_payload_cap ||
+          AIRGAP_MANIFEST_WIRE_BYTES + file_bytes != r->raw_fountain_bytes) {
+        return false;
+      }
+      uint8_t digest[32] = {};
+      if (airgap_sha256(fmsg + AIRGAP_MANIFEST_WIRE_BYTES,
+                        static_cast<size_t>(file_bytes), digest) != AIRGAP_OK ||
+          std::memcmp(digest, fmsg + 16u, 32u) != 0) {
+        return false;
+      }
+
+      r->manifest.file_bytes = file_bytes;
+      r->manifest.total_blocks = r->total_blocks;
+      r->manifest.block_bytes = r->block_bytes;
+      r->manifest.session_seed = r->session_seed;
+      r->manifest.preset = fmsg[5];
+      if (r->manifest.preset > AIRGAP_PRESET_CONTINUOUS) r->manifest.preset = r->active_preset;
+      std::memcpy(r->manifest.sha256, fmsg + 16u, 32u);
+      std::memcpy(r->manifest.filename, fmsg + 48u, 16u);
+      r->manifest.filename[15] = '\0';
+      if (file_bytes > 0u) {
+        std::memcpy(r->completed_payload, fmsg + AIRGAP_MANIFEST_WIRE_BYTES, static_cast<size_t>(file_bytes));
+      }
+      r->transfer_complete = true;
+    }
+  }
+  return true;
+}
+
 } // namespace airgap::internal
 
 extern "C" {
@@ -1058,6 +1005,7 @@ airgap_status_t airgap_receiver_init(
   r->completed_payload_cap = static_cast<size_t>(cfg->max_transfer_bytes);
   r->scratch = reinterpret_cast<airgap::internal::StripScratch *>(base + L.off_scratch);
   r->mrc_ring = reinterpret_cast<airgap::internal::MrcRingSlot *>(base + L.off_ring);
+  r->mrc_ring_bytes = L.ring_bytes;
 
   if (bobcat_context_init(
           &r->bobcat_ctx, airgap::internal::map_backend_to_bobcat(kt->backend), 0u) != BOBCAT_OK) {
@@ -1078,6 +1026,7 @@ airgap_status_t airgap_receiver_reset(airgap_receiver_t *receiver) {
     return AIRGAP_ERR_INVALID_ARG;
   }
   receiver->fountain_initialized = false;
+  receiver->continuous_initialized = false;
   receiver->transfer_complete = false;
   receiver->active_adaptive_subblocks = false;
   receiver->active_preset = receiver->cfg.preset;
@@ -1095,9 +1044,7 @@ airgap_status_t airgap_receiver_reset(airgap_receiver_t *receiver) {
   receiver->wh_dec = nullptr;
   std::memset(&receiver->manifest, 0, sizeof(receiver->manifest));
   std::memset(receiver->seen_packets_bits, 0, sizeof(receiver->seen_packets_bits));
-  std::memset(receiver->mrc_ring, 0,
-              static_cast<size_t>(AIRGAP_MRC_RING_SLOTS) * AIRGAP_MAX_STRIPS *
-              sizeof(airgap::internal::MrcRingSlot));
+  std::memset(receiver->mrc_ring, 0, receiver->mrc_ring_bytes);
   return AIRGAP_OK;
 }
 
@@ -1153,6 +1100,15 @@ airgap_status_t airgap_receiver_ingest_frame(
     stats.recommended_grid = receiver->recommended_grid;
     if (out_stats != nullptr) *out_stats = stats;
     return AIRGAP_NEED_MORE;
+  }
+
+  if ((reg.mode_from_anchor && reg.detected_preset == AIRGAP_PRESET_CONTINUOUS &&
+       (!receiver->fountain_initialized || receiver->active_preset == AIRGAP_PRESET_CONTINUOUS)) ||
+      receiver->active_preset == AIRGAP_PRESET_CONTINUOUS) {
+    receiver->active_preset = AIRGAP_PRESET_CONTINUOUS;
+    receiver->active_grid = reg.detected_grid;
+    return airgap::internal::ingest_continuous_frame(
+        receiver, reg, pixfmt, pixels, width, height, stride_bytes, out_stats);
   }
 
   // Update active_grid (always allowed across frames!) and active_preset (allowed pre-latch or in adaptive stream!)

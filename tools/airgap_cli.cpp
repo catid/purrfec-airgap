@@ -1,5 +1,5 @@
 /*
- * purrfec-airgap (AIRGAP_1.0) — Command-Line Optical File Sender, Receiver & Benchmark Tool
+ * purrfec-airgap (AIRGAP_1.0 v2.0.0) — Command-Line Optical File Sender, Receiver & Benchmark Tool
  * Copyright (c) 2026 Christopher A. Taylor.  All rights reserved.
  * SPDX-License-Identifier: BSD-3-Clause
  */
@@ -31,7 +31,8 @@ static airgap_preset_t parse_preset(const char *s) {
   if (std::strcmp(s, "safe") == 0) return AIRGAP_PRESET_SAFE;
   if (std::strcmp(s, "balanced") == 0) return AIRGAP_PRESET_BALANCED;
   if (std::strcmp(s, "turbo") == 0) return AIRGAP_PRESET_TURBO;
-  std::fprintf(stderr, "Unknown preset '%s' (expected safe, balanced, or turbo)\n", s);
+  if (std::strcmp(s, "continuous") == 0) return AIRGAP_PRESET_CONTINUOUS;
+  std::fprintf(stderr, "Unknown preset '%s' (expected safe, balanced, turbo, or continuous)\n", s);
   std::exit(1);
 }
 
@@ -61,7 +62,7 @@ static bool read_ppm(const std::string &path, uint32_t &w, uint32_t &h, std::vec
   std::string magic;
   uint32_t maxv = 0u;
   if (!(f >> magic >> w >> h >> maxv) || magic != "P6" || maxv != 255u) return false;
-  f.get(); // single whitespace byte after maxval
+  f.get();
   rgb.resize(static_cast<size_t>(w) * h * 3u);
   f.read(reinterpret_cast<char *>(rgb.data()), static_cast<std::streamsize>(rgb.size()));
   return f.gcount() == static_cast<std::streamsize>(rgb.size());
@@ -71,12 +72,18 @@ static int run_info() {
   std::printf("purrfec-airgap v%s (ABI v%u, active SIMD backend: %s)\n",
               airgap_version_string(), airgap_abi_version(),
               airgap_backend_name(airgap_active_backend(AIRGAP_BACKEND_AUTO)));
-  const char *names[3] = {"safe", "balanced", "turbo"};
-  for (uint32_t p = 0u; p < 3u; ++p) {
+  const uint32_t presets[4] = {
+      AIRGAP_PRESET_SAFE,
+      AIRGAP_PRESET_BALANCED,
+      AIRGAP_PRESET_TURBO,
+      AIRGAP_PRESET_CONTINUOUS,
+  };
+  const char *names[4] = {"safe", "balanced", "turbo", "continuous"};
+  for (uint32_t i = 0u; i < 4u; ++i) {
     airgap_preset_info_t info{};
-    airgap_preset_info(p, &info);
-    std::printf("  preset %-8s: K=%u phases, %2u bits/cell, %4u B/strip, %5u B/frame (%.2f MB/s @ 60 Hz)\n",
-                names[p], info.phase_count, info.bits_per_cell,
+    airgap_preset_info(presets[i], &info);
+    std::printf("  preset %-10s: K=%u phases, %4u bits/cell, %5u B/strip, %5u B/frame (%.2f MB/s @ 60 Hz)\n",
+                names[i], info.phase_count, info.bits_per_cell,
                 info.strip_payload_bytes, info.frame_payload_bytes,
                 (info.frame_payload_bytes * 60.0) / 1e6);
   }
@@ -89,9 +96,20 @@ static int run_bench() {
   std::vector<uint8_t> payload(file_bytes);
   for (size_t i = 0; i < file_bytes; ++i) payload[i] = static_cast<uint8_t>((i * 131u + 17u) & 0xFFu);
 
-  const char *pnames[3] = {"Safe (K=3 LDPC-1/2)", "Balanced (K=2 TPC-128x128)", "Turbo (K=2 RS1B-255,223)"};
-  for (uint32_t p = 0u; p < 3u; ++p) {
-    airgap_config_t cfg = airgap::default_config(static_cast<airgap_preset_t>(p), AIRGAP_BACKEND_AUTO);
+  const airgap_preset_t presets[4] = {
+      AIRGAP_PRESET_SAFE,
+      AIRGAP_PRESET_BALANCED,
+      AIRGAP_PRESET_TURBO,
+      AIRGAP_PRESET_CONTINUOUS,
+  };
+  const char *pnames[4] = {
+      "Safe (K=3 LDPC-1/2)",
+      "Balanced (K=2 TPC-128x128)",
+      "Turbo (K=2 RS1B-255,223)",
+      "Continuous (60Hz DPW-Tree)",
+  };
+  for (uint32_t i = 0u; i < 4u; ++i) {
+    airgap_config_t cfg = airgap::default_config(presets[i], AIRGAP_BACKEND_AUTO);
     cfg.max_camera_width = AIRGAP_DEFAULT_WIDTH;
     cfg.max_camera_height = AIRGAP_DEFAULT_HEIGHT;
     cfg.max_transfer_bytes = 524288u;
@@ -118,7 +136,7 @@ static int run_bench() {
     airgap_manifest_t man{};
     if (sender.manifest(man) != AIRGAP_OK) return 1;
     airgap_preset_info_t pinfo{};
-    airgap_preset_info(p, &pinfo);
+    airgap_preset_info(presets[i], &pinfo);
     const uint32_t max_frames = (man.total_blocks + pinfo.strip_count - 1u) / pinfo.strip_count + 32u;
     uint32_t rx_frames = 0u;
     const auto t2 = std::chrono::steady_clock::now();
@@ -135,7 +153,7 @@ static int run_bench() {
     const double total_ms = std::chrono::duration<double, std::milli>(t3 - t2).count();
     const double rx_ms = std::max(0.01, (total_ms / rx_frames) - tx_ms);
     std::printf("  %-26s: render=%5.2f ms (%6.1f FPS), ingest=%5.2f ms (%6.1f FPS), completed 256 KiB in %u frames\n",
-                pnames[p], tx_ms, 1000.0 / tx_ms, rx_ms, 1000.0 / rx_ms, rx_frames);
+                pnames[i], tx_ms, 1000.0 / tx_ms, rx_ms, 1000.0 / rx_ms, rx_frames);
   }
   return 0;
 }
@@ -155,10 +173,17 @@ int main(int argc, char **argv) {
     airgap_preset_t preset = AIRGAP_PRESET_BALANCED;
     airgap_grid_t grid = AIRGAP_GRID_AUTO;
     uint32_t extra_frames = 4u;
-    for (int i = 4; i + 1 < argc; i += 2) {
-      if (std::strcmp(argv[i], "--preset") == 0) preset = parse_preset(argv[i + 1]);
-      else if (std::strcmp(argv[i], "--grid") == 0) grid = parse_grid(argv[i + 1]);
-      else if (std::strcmp(argv[i], "--extra-frames") == 0) extra_frames = static_cast<uint32_t>(std::atoi(argv[i + 1]));
+    uint32_t flags = AIRGAP_FLAG_NONE;
+    for (int i = 4; i < argc; ++i) {
+      if (std::strcmp(argv[i], "--far") == 0) {
+        flags |= AIRGAP_FLAG_CONTINUOUS_FAR;
+      } else if (i + 1 < argc && std::strcmp(argv[i], "--preset") == 0) {
+        preset = parse_preset(argv[++i]);
+      } else if (i + 1 < argc && std::strcmp(argv[i], "--grid") == 0) {
+        grid = parse_grid(argv[++i]);
+      } else if (i + 1 < argc && std::strcmp(argv[i], "--extra-frames") == 0) {
+        extra_frames = static_cast<uint32_t>(std::atoi(argv[++i]));
+      }
     }
     std::ifstream ifs(in_path, std::ios::binary);
     if (!ifs) {
@@ -167,6 +192,7 @@ int main(int argc, char **argv) {
     }
     std::vector<uint8_t> data((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
     airgap_config_t cfg = airgap::default_config(preset, AIRGAP_BACKEND_AUTO, grid);
+    cfg.flags = flags;
     cfg.max_transfer_bytes = std::max<uint64_t>(1048576ULL, data.size() + 4096ULL);
 
     size_t sws_n = 0u;
@@ -178,12 +204,20 @@ int main(int argc, char **argv) {
 
     airgap_manifest_t man{};
     if (sender.manifest(man) != AIRGAP_OK) return 1;
-    const uint32_t eff_grid = (grid == AIRGAP_GRID_AUTO)
-        ? static_cast<uint32_t>(preset == AIRGAP_PRESET_SAFE ? AIRGAP_GRID_WIDE_104X60 : AIRGAP_GRID_DENSE_208X120)
-        : static_cast<uint32_t>(grid);
-    airgap_grid_info_t ginfo{};
-    if (airgap_grid_info(eff_grid, &ginfo) != AIRGAP_OK) return 1;
-    const uint32_t min_frames = (man.total_blocks + ginfo.strip_count - 1u) / ginfo.strip_count;
+    uint32_t min_frames = 1u;
+    if (preset == AIRGAP_PRESET_CONTINUOUS) {
+      airgap_preset_info_t pinfo{};
+      if (airgap_preset_info(preset, &pinfo) != AIRGAP_OK) return 1;
+      const uint32_t blks_per_frame = std::max(1u, pinfo.frame_payload_bytes / std::max(1u, man.block_bytes));
+      min_frames = (man.total_blocks + blks_per_frame - 1u) / blks_per_frame + 2u;
+    } else {
+      const uint32_t eff_grid = (grid == AIRGAP_GRID_AUTO)
+          ? static_cast<uint32_t>(preset == AIRGAP_PRESET_SAFE ? AIRGAP_GRID_WIDE_104X60 : AIRGAP_GRID_DENSE_208X120)
+          : static_cast<uint32_t>(grid);
+      airgap_grid_info_t ginfo{};
+      if (airgap_grid_info(eff_grid, &ginfo) != AIRGAP_OK) return 1;
+      min_frames = (man.total_blocks + ginfo.strip_count - 1u) / ginfo.strip_count;
+    }
     const uint32_t total_frames = min_frames + extra_frames;
 
     std::filesystem::create_directories(out_dir);
@@ -246,6 +280,6 @@ int main(int argc, char **argv) {
     return 0;
   }
 
-  std::fprintf(stderr, "Usage: %s [info | bench | send <in_file> <out_ppm_dir> [--preset safe|balanced|turbo] | recv <in_ppm_dir> <out_file>]\n", argv[0]);
+  std::fprintf(stderr, "Usage: %s [info | bench | send <in_file> <out_ppm_dir> [--preset safe|balanced|turbo|continuous] [--far] | recv <in_ppm_dir> <out_file>]\n", argv[0]);
   return 1;
 }

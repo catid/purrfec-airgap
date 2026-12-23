@@ -133,11 +133,129 @@ static void mrc_accum_wasm(
   }
 }
 
+
+static void dpw_reduce_small_wasm(
+    const int16_t *src, int16_t *nxt, int16_t *dst_modes, size_t N) noexcept {
+  const size_t M = N >> 1u;
+  const size_t sq = M * M;
+  int16_t *out_x  = dst_modes;
+  int16_t *out_xy = dst_modes + sq;
+  int16_t *out_y  = dst_modes + 2u * sq;
+  for (size_t my = 0u; my < M; ++my) {
+    const int16_t *r0 = src + (2u * my) * N;
+    const int16_t *r1 = src + (2u * my + 1u) * N;
+    for (size_t mx = 0u; mx < M; ++mx) {
+      const int16_t d00 = r0[2u * mx], d10 = r0[2u * mx + 1u];
+      const int16_t d01 = r1[2u * mx], d11 = r1[2u * mx + 1u];
+      const int16_t dx0 = static_cast<int16_t>(d00 - d10);
+      const int16_t dx1 = static_cast<int16_t>(d01 - d11);
+      const int16_t sx0 = static_cast<int16_t>(d00 + d10);
+      const int16_t sx1 = static_cast<int16_t>(d01 + d11);
+      const size_t oidx = my * M + mx;
+      nxt[oidx]    = static_cast<int16_t>(static_cast<int16_t>(sx0 + sx1) >> 2);
+      out_x[oidx]  = static_cast<int16_t>(dx0 + dx1);
+      out_xy[oidx] = static_cast<int16_t>(dx0 - dx1);
+      out_y[oidx]  = static_cast<int16_t>(sx0 - sx1);
+    }
+  }
+}
+
+static void dpw_tree64_wasm(const int16_t in_q12[4096], int16_t out_modes[4096]) noexcept {
+  alignas(16) int16_t l1[32 * 32];
+  alignas(16) int16_t l2[16 * 16];
+  alignas(16) int16_t l3[8 * 8];
+  int16_t l4[4 * 4];
+  int16_t l5[2 * 2];
+  int16_t root[1];
+
+  const v128_t hi = wasm_i16x8_splat(2044);
+  const v128_t lo = wasm_i16x8_splat(-2044);
+
+  // l=5: 64x64 -> 32x32 (shift=1, clamp=[-2044, +2044])
+  for (size_t my = 0u; my < 32u; ++my) {
+    const int16_t *r0 = in_q12 + (2u * my) * 64u;
+    const int16_t *r1 = in_q12 + (2u * my + 1u) * 64u;
+    for (size_t blk = 0u; blk < 4u; ++blk) {
+      const v128_t a0 = wasm_i16x8_max(wasm_i16x8_min(wasm_v128_load(r0 + blk * 16u), hi), lo);
+      const v128_t a1 = wasm_i16x8_max(wasm_i16x8_min(wasm_v128_load(r0 + blk * 16u + 8u), hi), lo);
+      const v128_t b0 = wasm_i16x8_max(wasm_i16x8_min(wasm_v128_load(r1 + blk * 16u), hi), lo);
+      const v128_t b1 = wasm_i16x8_max(wasm_i16x8_min(wasm_v128_load(r1 + blk * 16u + 8u), hi), lo);
+      const v128_t d00 = wasm_i16x8_shuffle(a0, a1, 0, 2, 4, 6, 8, 10, 12, 14);
+      const v128_t d10 = wasm_i16x8_shuffle(a0, a1, 1, 3, 5, 7, 9, 11, 13, 15);
+      const v128_t d01 = wasm_i16x8_shuffle(b0, b1, 0, 2, 4, 6, 8, 10, 12, 14);
+      const v128_t d11 = wasm_i16x8_shuffle(b0, b1, 1, 3, 5, 7, 9, 11, 13, 15);
+      const v128_t sx0 = wasm_i16x8_add(d00, d10);
+      const v128_t sx1 = wasm_i16x8_add(d01, d11);
+      const size_t off = my * 32u + blk * 8u;
+      wasm_v128_store(out_modes +    0u + off, wasm_i16x8_sub(d00, d10));
+      wasm_v128_store(out_modes + 1024u + off, wasm_i16x8_sub(d01, d11));
+      wasm_v128_store(out_modes + 2048u + off, wasm_i16x8_sub(sx0, sx1));
+      wasm_v128_store(l1 + off, wasm_i16x8_shr(wasm_i16x8_add(sx0, sx1), 1));
+    }
+  }
+
+  // l=4: 32x32 -> 16x16 (shift=1)
+  for (size_t my = 0u; my < 16u; ++my) {
+    const int16_t *r0 = l1 + (2u * my) * 32u;
+    const int16_t *r1 = l1 + (2u * my + 1u) * 32u;
+    for (size_t blk = 0u; blk < 2u; ++blk) {
+      const v128_t a0 = wasm_v128_load(r0 + blk * 16u);
+      const v128_t a1 = wasm_v128_load(r0 + blk * 16u + 8u);
+      const v128_t b0 = wasm_v128_load(r1 + blk * 16u);
+      const v128_t b1 = wasm_v128_load(r1 + blk * 16u + 8u);
+      const v128_t d00 = wasm_i16x8_shuffle(a0, a1, 0, 2, 4, 6, 8, 10, 12, 14);
+      const v128_t d10 = wasm_i16x8_shuffle(a0, a1, 1, 3, 5, 7, 9, 11, 13, 15);
+      const v128_t d01 = wasm_i16x8_shuffle(b0, b1, 0, 2, 4, 6, 8, 10, 12, 14);
+      const v128_t d11 = wasm_i16x8_shuffle(b0, b1, 1, 3, 5, 7, 9, 11, 13, 15);
+      const v128_t sx0 = wasm_i16x8_add(d00, d10);
+      const v128_t sx1 = wasm_i16x8_add(d01, d11);
+      const size_t off = my * 16u + blk * 8u;
+      wasm_v128_store(out_modes + 3072u + off, wasm_i16x8_sub(d00, d10));
+      wasm_v128_store(out_modes + 3328u + off, wasm_i16x8_sub(d01, d11));
+      wasm_v128_store(out_modes + 3584u + off, wasm_i16x8_sub(sx0, sx1));
+      wasm_v128_store(l2 + off, wasm_i16x8_shr(wasm_i16x8_add(sx0, sx1), 1));
+    }
+  }
+
+  // l=3: 16x16 -> 8x8 (shift=2)
+  for (size_t my = 0u; my < 8u; ++my) {
+    const int16_t *r0 = l2 + (2u * my) * 16u;
+    const int16_t *r1 = l2 + (2u * my + 1u) * 16u;
+    const v128_t a0 = wasm_v128_load(r0), a1 = wasm_v128_load(r0 + 8u);
+    const v128_t b0 = wasm_v128_load(r1), b1 = wasm_v128_load(r1 + 8u);
+    const v128_t d00 = wasm_i16x8_shuffle(a0, a1, 0, 2, 4, 6, 8, 10, 12, 14);
+    const v128_t d10 = wasm_i16x8_shuffle(a0, a1, 1, 3, 5, 7, 9, 11, 13, 15);
+    const v128_t d01 = wasm_i16x8_shuffle(b0, b1, 0, 2, 4, 6, 8, 10, 12, 14);
+    const v128_t d11 = wasm_i16x8_shuffle(b0, b1, 1, 3, 5, 7, 9, 11, 13, 15);
+    const v128_t sx0 = wasm_i16x8_add(d00, d10);
+    const v128_t sx1 = wasm_i16x8_add(d01, d11);
+    const size_t off = my * 8u;
+    wasm_v128_store(out_modes + 3840u + off, wasm_i16x8_sub(d00, d10));
+    wasm_v128_store(out_modes + 3904u + off, wasm_i16x8_sub(d01, d11));
+    wasm_v128_store(out_modes + 3968u + off, wasm_i16x8_sub(sx0, sx1));
+    wasm_v128_store(l3 + off, wasm_i16x8_shr(wasm_i16x8_add(sx0, sx1), 2));
+  }
+
+  dpw_reduce_small_wasm(l3, l4,   out_modes + 4032u, 8u);
+  dpw_reduce_small_wasm(l4, l5,   out_modes + 4080u, 4u);
+  dpw_reduce_small_wasm(l5, root, out_modes + 4092u, 2u);
+  out_modes[4095] = root[0];
+}
+
+static void dpw_tree64_batch_wasm(
+    const int16_t *in_q12, int16_t *out_modes, size_t tile_count) noexcept {
+  for (size_t t = 0u; t < tile_count; ++t) {
+    dpw_tree64_wasm(in_q12 + t * 4096u, out_modes + t * 4096u);
+  }
+}
+
 static const KernelTable kWasmTable = {
     AIRGAP_BACKEND_WASM_SIMD128,
     &fwht8x8_wasm,
     &fwht8x8_batch_wasm,
     &mrc_accum_wasm,
+    &dpw_tree64_wasm,
+    &dpw_tree64_batch_wasm,
 };
 
 } // namespace

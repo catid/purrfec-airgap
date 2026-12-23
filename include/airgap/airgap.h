@@ -10,8 +10,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define AIRGAP_VERSION_MAJOR        1
-#define AIRGAP_VERSION_MINOR        1
+#define AIRGAP_VERSION_MAJOR        2
+#define AIRGAP_VERSION_MINOR        0
 #define AIRGAP_VERSION_PATCH        0
 #define AIRGAP_ABI_VERSION          1u
 #define AIRGAP_WORKSPACE_ALIGN      64u
@@ -65,7 +65,8 @@ typedef enum airgap_preset_t {
   AIRGAP_PRESET_SAFE          = 0,
   AIRGAP_PRESET_BALANCED      = 1,
   AIRGAP_PRESET_TURBO         = 2,
-  AIRGAP_PRESET_NAIVE_CONTROL = 3
+  AIRGAP_PRESET_NAIVE_CONTROL = 3,
+  AIRGAP_PRESET_CONTINUOUS    = 4  /* 60 Hz 4,095-DoF Klein-parity DPW-Tree (16:1 cliff-free 1-way fade) */
 } airgap_preset_t;
 
 typedef enum airgap_grid_t {
@@ -79,7 +80,8 @@ typedef enum airgap_grid_t {
 typedef enum airgap_config_flags_t {
   AIRGAP_FLAG_NONE             = 0u,
   AIRGAP_FLAG_ENABLE_BEACON_RX = 1u << 0, /* Reserve sender camera workspace for airgap_sender_ingest_beacon */
-  AIRGAP_FLAG_ADAPTIVE_STREAM  = 1u << 1  /* Canonical 496 B sub-blocks so live grid+preset steps share 1 fountain */
+  AIRGAP_FLAG_ADAPTIVE_STREAM  = 1u << 1, /* Canonical 496 B sub-blocks so live grid+preset steps share 1 fountain */
+  AIRGAP_FLAG_CONTINUOUS_FAR   = 1u << 2  /* DPW-Tree-Far profile (gamma_c = 0.72, max ultra-far coarse energy) */
 } airgap_config_flags_t;
 
 typedef enum airgap_backend_t {

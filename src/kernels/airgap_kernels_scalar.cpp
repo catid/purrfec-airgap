@@ -75,11 +75,88 @@ static void mrc_accum_scalar(
   }
 }
 
+
+[[maybe_unused]] static inline int16_t clamp2044_i16(int16_t x) noexcept {
+  if (x > 2044) return 2044;
+  if (x < -2044) return -2044;
+  return x;
+}
+
+static void dpw_reduce_scalar(
+    const int16_t *src, int16_t *nxt, int16_t *dst_modes,
+    size_t N, int shift, bool fine_mode, bool clamp_input) noexcept {
+  const size_t M = N >> 1u;
+  const size_t sq = M * M;
+  int16_t *out_a0 = dst_modes;
+  int16_t *out_a1 = dst_modes + sq;
+  int16_t *out_b  = dst_modes + 2u * sq;
+
+  for (size_t my = 0u; my < M; ++my) {
+    const int16_t *r0 = src + (2u * my) * N;
+    const int16_t *r1 = src + (2u * my + 1u) * N;
+    for (size_t mx = 0u; mx < M; ++mx) {
+      int16_t d00 = r0[2u * mx];
+      int16_t d10 = r0[2u * mx + 1u];
+      int16_t d01 = r1[2u * mx];
+      int16_t d11 = r1[2u * mx + 1u];
+      if (clamp_input) {
+        d00 = clamp2044_i16(d00);
+        d10 = clamp2044_i16(d10);
+        d01 = clamp2044_i16(d01);
+        d11 = clamp2044_i16(d11);
+      }
+      const int16_t dx0 = static_cast<int16_t>(d00 - d10);
+      const int16_t dx1 = static_cast<int16_t>(d01 - d11);
+      const int16_t sx0 = static_cast<int16_t>(d00 + d10);
+      const int16_t sx1 = static_cast<int16_t>(d01 + d11);
+      const int16_t dy  = static_cast<int16_t>(sx0 - sx1);
+      const int16_t s   = static_cast<int16_t>(sx0 + sx1);
+      const size_t oidx = my * M + mx;
+      nxt[oidx] = static_cast<int16_t>(s >> shift);
+      if (fine_mode) {
+        out_a0[oidx] = dx0;
+        out_a1[oidx] = dx1;
+        out_b[oidx]  = dy;
+      } else {
+        out_a0[oidx] = static_cast<int16_t>(dx0 + dx1);
+        out_a1[oidx] = static_cast<int16_t>(dx0 - dx1);
+        out_b[oidx]  = dy;
+      }
+    }
+  }
+}
+
+static void dpw_tree64_scalar(const int16_t in_q12[4096], int16_t out_modes[4096]) noexcept {
+  int16_t l1[32 * 32];
+  int16_t l2[16 * 16];
+  int16_t l3[8 * 8];
+  int16_t l4[4 * 4];
+  int16_t l5[2 * 2];
+  int16_t root[1];
+
+  dpw_reduce_scalar(in_q12, l1,   out_modes +    0, 64u, 1, true,  true);
+  dpw_reduce_scalar(l1,     l2,   out_modes + 3072, 32u, 1, true,  false);
+  dpw_reduce_scalar(l2,     l3,   out_modes + 3840, 16u, 2, true,  false);
+  dpw_reduce_scalar(l3,     l4,   out_modes + 4032,  8u, 2, false, false);
+  dpw_reduce_scalar(l4,     l5,   out_modes + 4080,  4u, 2, false, false);
+  dpw_reduce_scalar(l5,     root, out_modes + 4092,  2u, 2, false, false);
+  out_modes[4095] = root[0];
+}
+
+static void dpw_tree64_batch_scalar(
+    const int16_t *in_q12, int16_t *out_modes, size_t tile_count) noexcept {
+  for (size_t t = 0u; t < tile_count; ++t) {
+    dpw_tree64_scalar(in_q12 + t * 4096u, out_modes + t * 4096u);
+  }
+}
+
 static const KernelTable kScalarTable = {
     AIRGAP_BACKEND_SCALAR,
     &fwht8x8_scalar,
     &fwht8x8_batch_scalar,
     &mrc_accum_scalar,
+    &dpw_tree64_scalar,
+    &dpw_tree64_batch_scalar,
 };
 
 #if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)

@@ -47,9 +47,25 @@ static constexpr int32_t kMidLinearQ12 = 1884;
 static constexpr uint32_t kGlareThresholdDn = 250u;
 
 // Beacon CARACAL_FAR ID ranges (strictly disjoint from sender corner anchors {0, 1, 2, 64..191}!)
-static constexpr int32_t kCornerBlBaseId = 64;
-static constexpr int32_t kCornerBlMaxId  = 191;         // 64 + 7-bit mode_word (0..127)
-static constexpr int32_t kBeaconLoBaseId = 512;         // 512 .. 1535 (10 bits: feedback_bits16[0..9])
+static constexpr int32_t kCornerBlBaseId     = 64;
+static constexpr int32_t kCornerBlMaxId      = 191;     // 64 + 7-bit mode_word (0..127)
+static constexpr int32_t kContinuousBlBaseId = 256;     // 256 .. 319 (6-bit continuous DPW-Tree mode word)
+static constexpr int32_t kContinuousBlMaxId  = 319;
+static constexpr int32_t kBeaconLoBaseId     = 512;     // 512 .. 1535 (10 bits: feedback_bits16[0..9])
+
+// Flagship v2.0 AIRGAP_PRESET_CONTINUOUS (60 Hz 4,095-DoF Klein-parity DPW-Tree) constants
+static constexpr uint32_t kContinuousSuperPx       = 64u;
+static constexpr uint32_t kContinuousMarginPx      = 64u;
+static constexpr uint32_t kContinuousBorderWhitePx = 12u;
+static constexpr uint32_t kContinuousAnchorPx      = 180u;
+static constexpr uint32_t kContinuousAnchorAx0[4]  = {12u, 1472u, 1472u, 12u};
+static constexpr uint32_t kContinuousAnchorAy0[4]  = {12u, 12u, 768u, 768u};
+static constexpr uint32_t kContinuousSuperCols     = 24u;  // 24 * 64 = 1536 (x in [64, 1600))
+static constexpr uint32_t kContinuousSuperRows     = 13u;  // 13 * 64 = 832  (y in [64, 896))
+static constexpr uint32_t kContinuousActiveTiles   = 296u; // 312 - 16 corner anchor tiles
+static constexpr uint32_t kContinuousDataTiles     = 256u; // Exact 2^8 payload 64x64 super-cells
+static constexpr uint32_t kContinuousPilotTiles    = 40u;  // 10 pilot 64x64 super-cells x 4 zones
+static constexpr uint32_t kContinuousFineBlockBytes = 112u; // 112 B + 16 B hdr = 128 B = 1 LDPC(2048,1024)
 static constexpr int32_t kBeaconHiBaseId = 1536;        // 1536 .. 2559 (10 bits: crc4 << 6 | feedback_bits16[10..15])
 
 // Known linear Q12 radiances [0..4096] for the 4 gray-rail patches: {0.08, 0.36, 0.64, 0.92}
@@ -158,6 +174,17 @@ static constexpr int32_t kPreEmphTurbo6Q10[6] = {560, 820, 820, 1080, 1080, 1320
 // bits 2..3 = grid_idx (0=COARSE, 1=WIDE, 2=MED, 3=DENSE)
 // bit  4    = adaptive_subblocks (0=native 1-block/strip, 1=canonical 496B sub-blocks)
 // bits 5..6 = session_epoch (0..3, carried in BL anchor ID 64..191; low 5 bits carried in strip Golay hdr24)
+[[maybe_unused]] static inline uint32_t continuous_fountain_block_bytes(uint64_t raw_fbytes) noexcept {
+  return (raw_fbytes <= 524288ULL) ? kContinuousFineBlockBytes : kSafePayloadBytes;
+}
+
+[[maybe_unused]] static inline uint32_t pack_continuous_word6(
+    bool far_profile, bool adaptive_subblocks, uint32_t epoch) noexcept {
+  return (far_profile ? 1u : 0u) |
+         ((adaptive_subblocks ? 1u : 0u) << 1u) |
+         ((epoch & 0xFu) << 2u);
+}
+
 [[maybe_unused]] static inline uint32_t pack_mode_word7(
     uint32_t preset, uint32_t concrete_grid, bool adaptive_subblocks, uint32_t epoch) noexcept {
   const uint32_t g_idx = grid_enum_to_index(concrete_grid) & 0x3u;
@@ -395,6 +422,8 @@ struct ScreenRegistration {
   uint32_t detected_preset;
   uint32_t detected_grid;
   bool detected_adaptive_subblocks;
+  bool detected_continuous_far;
+  bool border_fallback_used;
   bool mode_from_anchor;
   double radial_k1;
   double cam_cx;
@@ -430,6 +459,26 @@ bool register_camera_frame(
 void map_display_to_camera(
     const ScreenRegistration &reg, double disp_x, double disp_y,
     double *out_u, double *out_v) noexcept;
+
+size_t continuous_tx_scratch_bytes() noexcept;
+size_t continuous_rx_state_bytes() noexcept;
+
+airgap_status_t render_continuous_frame(
+    airgap_sender_t *sender,
+    uint32_t frame_seq,
+    uint32_t pixfmt,
+    void *pixels_out,
+    size_t stride_bytes) noexcept;
+
+airgap_status_t ingest_continuous_frame(
+    airgap_receiver_t *receiver,
+    const ScreenRegistration &reg,
+    uint32_t pixfmt,
+    const void *pixels,
+    uint32_t width,
+    uint32_t height,
+    size_t stride_bytes,
+    airgap_frame_stats_t *out_stats) noexcept;
 
 } // namespace airgap::internal
 

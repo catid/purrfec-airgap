@@ -223,11 +223,145 @@ static void mrc_accum_avx2(
   }
 }
 
+
+[[maybe_unused]] static inline void deinterleave16_avx2(
+    __m256i v0, __m256i v1, __m256i &ev, __m256i &od) noexcept {
+  const __m256i shuf = _mm256_setr_epi8(
+      0, 1, 4, 5, 8, 9, 12, 13, 2, 3, 6, 7, 10, 11, 14, 15,
+      0, 1, 4, 5, 8, 9, 12, 13, 2, 3, 6, 7, 10, 11, 14, 15);
+  const __m256i p0 = _mm256_shuffle_epi8(v0, shuf);
+  const __m256i p1 = _mm256_shuffle_epi8(v1, shuf);
+  ev = _mm256_permute4x64_epi64(_mm256_unpacklo_epi64(p0, p1), 0xD8);
+  od = _mm256_permute4x64_epi64(_mm256_unpackhi_epi64(p0, p1), 0xD8);
+}
+
+[[maybe_unused]] static inline void deinterleave8_sse(
+    __m128i v0, __m128i v1, __m128i &ev, __m128i &od) noexcept {
+  const __m128i shuf = _mm_setr_epi8(
+      0, 1, 4, 5, 8, 9, 12, 13, 2, 3, 6, 7, 10, 11, 14, 15);
+  const __m128i p0 = _mm_shuffle_epi8(v0, shuf);
+  const __m128i p1 = _mm_shuffle_epi8(v1, shuf);
+  ev = _mm_unpacklo_epi64(p0, p1);
+  od = _mm_unpackhi_epi64(p0, p1);
+}
+
+static void dpw_reduce_small_avx2(
+    const int16_t *src, int16_t *nxt, int16_t *dst_modes, size_t N) noexcept {
+  const size_t M = N >> 1u;
+  const size_t sq = M * M;
+  int16_t *out_x  = dst_modes;
+  int16_t *out_xy = dst_modes + sq;
+  int16_t *out_y  = dst_modes + 2u * sq;
+  for (size_t my = 0u; my < M; ++my) {
+    const int16_t *r0 = src + (2u * my) * N;
+    const int16_t *r1 = src + (2u * my + 1u) * N;
+    for (size_t mx = 0u; mx < M; ++mx) {
+      const int16_t d00 = r0[2u * mx], d10 = r0[2u * mx + 1u];
+      const int16_t d01 = r1[2u * mx], d11 = r1[2u * mx + 1u];
+      const int16_t dx0 = static_cast<int16_t>(d00 - d10);
+      const int16_t dx1 = static_cast<int16_t>(d01 - d11);
+      const int16_t sx0 = static_cast<int16_t>(d00 + d10);
+      const int16_t sx1 = static_cast<int16_t>(d01 + d11);
+      const size_t oidx = my * M + mx;
+      nxt[oidx]    = static_cast<int16_t>(static_cast<int16_t>(sx0 + sx1) >> 2);
+      out_x[oidx]  = static_cast<int16_t>(dx0 + dx1);
+      out_xy[oidx] = static_cast<int16_t>(dx0 - dx1);
+      out_y[oidx]  = static_cast<int16_t>(sx0 - sx1);
+    }
+  }
+}
+
+static void dpw_tree64_avx2(const int16_t in_q12[4096], int16_t out_modes[4096]) noexcept {
+  alignas(32) int16_t l1[32 * 32];
+  alignas(32) int16_t l2[16 * 16];
+  alignas(32) int16_t l3[8 * 8];
+  int16_t l4[4 * 4];
+  int16_t l5[2 * 2];
+  int16_t root[1];
+
+  const __m256i hi = _mm256_set1_epi16(2044);
+  const __m256i lo = _mm256_set1_epi16(-2044);
+
+  // l=5: 64x64 -> 32x32 (shift=1, clamp=[-2044, +2044])
+  for (size_t my = 0u; my < 32u; ++my) {
+    const int16_t *r0 = in_q12 + (2u * my) * 64u;
+    const int16_t *r1 = in_q12 + (2u * my + 1u) * 64u;
+    for (size_t blk = 0u; blk < 2u; ++blk) {
+      __m256i a0 = _mm256_max_epi16(_mm256_min_epi16(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(r0 + blk * 32u)), hi), lo);
+      __m256i a1 = _mm256_max_epi16(_mm256_min_epi16(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(r0 + blk * 32u + 16u)), hi), lo);
+      __m256i b0 = _mm256_max_epi16(_mm256_min_epi16(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(r1 + blk * 32u)), hi), lo);
+      __m256i b1 = _mm256_max_epi16(_mm256_min_epi16(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(r1 + blk * 32u + 16u)), hi), lo);
+      __m256i d00, d10, d01, d11;
+      deinterleave16_avx2(a0, a1, d00, d10);
+      deinterleave16_avx2(b0, b1, d01, d11);
+      const __m256i dx0 = _mm256_sub_epi16(d00, d10);
+      const __m256i dx1 = _mm256_sub_epi16(d01, d11);
+      const __m256i sx0 = _mm256_add_epi16(d00, d10);
+      const __m256i sx1 = _mm256_add_epi16(d01, d11);
+      const size_t off = my * 32u + blk * 16u;
+      _mm256_storeu_si256(reinterpret_cast<__m256i *>(out_modes +    0u + off), dx0);
+      _mm256_storeu_si256(reinterpret_cast<__m256i *>(out_modes + 1024u + off), dx1);
+      _mm256_storeu_si256(reinterpret_cast<__m256i *>(out_modes + 2048u + off), _mm256_sub_epi16(sx0, sx1));
+      _mm256_store_si256(reinterpret_cast<__m256i *>(l1 + off), _mm256_srai_epi16(_mm256_add_epi16(sx0, sx1), 1));
+    }
+  }
+
+  // l=4: 32x32 -> 16x16 (shift=1)
+  for (size_t my = 0u; my < 16u; ++my) {
+    const int16_t *r0 = l1 + (2u * my) * 32u;
+    const int16_t *r1 = l1 + (2u * my + 1u) * 32u;
+    __m256i d00, d10, d01, d11;
+    deinterleave16_avx2(_mm256_load_si256(reinterpret_cast<const __m256i *>(r0)),
+                        _mm256_load_si256(reinterpret_cast<const __m256i *>(r0 + 16u)), d00, d10);
+    deinterleave16_avx2(_mm256_load_si256(reinterpret_cast<const __m256i *>(r1)),
+                        _mm256_load_si256(reinterpret_cast<const __m256i *>(r1 + 16u)), d01, d11);
+    const __m256i sx0 = _mm256_add_epi16(d00, d10);
+    const __m256i sx1 = _mm256_add_epi16(d01, d11);
+    const size_t off = my * 16u;
+    _mm256_storeu_si256(reinterpret_cast<__m256i *>(out_modes + 3072u + off), _mm256_sub_epi16(d00, d10));
+    _mm256_storeu_si256(reinterpret_cast<__m256i *>(out_modes + 3328u + off), _mm256_sub_epi16(d01, d11));
+    _mm256_storeu_si256(reinterpret_cast<__m256i *>(out_modes + 3584u + off), _mm256_sub_epi16(sx0, sx1));
+    _mm256_store_si256(reinterpret_cast<__m256i *>(l2 + off), _mm256_srai_epi16(_mm256_add_epi16(sx0, sx1), 1));
+  }
+
+  // l=3: 16x16 -> 8x8 (shift=2)
+  for (size_t my = 0u; my < 8u; ++my) {
+    const int16_t *r0 = l2 + (2u * my) * 16u;
+    const int16_t *r1 = l2 + (2u * my + 1u) * 16u;
+    __m128i d00, d10, d01, d11;
+    deinterleave8_sse(_mm_load_si128(reinterpret_cast<const __m128i *>(r0)),
+                      _mm_load_si128(reinterpret_cast<const __m128i *>(r0 + 8u)), d00, d10);
+    deinterleave8_sse(_mm_load_si128(reinterpret_cast<const __m128i *>(r1)),
+                      _mm_load_si128(reinterpret_cast<const __m128i *>(r1 + 8u)), d01, d11);
+    const __m128i sx0 = _mm_add_epi16(d00, d10);
+    const __m128i sx1 = _mm_add_epi16(d01, d11);
+    const size_t off = my * 8u;
+    _mm_storeu_si128(reinterpret_cast<__m128i *>(out_modes + 3840u + off), _mm_sub_epi16(d00, d10));
+    _mm_storeu_si128(reinterpret_cast<__m128i *>(out_modes + 3904u + off), _mm_sub_epi16(d01, d11));
+    _mm_storeu_si128(reinterpret_cast<__m128i *>(out_modes + 3968u + off), _mm_sub_epi16(sx0, sx1));
+    _mm_store_si128(reinterpret_cast<__m128i *>(l3 + off), _mm_srai_epi16(_mm_add_epi16(sx0, sx1), 2));
+  }
+
+  dpw_reduce_small_avx2(l3, l4,   out_modes + 4032u, 8u);
+  dpw_reduce_small_avx2(l4, l5,   out_modes + 4080u, 4u);
+  dpw_reduce_small_avx2(l5, root, out_modes + 4092u, 2u);
+  out_modes[4095] = root[0];
+}
+
+static void dpw_tree64_batch_avx2(
+    const int16_t *in_q12, int16_t *out_modes, size_t tile_count) noexcept {
+  for (size_t t = 0u; t < tile_count; ++t) {
+    dpw_tree64_avx2(in_q12 + t * 4096u, out_modes + t * 4096u);
+  }
+}
+
 static const KernelTable kAvx2Table = {
     AIRGAP_BACKEND_AVX2,
     &fwht8x8_avx2,
     &fwht8x8_batch_avx2,
     &mrc_accum_avx2,
+    &dpw_tree64_avx2,
+    &dpw_tree64_batch_avx2,
 };
 
 } // namespace

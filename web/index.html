@@ -8,7 +8,7 @@
 </head>
 <body>
   <header>
-    <h1>purrfec-airgap <span class="subtitle">v1.1.0 Multi-Grid &amp; Duplex Optical Bridge</span></h1>
+    <h1>purrfec-airgap <span class="subtitle">v2.0.0 Continuous DPW-Tree &amp; Duplex Optical Bridge</span></h1>
     <div>
       <span id="wasmBadge" class="badge">Loading Freestanding WASM…</span>
     </div>
@@ -28,8 +28,9 @@
         </label>
         <button id="demoFileBtn" type="button">Load 64 KiB Self-Test</button>
         <select id="presetSelect" aria-label="Modulation preset">
+          <option value="4" selected>Continuous (60 Hz DPW-Tree · 16× Cliff-Free)</option>
           <option value="0">Safe (K=3 Mono + LDPC 1/2)</option>
-          <option value="1" selected>Balanced (K=2 YCoCg-R + TPC)</option>
+          <option value="1">Balanced (K=2 YCoCg-R + TPC)</option>
           <option value="2">Turbo (K=2 YCoCg-R + Soft RS1B)</option>
         </select>
         <select id="gridSelect" aria-label="Cell grid density">

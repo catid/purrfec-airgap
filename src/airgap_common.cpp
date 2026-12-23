@@ -380,10 +380,11 @@ bool validate_config(const airgap_config_t *cfg) noexcept {
   if (cfg->abi_version != AIRGAP_ABI_VERSION || cfg->struct_size != sizeof(airgap_config_t)) {
     return false;
   }
-  if (cfg->preset > AIRGAP_PRESET_NAIVE_CONTROL) return false;
+  if (cfg->preset > AIRGAP_PRESET_CONTINUOUS) return false;
   if (cfg->grid > AIRGAP_GRID_DENSE_208X120) return false;
   if ((cfg->flags & ~(static_cast<uint32_t>(AIRGAP_FLAG_ENABLE_BEACON_RX) |
-                      static_cast<uint32_t>(AIRGAP_FLAG_ADAPTIVE_STREAM))) != 0u) {
+                      static_cast<uint32_t>(AIRGAP_FLAG_ADAPTIVE_STREAM) |
+                      static_cast<uint32_t>(AIRGAP_FLAG_CONTINUOUS_FAR))) != 0u) {
     return false;
   }
   if (cfg->backend > AIRGAP_BACKEND_WASM_SIMD128) return false;
@@ -497,7 +498,7 @@ uint32_t airgap_abi_version(void) {
 }
 
 const char *airgap_version_string(void) {
-  return "1.1.0";
+  return "2.0.0";
 }
 
 const char *airgap_status_string(airgap_status_t status) {
@@ -604,6 +605,15 @@ airgap_status_t airgap_preset_info(uint32_t preset, airgap_preset_info_t *out) {
       info.frame_payload_bytes = airgap::internal::kBalancedPayloadBytes * info.strip_count;
       info.inner_wire_bits = 16384u;
       info.inner_data_bytes = 1592u;
+      break;
+    case AIRGAP_PRESET_CONTINUOUS:
+      info.phase_count = 2u;
+      info.bits_per_cell = 4095u;
+      info.strip_count = 6u; /* 6 dyadic DPW-Tree octave tiers (p = 32, 16, 8, 4, 2, 1) */
+      info.strip_payload_bytes = airgap::internal::kContinuousFineBlockBytes;
+      info.frame_payload_bytes = 52710u; /* Mean per-refresh close-up payload across Even/Odd (3.16 MB/s @ 60 Hz) */
+      info.inner_wire_bits = 493184u;    /* Mean coded wire bits per refresh across 256 data 64x64 super-cells */
+      info.inner_data_bytes = 52710u;
       break;
     default:
       return AIRGAP_ERR_INVALID_ARG;

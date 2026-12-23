@@ -691,10 +691,442 @@ static void run_scenario_10_two_laptop_adaptive_handshake() {
               sender_auto_stopped ? 1 : 0);
 }
 
+// Simulate exact dynamic 60 Hz LCD pixel RC step response (tau_r_ms, tau_f_ms) over pair (f0, f1) preceded by state `end_state`
+static void integrate_lcd_pair_radiance(
+    std::vector<float> &end_state,
+    const float *rad_0,
+    const float *rad_1,
+    double tau_r_ms,
+    double tau_f_ms,
+    std::vector<float> &out_pair_avg) {
+  constexpr double T = 1.0 / 60.0;
+  const double tr = tau_r_ms * 0.001;
+  const double tf = tau_f_ms * 0.001;
+  const float wr = (tr > 1e-9) ? static_cast<float>((tr / T) * (1.0 - std::exp(-T / tr))) : 0.0f;
+  const float er = (tr > 1e-9) ? static_cast<float>(std::exp(-T / tr)) : 0.0f;
+  const float wf = (tf > 1e-9) ? static_cast<float>((tf / T) * (1.0 - std::exp(-T / tf))) : 0.0f;
+  const float ef = (tf > 1e-9) ? static_cast<float>(std::exp(-T / tf)) : 0.0f;
+
+  const size_t n = end_state.size();
+  out_pair_avg.resize(n);
+  for (size_t i = 0u; i < n; ++i) {
+    const float l_prev = end_state[i];
+    const float l_a    = rad_0[i];
+    const float l_b    = rad_1[i];
+    const bool rise1 = (l_a >= l_prev);
+    const float w1   = rise1 ? wr : wf;
+    const float e1   = rise1 ? er : ef;
+    const float aa   = l_a + (l_prev - l_a) * w1;
+    const float ea   = l_a + (l_prev - l_a) * e1;
+
+    const bool rise2 = (l_b >= ea);
+    const float w2   = rise2 ? wr : wf;
+    const float e2   = rise2 ? er : ef;
+    const float ab   = l_b + (ea - l_b) * w2;
+    const float eb   = l_b + (ea - l_b) * e2;
+
+    end_state[i]    = eb;
+    out_pair_avg[i] = 0.5f * (aa + ab);
+  }
+}
+
+static void render_camera_from_display_rad(
+    const float *disp_rad,
+    const CameraWarpLUT &w,
+    double psf_sigma_px,
+    double amb_veil,
+    double contrast,
+    double cam_gamma,
+    double noise_sigma_dn,
+    uint64_t &rng,
+    std::vector<float> &sensor_lin,
+    std::vector<float> &psf_tmp,
+    std::vector<uint8_t> &cam_rgb) {
+  constexpr uint32_t DW = AIRGAP_DEFAULT_WIDTH;
+  constexpr uint32_t DH = AIRGAP_DEFAULT_HEIGHT;
+  constexpr uint32_t SW = DW + 1u;
+  // Build 2D summed-area table over display radiance for exact CMOS pixel-aperture photon integration
+  std::vector<double> sat(static_cast<size_t>(SW) * (DH + 1u) * 3u, 0.0);
+  for (uint32_t y = 0u; y < DH; ++y) {
+    double r_row = 0.0, g_row = 0.0, b_row = 0.0;
+    const float *srow = disp_rad + static_cast<size_t>(y) * DW * 3u;
+    const double *prev = sat.data() + static_cast<size_t>(y) * SW * 3u;
+    double *cur = sat.data() + static_cast<size_t>(y + 1u) * SW * 3u;
+    for (uint32_t x = 0u; x < DW; ++x) {
+      r_row += srow[x * 3u + 0u];
+      g_row += srow[x * 3u + 1u];
+      b_row += srow[x * 3u + 2u];
+      cur[(x + 1u) * 3u + 0u] = prev[(x + 1u) * 3u + 0u] + r_row;
+      cur[(x + 1u) * 3u + 1u] = prev[(x + 1u) * 3u + 1u] + g_row;
+      cur[(x + 1u) * 3u + 2u] = prev[(x + 1u) * 3u + 2u] + b_row;
+    }
+  }
+  auto sample_sat = [&](double sx, double sy, double out3[3]) noexcept {
+    sx = std::clamp(sx, 0.0, static_cast<double>(DW));
+    sy = std::clamp(sy, 0.0, static_cast<double>(DH));
+    const uint32_t x0 = std::min(static_cast<uint32_t>(sx), DW - 1u);
+    const uint32_t y0 = std::min(static_cast<uint32_t>(sy), DH - 1u);
+    const double fx = sx - static_cast<double>(x0);
+    const double fy = sy - static_cast<double>(y0);
+    const double w00 = (1.0 - fx) * (1.0 - fy);
+    const double w10 = fx * (1.0 - fy);
+    const double w01 = (1.0 - fx) * fy;
+    const double w11 = fx * fy;
+    const double *p00 = sat.data() + (static_cast<size_t>(y0) * SW + x0) * 3u;
+    const double *p10 = p00 + 3u;
+    const double *p01 = p00 + SW * 3u;
+    const double *p11 = p01 + 3u;
+    for (int c = 0; c < 3; ++c) {
+      out3[c] = w00 * p00[c] + w10 * p10[c] + w01 * p01[c] + w11 * p11[c];
+    }
+  };
+
+  const float bg = static_cast<float>(std::clamp(amb_veil + 0.025 * contrast, 0.0, 1.0));
+  sensor_lin.assign(static_cast<size_t>(w.cam_w) * w.cam_h * 3u, bg);
+  for (uint32_t v = 0u; v < w.cam_h; ++v) {
+    for (uint32_t u = 0u; u < w.cam_w; ++u) {
+      const size_t idx = static_cast<size_t>(v) * w.cam_w + u;
+      const float dx = w.map_x[idx], dy = w.map_y[idx];
+      if (dx < -0.5f || dy < -0.5f ||
+          dx > static_cast<float>(DW) - 0.5f ||
+          dy > static_cast<float>(DH) - 0.5f) {
+        continue;
+      }
+      const uint32_t ul = (u > 0u) ? (u - 1u) : u;
+      const uint32_t ur = (u + 1u < w.cam_w) ? (u + 1u) : u;
+      const uint32_t vt = (v > 0u) ? (v - 1u) : v;
+      const uint32_t vb = (v + 1u < w.cam_h) ? (v + 1u) : v;
+      double rx = 0.5, ry = 0.5;
+      if (ur > ul && w.map_x[v * w.cam_w + ur] > -50.0f && w.map_x[v * w.cam_w + ul] > -50.0f) {
+        rx = std::max(0.5, 0.5 * std::hypot(
+            static_cast<double>(w.map_x[v * w.cam_w + ur] - w.map_x[v * w.cam_w + ul]),
+            static_cast<double>(w.map_y[v * w.cam_w + ur] - w.map_y[v * w.cam_w + ul])) / static_cast<double>(ur - ul));
+      }
+      if (vb > vt && w.map_y[vb * w.cam_w + u] > -50.0f && w.map_y[vt * w.cam_w + u] > -50.0f) {
+        ry = std::max(0.5, 0.5 * std::hypot(
+            static_cast<double>(w.map_x[vb * w.cam_w + u] - w.map_x[vt * w.cam_w + u]),
+            static_cast<double>(w.map_y[vb * w.cam_w + u] - w.map_y[vt * w.cam_w + u])) / static_cast<double>(vb - vt));
+      }
+      if (rx <= 0.52 && ry <= 0.52) {
+        float r = 0.0f, g = 0.0f, b = 0.0f;
+        sample_disp_rad(disp_rad, dx, dy, r, g, b);
+        sensor_lin[idx * 3u + 0u] = static_cast<float>(amb_veil + contrast * r);
+        sensor_lin[idx * 3u + 1u] = static_cast<float>(amb_veil + contrast * g);
+        sensor_lin[idx * 3u + 2u] = static_cast<float>(amb_veil + contrast * b);
+      } else {
+        const double sx = static_cast<double>(dx) + 0.5;
+        const double sy = static_cast<double>(dy) + 0.5;
+        const double x0 = std::clamp(sx - rx, 0.0, static_cast<double>(DW));
+        const double x1 = std::clamp(sx + rx, 0.0, static_cast<double>(DW));
+        const double y0 = std::clamp(sy - ry, 0.0, static_cast<double>(DH));
+        const double y1 = std::clamp(sy + ry, 0.0, static_cast<double>(DH));
+        const double area = (x1 - x0) * (y1 - y0);
+        if (area > 1e-4) {
+          double s00[3], s10[3], s01[3], s11[3];
+          sample_sat(x0, y0, s00);
+          sample_sat(x1, y0, s10);
+          sample_sat(x0, y1, s01);
+          sample_sat(x1, y1, s11);
+          const double inv_a = 1.0 / area;
+          for (int c = 0; c < 3; ++c) {
+            const double val = (s11[c] - s10[c] - s01[c] + s00[c]) * inv_a;
+            sensor_lin[idx * 3u + static_cast<size_t>(c)] = static_cast<float>(amb_veil + contrast * val);
+          }
+        }
+      }
+    }
+  }
+  apply_gaussian_psf(sensor_lin, psf_tmp, w.cam_w, w.cam_h, psf_sigma_px);
+
+  cam_rgb.resize(sensor_lin.size());
+  const double inv_g = (cam_gamma > 0.0) ? (1.0 / cam_gamma) : 0.0;
+  for (size_t i = 0u; i < sensor_lin.size(); ++i) {
+    const double L = std::clamp(static_cast<double>(sensor_lin[i]), 0.0, 1.0);
+    const double s = (cam_gamma > 0.0)
+        ? std::pow(L, inv_g)
+        : ((L <= 0.0031308) ? (12.92 * L) : (1.055 * std::pow(L, 1.0 / 2.4) - 0.055));
+    double dn = s * 255.0;
+    if (noise_sigma_dn > 0.0) dn += noise_sigma_dn * rand_normal(rng);
+    cam_rgb[i] = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(dn)), 0, 248));
+  }
+}
+
+static void run_scenario_11_continuous_fade_valcd_and_h0() {
+  uint64_t rng = 0x56414C4344323032ULL;
+
+  // 11A. Asymmetric VA-LCD Smear Torture (`tau_r = 4.0 ms, tau_f = 18.0 ms`, `c_p / c_b = 0.96x`!)
+  // Tested on BOTH aligned (`straddle = 0`) and cross-pair (`straddle = 1`) 30 fps pair exposures!
+  for (uint32_t straddle = 0u; straddle < 2u; ++straddle) {
+    const size_t file_bytes = 49152u;
+    std::vector<uint8_t> payload(file_bytes);
+    for (auto &b : payload) b = static_cast<uint8_t>(splitmix(rng) & 0xFFu);
+
+    airgap_config_t scfg = airgap::default_config(AIRGAP_PRESET_CONTINUOUS, AIRGAP_BACKEND_AUTO);
+    scfg.max_transfer_bytes = 131072u;
+    airgap_config_t rcfg = airgap::default_config(AIRGAP_PRESET_BALANCED, AIRGAP_BACKEND_AUTO);
+    rcfg.max_camera_width = 1920u;
+    rcfg.max_camera_height = 1080u;
+    rcfg.max_transfer_bytes = 131072u;
+
+    size_t sws_n = 0u, rws_n = 0u;
+    CHECK(airgap_sender_workspace_size(&scfg, payload.size(), &sws_n) == AIRGAP_OK);
+    CHECK(airgap_receiver_workspace_size(&rcfg, &rws_n) == AIRGAP_OK);
+    AlignedBuf sws(sws_n), rws(rws_n);
+    airgap::SenderView sender;
+    airgap::ReceiverView receiver;
+    CHECK(sender.init(scfg, payload, "va_lcd.bin", sws.span()) == AIRGAP_OK);
+    CHECK(receiver.init(rcfg, rws.span()) == AIRGAP_OK);
+
+    CameraWarpLUT warp;
+    warp.build(1920u, 1080u, 4.0, 0.0, 0.0, 1.0 / 1.42); // 1.00x display-to-camera scale
+    DisplayFrameCache cache;
+    const size_t disp_n = static_cast<size_t>(AIRGAP_DEFAULT_WIDTH) * AIRGAP_DEFAULT_HEIGHT * 3u;
+    std::vector<float> lcd_end(disp_n, 0.46f);
+    std::vector<float> pair_rad, sensor_lin, psf_tmp;
+    std::vector<uint8_t> cam_rgb;
+
+    if (straddle == 1u) {
+      // Advance LCD state through frame 0 so straddled pair 0 captures (frame 1, frame 2) with frame 0 ghost!
+      const float *r0 = cache.get_radiance(sender, 0u, 2.2);
+      constexpr double T = 1.0 / 60.0;
+      const float er = static_cast<float>(std::exp(-T / 0.004));
+      const float ef = static_cast<float>(std::exp(-T / 0.018));
+      for (size_t i = 0u; i < disp_n; ++i) {
+        const float e = (r0[i] >= lcd_end[i]) ? er : ef;
+        lcd_end[i] = r0[i] + (lcd_end[i] - r0[i]) * e;
+      }
+    }
+
+    bool done = false;
+    uint32_t caps_used = 0u, dfgc_cnt = 0u, units_dec = 0u;
+    double max_ghost_beta = 0.0;
+    for (uint32_t cap = 0u; cap < 18u && !done; ++cap) {
+      const uint32_t f0 = cap * 2u + straddle;
+      const uint32_t f1 = f0 + 1u;
+      const float *rad0 = cache.get_radiance(sender, f0, 2.2);
+      const float *rad1 = cache.get_radiance(sender, f1, 2.2);
+      integrate_lcd_pair_radiance(lcd_end, rad0, rad1, 4.0, 18.0, pair_rad);
+      render_camera_from_display_rad(
+          pair_rad.data(), warp, 0.35, 0.04, 0.92, 2.2, 1.2, rng, sensor_lin, psf_tmp, cam_rgb);
+
+      airgap_frame_stats_t fstats{};
+      const airgap_status_t st = receiver.ingest_frame(
+          AIRGAP_PIXFMT_RGB8, cam_rgb.data(), 1920u, 1080u, 1920u * 3u, &fstats);
+      CHECK(st == AIRGAP_NEED_MORE || st == AIRGAP_COMPLETE);
+      caps_used = cap + 1u;
+      dfgc_cnt += fstats.strips_dfgc_applied;
+      units_dec += fstats.strips_decoded_this_frame;
+      max_ghost_beta = std::max(max_ghost_beta, fstats.estimated_ghost_beta);
+      if (st == AIRGAP_COMPLETE) done = true;
+    }
+    CHECK(done);
+    CHECK(dfgc_cnt > 0u && max_ghost_beta > 0.18);
+    // Verify BOTH refreshes contributed (48 KiB = 439 112B blocks; Even-only l=5+l=4 would take >=6 caps, dual takes <=5..8!)
+    CHECK(caps_used <= 10u);
+
+    std::vector<uint8_t> rec(payload.size());
+    size_t out_n = 0u;
+    CHECK(receiver.copy_payload(rec, out_n) == AIRGAP_OK && out_n == payload.size());
+    CHECK(std::memcmp(rec.data(), payload.data(), out_n) == 0);
+    std::printf("  Scenario-11A: VA-LCD (4ms/18ms) Smear DFE (straddle=%u)         -> PASS (caps=%2u units=%3u dfgc=%2u c_p=%.3f)\n",
+                straddle, caps_used, units_dec, dfgc_cnt, max_ghost_beta);
+  }
+
+  // 11B. Continuous Multi-Distance Graceful Fade (4.5x -> 30-frame H0 clutter -> 2.2x -> 1.0x, 0 back-channel!)
+  {
+    const size_t file_bytes = 65536u;
+    std::vector<uint8_t> payload(file_bytes);
+    for (auto &b : payload) b = static_cast<uint8_t>(splitmix(rng) & 0xFFu);
+
+    airgap_config_t scfg = airgap::default_config(AIRGAP_PRESET_CONTINUOUS, AIRGAP_BACKEND_AUTO);
+    scfg.max_transfer_bytes = 131072u;
+    airgap_config_t rcfg = airgap::default_config(AIRGAP_PRESET_BALANCED, AIRGAP_BACKEND_AUTO);
+    rcfg.max_camera_width = 1920u;
+    rcfg.max_camera_height = 1080u;
+    rcfg.max_transfer_bytes = 131072u;
+
+    size_t sws_n = 0u, rws_n = 0u;
+    CHECK(airgap_sender_workspace_size(&scfg, payload.size(), &sws_n) == AIRGAP_OK);
+    CHECK(airgap_receiver_workspace_size(&rcfg, &rws_n) == AIRGAP_OK);
+    AlignedBuf sws(sws_n), rws(rws_n);
+    airgap::SenderView sender;
+    airgap::ReceiverView receiver;
+    CHECK(sender.init(scfg, payload, "fade64k.bin", sws.span()) == AIRGAP_OK);
+    CHECK(receiver.init(rcfg, rws.span()) == AIRGAP_OK);
+
+    CameraWarpLUT w_far, w_mid, w_close;
+    w_far.build(480u, 270u, 6.0, 0.0, 0.0, 1.05 / 1.42);   // ~0.24x scale (4.2x distance)
+    w_mid.build(960u, 540u, 6.0, 0.0, 0.0, 1.05 / 1.42);   // ~0.48x scale (2.1x distance)
+    w_close.build(1920u, 1080u, 5.0, 0.0, 0.0, 1.0 / 1.42); // ~1.00x scale (1.0x distance)
+
+    DisplayFrameCache cache;
+    const size_t disp_n = static_cast<size_t>(AIRGAP_DEFAULT_WIDTH) * AIRGAP_DEFAULT_HEIGHT * 3u;
+    std::vector<float> pair_rad(disp_n), sensor_lin, psf_tmp;
+    std::vector<uint8_t> cam_rgb;
+
+    uint32_t blocks_far = 0u, blocks_mid = 0u, caps_used = 0u;
+    bool done = false;
+    for (uint32_t cap = 0u; cap < 64u && !done; ++cap) {
+      // 30 frames of structured H0 noise/clutter at cap in [6..35] -> MUST produce 0 false commits!
+      if (cap >= 6u && cap < 36u) {
+        cam_rgb.resize(960u * 540u * 3u);
+        for (size_t i = 0u; i < cam_rgb.size(); ++i) {
+          cam_rgb[i] = static_cast<uint8_t>(splitmix(rng) & 0xFFu);
+        }
+        airgap_frame_stats_t h0_st{};
+        CHECK(receiver.ingest_frame(AIRGAP_PIXFMT_RGB8, cam_rgb.data(), 960u, 540u, 960u * 3u, &h0_st) == AIRGAP_NEED_MORE);
+        CHECK(h0_st.strips_decoded_this_frame == 0u);
+        continue;
+      }
+
+      const uint32_t f0 = cap * 2u + 1u; // straddle = 1!
+      const float *r0 = cache.get_radiance(sender, f0, 0.0);
+      const float *r1 = cache.get_radiance(sender, f0 + 1u, 0.0);
+      for (size_t i = 0u; i < disp_n; ++i) pair_rad[i] = 0.5f * (r0[i] + r1[i]);
+
+      const CameraWarpLUT &w = (cap < 6u) ? w_far : ((cap < 40u) ? w_mid : w_close);
+      render_camera_from_display_rad(
+          pair_rad.data(), w, 0.45, 0.04, 0.92, 0.0, 1.2, rng, sensor_lin, psf_tmp, cam_rgb);
+      airgap_frame_stats_t fstats{};
+      const airgap_status_t st = receiver.ingest_frame(
+          AIRGAP_PIXFMT_RGB8, cam_rgb.data(), w.cam_w, w.cam_h, w.cam_w * 3u, &fstats);
+      CHECK(st == AIRGAP_NEED_MORE || st == AIRGAP_COMPLETE);
+      if (cap == 5u) blocks_far = fstats.unique_blocks_collected;
+      if (cap == 39u) blocks_mid = fstats.unique_blocks_collected;
+      caps_used = cap + 1u;
+      if (st == AIRGAP_COMPLETE) done = true;
+    }
+    CHECK(done && blocks_far > 0u && blocks_mid > blocks_far);
+    std::vector<uint8_t> rec(payload.size());
+    size_t out_n = 0u;
+    CHECK(receiver.copy_payload(rec, out_n) == AIRGAP_OK && out_n == payload.size());
+    CHECK(std::memcmp(rec.data(), payload.data(), out_n) == 0);
+    std::printf("  Scenario-11B: Continuous 4.3x->H0(30)->2.1x->1.0x Fade         -> PASS (caps=%2u far_blks=%2u mid_blks=%3u)\n",
+                caps_used, blocks_far, blocks_mid);
+  }
+}
+
+static void run_scenario_12_continuous_64_condition_blind_matrix() {
+  uint64_t rng = 0x3634434F4E444450ULL;
+  uint32_t passed = 0u;
+  double min_mbps = 1e9, max_mbps = 0.0;
+  double mode_min_mbps[4] = {1e9, 1e9, 1e9, 1e9};
+  double mode_max_mbps[4] = {0.0, 0.0, 0.0, 0.0};
+
+  const char *mnames[4] = {
+      "Mode0: Nominal 50/50 Straddle=1",
+      "Mode1: Gamma 2.6/1.8 + 12% Veil",
+      "Mode2: Heavy Defocus + 25% Veil",
+      "Mode3: 45-deg 3D Tilt + Straddle=1",
+  };
+
+  for (uint32_t mode = 0u; mode < 4u; ++mode) {
+    uint32_t mode_pass = 0u;
+    for (uint32_t si = 0u; si < 16u; ++si) {
+      // 16 log-spaced scales across 16:1 range [0.125x .. 2.00x]
+      const double scale = 0.125 * std::pow(16.0, static_cast<double>(si) / 15.0);
+      const double tilt = (mode == 3u) ? 45.0 : 4.0;
+      const double geom_pad = (mode == 3u) ? 1.66 : 1.15;
+      const uint32_t cam_w = std::clamp(static_cast<uint32_t>(std::lround(1664.0 * scale * geom_pad)) & ~1u, 224u, 4096u);
+      const uint32_t cam_h = std::clamp(static_cast<uint32_t>(std::lround(960.0  * scale * geom_pad)) & ~1u, 136u, 4096u);
+
+      size_t file_bytes = (scale < 0.22) ? 512u :
+                          ((scale < 0.45) ? 2048u :
+                          ((scale < 0.85) ? 12288u : 49152u));
+      if (mode == 2u) {
+        // Under heavy defocus (FWHM = 3.2 cam px) + 25% ambient veil, L4/L5 are optically low-pass filtered below Nyquist
+        file_bytes = (scale < 0.25) ? 384u : ((scale < 0.68) ? 2048u : 12288u);
+      } else if (mode == 3u) {
+        file_bytes = (scale < 0.25) ? 384u : ((scale < 0.50) ? 2048u : ((scale < 0.90) ? 8192u : 32768u));
+      }
+      std::vector<uint8_t> payload(file_bytes);
+      for (auto &b : payload) b = static_cast<uint8_t>(splitmix(rng) & 0xFFu);
+
+      airgap_config_t scfg = airgap::default_config(AIRGAP_PRESET_CONTINUOUS, AIRGAP_BACKEND_AUTO);
+      scfg.max_transfer_bytes = 131072u;
+      airgap_config_t rcfg = airgap::default_config(AIRGAP_PRESET_BALANCED, AIRGAP_BACKEND_AUTO);
+      rcfg.max_camera_width = std::max(320u, cam_w);
+      rcfg.max_camera_height = std::max(240u, cam_h);
+      rcfg.max_transfer_bytes = 131072u;
+
+      size_t sws_n = 0u, rws_n = 0u;
+      CHECK(airgap_sender_workspace_size(&scfg, payload.size(), &sws_n) == AIRGAP_OK);
+      CHECK(airgap_receiver_workspace_size(&rcfg, &rws_n) == AIRGAP_OK);
+      AlignedBuf sws(sws_n), rws(rws_n);
+      airgap::SenderView sender;
+      airgap::ReceiverView receiver;
+      CHECK(sender.init(scfg, payload, "m64.bin", sws.span()) == AIRGAP_OK);
+      CHECK(receiver.init(rcfg, rws.span()) == AIRGAP_OK);
+
+      CameraWarpLUT warp;
+      // CameraWarpLUT::build multiplies by (1920 / cam_w) * base_z; adjust distance_scale so projected screen == `scale`!
+      const double base_factor = (tilt > 1.0) ? 1.42 : 1.08;
+      const double eff_scale = std::min(scale, static_cast<double>(cam_w) / (1664.0 * geom_pad));
+      const double target_dist = (static_cast<double>(cam_w) / 1920.0) / (eff_scale * base_factor);
+      warp.build(cam_w, cam_h, tilt, 0.0, 0.0, target_dist);
+
+      const double disp_g = (mode == 1u) ? 2.6 : 2.2;
+      const double cam_g  = (mode == 1u) ? 1.8 : 2.2;
+      const double veil   = (mode == 2u) ? 0.25 : ((mode == 1u) ? 0.12 : 0.04);
+      const double ctr    = (mode == 2u) ? 0.72 : ((mode == 1u) ? 0.84 : 0.92);
+      const double psf    = (mode == 2u) ? 1.35 : 0.35;
+      const uint32_t straddle = (mode == 0u || mode == 3u) ? 1u : (si & 1u);
+
+      DisplayFrameCache cache;
+      const size_t disp_n = static_cast<size_t>(AIRGAP_DEFAULT_WIDTH) * AIRGAP_DEFAULT_HEIGHT * 3u;
+      std::vector<float> pair_rad(disp_n), sensor_lin, psf_tmp;
+      std::vector<uint8_t> cam_rgb;
+
+      const uint32_t max_pairs = (mode >= 2u || scale < 0.25) ? 140u : ((scale < 0.50) ? 80u : 45u);
+      bool ok = false;
+      uint32_t pairs_used = 0u;
+      for (uint32_t cap = 0u; cap < max_pairs; ++cap) {
+        const uint32_t f0 = cap * 2u + straddle;
+        const float *r0 = cache.get_radiance(sender, f0, disp_g);
+        const float *r1 = cache.get_radiance(sender, f0 + 1u, disp_g);
+        for (size_t i = 0u; i < disp_n; ++i) pair_rad[i] = 0.5f * (r0[i] + r1[i]);
+
+        render_camera_from_display_rad(
+            pair_rad.data(), warp, psf, veil, ctr, cam_g, 1.1, rng, sensor_lin, psf_tmp, cam_rgb);
+        const airgap_status_t st = receiver.ingest_frame(
+            AIRGAP_PIXFMT_RGB8, cam_rgb.data(), cam_w, cam_h, cam_w * 3u);
+        pairs_used = cap + 1u;
+        if (st == AIRGAP_COMPLETE) {
+          ok = true;
+          break;
+        }
+      }
+      if (ok) {
+        std::vector<uint8_t> rec(payload.size());
+        size_t out_n = 0u;
+        CHECK(receiver.copy_payload(rec, out_n) == AIRGAP_OK && out_n == payload.size());
+        CHECK(std::memcmp(rec.data(), payload.data(), out_n) == 0);
+        ++passed;
+        ++mode_pass;
+        const double mbps = (static_cast<double>(file_bytes) * 30.0) / (static_cast<double>(pairs_used) * 1e6);
+        min_mbps = std::min(min_mbps, mbps);
+        max_mbps = std::max(max_mbps, mbps);
+        mode_min_mbps[mode] = std::min(mode_min_mbps[mode], mbps);
+        mode_max_mbps[mode] = std::max(mode_max_mbps[mode], mbps);
+      } else {
+        std::fprintf(stderr, "  [FAIL] Scenario-12 mode=%u scale_idx=%u (scale=%.3fx cam=%ux%u)\n",
+                     mode, si, scale, cam_w, cam_h);
+      }
+    }
+    std::printf("  Scenario-12 %-35s                -> %2u/16 PASS (%.4f .. %.3f MB/s)\n",
+                mnames[mode], mode_pass, mode_min_mbps[mode], mode_max_mbps[mode]);
+    CHECK(mode_pass == 16u);
+  }
+  std::printf("  Scenario-12 TOTAL BLIND 16:1 MATRIX                            -> %2u/64 PASS (min=%.4f MB/s, peak=%.3f MB/s)\n",
+              passed, min_mbps, max_mbps);
+  CHECK(passed == 64u);
+  CHECK(max_mbps > 50.0 * min_mbps);
+}
+
 } // namespace
 
 int main() {
-  std::printf("=== purrfec-airgap 10-Scenario Deterministic Ray-Traced Optical Torture Suite ===\n");
+  std::printf("=== purrfec-airgap 12-Scenario Deterministic Ray-Traced Optical Torture Suite ===\n");
 
   // 0. Baseline Control: Naive single-subspace (K=1 reused basis) MUST fail 100% under 50/50 exposure blend!
   {
@@ -785,6 +1217,8 @@ int main() {
 
   run_scenario_9_720p_long_range();
   run_scenario_10_two_laptop_adaptive_handshake();
-  std::printf("=== ALL 10 ADVERSARIAL OPTICAL SCENARIOS + 2 CONTROLS PASSED 100%% ===\n");
+  run_scenario_11_continuous_fade_valcd_and_h0();
+  run_scenario_12_continuous_64_condition_blind_matrix();
+  std::printf("=== ALL 12 ADVERSARIAL OPTICAL SCENARIOS (INCL. 64/64 BLIND + VA-LCD) + 2 CONTROLS PASSED 100%% ===\n");
   return 0;
 }

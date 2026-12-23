@@ -101,7 +101,13 @@ async function main() {
 
   ensure(modSimd.abiVersion() === AIRGAP_ABI_VERSION, "SIMD ABI version mismatch");
   ensure(modScal.abiVersion() === AIRGAP_ABI_VERSION, "Scalar ABI version mismatch");
-  ensure(modSimd.versionString() === "1.1.0", `Version string mismatch: ${modSimd.versionString()}`);
+  ensure(modSimd.versionString() === "2.0.0", `Version string mismatch: ${modSimd.versionString()}`);
+  ensure(modScal.versionString() === "2.0.0", `Scalar version string mismatch: ${modScal.versionString()}`);
+  const piContS = modSimd.presetInfo(AirgapPreset.CONTINUOUS);
+  const piContC = modScal.presetInfo(AirgapPreset.CONTINUOUS);
+  ensure(JSON.stringify(piContS) === JSON.stringify(piContC), "presetInfo(CONTINUOUS) SIMD != Scalar");
+  ensure(piContS.phaseCount === 2 && piContS.bitsPerCell === 4095 && piContS.framePayloadBytes > 50000,
+         `Unexpected CONTINUOUS presetInfo: ${JSON.stringify(piContS)}`);
   ensure(modSimd.activeBackend(AirgapBackend.AUTO) === AirgapBackend.WASM_SIMD128, "Expected WASM_SIMD128 active");
   ensure(modScal.activeBackend(AirgapBackend.AUTO) === AirgapBackend.SCALAR, "Expected SCALAR active");
 
@@ -249,6 +255,75 @@ async function main() {
       ensure(Buffer.compare(outSimd, payload) === 0, `${tc.label}: SIMD128 payload mismatch`);
       ensure(Buffer.compare(outScal, payload) === 0, `${tc.label}: Scalar payload mismatch`);
       console.log(`  WASM E2E ${tc.label.padEnd(22)} (${tc.bytes} B): SIMD128 == Scalar BIT-EXACT PASS`);
+    } finally {
+      txSimd.destroy();
+      txScal.destroy();
+      rxSimd.destroy();
+      rxScal.destroy();
+    }
+  }
+
+  // 3B. Bit-Exact 60 Hz 4,095-DoF DPW-Tree CONTINUOUS Round-Trip (Clean + 50/50 Straddle=1 Cross-Pair Blend!)
+  for (const straddle of [0, 1]) {
+    const bytes = straddle === 0 ? 48000 : 16384;
+    const payload = new Uint8Array(crypto.randomBytes(bytes));
+    const txSimd = modSimd.createSender(payload, { preset: AirgapPreset.CONTINUOUS, filename: "dpwtree.bin" });
+    const txScal = modScal.createSender(payload, { preset: AirgapPreset.CONTINUOUS, filename: "dpwtree.bin" });
+    const rxSimd = modSimd.createReceiver({ preset: AirgapPreset.BALANCED, grid: AirgapGrid.AUTO, maxTransferBytes: 131072 });
+    const rxScal = modScal.createReceiver({ preset: AirgapPreset.BALANCED, grid: AirgapGrid.AUTO, maxTransferBytes: 131072 });
+
+    const prevSimd = new Uint8Array(fbSimd.byteLength);
+    const prevScal = new Uint8Array(fbScal.byteLength);
+    const blendSimd = new Uint8Array(fbSimd.byteLength);
+    const blendScal = new Uint8Array(fbScal.byteLength);
+
+    try {
+      let doneSimd = false;
+      let doneScal = false;
+      if (straddle === 1) {
+        txSimd.renderFrame(0, prevSimd, AirgapPixelFormat.RGBA8);
+        txScal.renderFrame(0, prevScal, AirgapPixelFormat.RGBA8);
+        ensure(Buffer.compare(prevSimd, prevScal) === 0, "CONTINUOUS frame 0 SIMD128 != Scalar");
+      }
+
+      for (let pair = 0; pair < 24 && (!doneSimd || !doneScal); pair++) {
+        let inSimd = fbSimd;
+        let inScal = fbScal;
+        if (straddle === 0) {
+          txSimd.renderFrame(pair, fbSimd, AirgapPixelFormat.RGBA8);
+          txScal.renderFrame(pair, fbScal, AirgapPixelFormat.RGBA8);
+          ensure(Buffer.compare(fbSimd, fbScal) === 0, `CONTINUOUS frame ${pair} SIMD128 != Scalar`);
+        } else {
+          const fOdd = pair * 2 + 1;
+          const fNextEven = pair * 2 + 2;
+          txSimd.renderFrame(fOdd, prevSimd, AirgapPixelFormat.RGBA8);
+          txScal.renderFrame(fOdd, prevScal, AirgapPixelFormat.RGBA8);
+          txSimd.renderFrame(fNextEven, fbSimd, AirgapPixelFormat.RGBA8);
+          txScal.renderFrame(fNextEven, fbScal, AirgapPixelFormat.RGBA8);
+          ensure(Buffer.compare(prevSimd, prevScal) === 0, `CONTINUOUS odd frame ${fOdd} SIMD128 != Scalar`);
+          ensure(Buffer.compare(fbSimd, fbScal) === 0, `CONTINUOUS even frame ${fNextEven} SIMD128 != Scalar`);
+          for (let i = 0; i < blendSimd.byteLength; i++) {
+            blendSimd[i] = (prevSimd[i] + fbSimd[i] + 1) >> 1;
+            blendScal[i] = (prevScal[i] + fbScal[i] + 1) >> 1;
+          }
+          inSimd = blendSimd;
+          inScal = blendScal;
+        }
+
+        const stSimd = rxSimd.ingestFrame(inSimd, AIRGAP_DEFAULT_WIDTH, AIRGAP_DEFAULT_HEIGHT);
+        const stScal = rxScal.ingestFrame(inScal, AIRGAP_DEFAULT_WIDTH, AIRGAP_DEFAULT_HEIGHT);
+        ensure(stSimd.status === stScal.status, `CONTINUOUS(s=${straddle}): status mismatch at ${pair}`);
+        ensure(stSimd.stripsDecodedThisFrame === stScal.stripsDecodedThisFrame,
+               `CONTINUOUS(s=${straddle}): decoded unit count mismatch at ${pair}`);
+        ensure(stSimd.detectedPreset === AirgapPreset.CONTINUOUS, `CONTINUOUS(s=${straddle}): auto-detect preset failed`);
+        if (stSimd.status === AirgapStatus.COMPLETE) doneSimd = true;
+        if (stScal.status === AirgapStatus.COMPLETE) doneScal = true;
+      }
+
+      ensure(doneSimd && doneScal, `CONTINUOUS(straddle=${straddle}) failed to complete`);
+      ensure(Buffer.compare(rxSimd.copyPayload(), payload) === 0, `CONTINUOUS(s=${straddle}) SIMD128 payload mismatch`);
+      ensure(Buffer.compare(rxScal.copyPayload(), payload) === 0, `CONTINUOUS(s=${straddle}) Scalar payload mismatch`);
+      console.log(`  WASM E2E Continuous DPW-Tree straddle=${straddle} (${bytes} B): SIMD128 == Scalar BIT-EXACT PASS`);
     } finally {
       txSimd.destroy();
       txScal.destroy();
