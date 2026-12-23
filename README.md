@@ -27,9 +27,9 @@ All three presets share the `1664 x 960` canvas (`8` strips/frame) and are **aut
 
 | Preset | Orthogonal Phases | Color Space | Inner `Bobcat v2.0` Soft FEC | Frame Payload | Display Goodput (`60 / 120 Hz`) | `1T` Frame Render (`AVX-512BW` / `NEON`) |
 | :--- | :-: | :---: | :--- | ---: | ---: | ---: |
-| **`Safe`** | `K = 3` | Monochrome `Y` | `LDPC` `(2048, 1024)` rate `1/2` | `3,968 B` | `0.24 / 0.48 MB/s` | `400 / 396 FPS` (`2.5 ms`) |
-| **`Balanced`** *(Default)* | `K = 2` | `YCoCg-R` | `TPC` `128x128` + `CRC-32C` | `12,608 B` | **`0.76 / 1.51 MB/s`** | `239 / 285 FPS` (`3.5–4.2 ms`) |
-| **`Turbo`** | `K = 2` | `YCoCg-R` | Soft `RS(255, 223)` `GMD-Chase` | `28,416 B` | **`1.70 / 3.41 MB/s`** | `224 / 294 FPS` (`3.4–4.5 ms`) |
+| **`Safe`** | `K = 3` | Monochrome `Y` | `LDPC` `(2048, 1024)` rate `1/2` | `3,968 B` | `0.24 / 0.48 MB/s` | `462 / 396 FPS` (`2.2–2.5 ms`) |
+| **`Balanced`** *(Default)* | `K = 2` | `YCoCg-R` | `TPC` `128x128` + `CRC-32C` | `12,608 B` | **`0.76 / 1.51 MB/s`** | `277 / 285 FPS` (`3.5–3.6 ms`) |
+| **`Turbo`** | `K = 2` | `YCoCg-R` | Soft `RS(255, 223)` `GMD-Chase` | `28,416 B` | **`1.70 / 3.41 MB/s`** | `260 / 294 FPS` (`3.4–3.9 ms`) |
 
 ### 8-Scenario Deterministic Ray-Traced Optical Torture Suite (`1080p`)
 
@@ -58,7 +58,7 @@ ctest --test-dir build --output-on-failure
 
 # Run hardware benchmark or encode/decode PPM optical frames:
 ./build/airgap_cli bench
-./build/airgap_cli send my_secret.key /tmp/optical_frames balanced 24
+./build/airgap_cli send my_secret.key /tmp/optical_frames --preset balanced --extra-frames 4
 ./build/airgap_cli recv /tmp/optical_frames recovered.key
 ```
 

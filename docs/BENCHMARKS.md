@@ -22,9 +22,9 @@ End-to-end `256 KiB` transfer benchmark (`airgap_cli bench`, full `1664 x 960` `
 
 | Preset (`256 KiB` File) | `x86-64` (`AVX-512BW` `1T`) Render | `x86-64` (`AVX-512BW` `1T`) Full Cold Ingest | `ARM64` (`Neoverse-V2 NEON` `1T`) Render | `ARM64` (`Neoverse-V2 NEON` `1T`) Full Cold Ingest | Frames to Complete (`256 KiB`) |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| `Safe` (`K = 3`, `LDPC 1/2`) | **`2.50 ms`** (`400.3 FPS`) | `73.58 ms` (`13.6 FPS`) | **`2.52 ms`** (`396.4 FPS`) | `85.09 ms` (`11.8 FPS`) | **`67` frames** (`66.1` min) |
-| `Balanced` (`K = 2`, `TPC 128x128`) | **`4.19 ms`** (`238.9 FPS`) | `91.10 ms` (`11.0 FPS`) | **`3.51 ms`** (`284.8 FPS`) | `93.89 ms` (`10.7 FPS`) | **`21` frames** (`20.8` min) |
-| `Turbo` (`K = 2`, `Soft RS1B`) | **`4.47 ms`** (`223.6 FPS`) | **`48.20 ms`** (`20.7 FPS`) | **`3.41 ms`** (`293.6 FPS`) | **`56.80 ms`** (`17.6 FPS`) | **`10` frames** (`9.2` min) |
+| `Safe` (`K = 3`, `LDPC 1/2`) | **`2.16 ms`** (`462.0 FPS`) | `64.01 ms` (`15.6 FPS`) | **`2.52 ms`** (`396.4 FPS`) | `85.09 ms` (`11.8 FPS`) | **`67` frames** (`66.1` ideal) |
+| `Balanced` (`K = 2`, `TPC 128x128`) | **`3.61 ms`** (`277.2 FPS`) | `78.54 ms` (`12.7 FPS`) | **`3.51 ms`** (`284.8 FPS`) | `93.89 ms` (`10.7 FPS`) | **`21` frames** (`20.8` ideal) |
+| `Turbo` (`K = 2`, `Soft RS1B`) | **`3.85 ms`** (`259.7 FPS`) | **`41.61 ms`** (`24.0 FPS`) | **`3.41 ms`** (`293.6 FPS`) | **`56.80 ms`** (`17.6 FPS`) | **`10` frames** (`9.2` ideal) |
 
 ---
 
@@ -50,7 +50,7 @@ End-to-end `256 KiB` transfer benchmark (`airgap_cli bench`, full `1664 x 960` `
 
 | Target / Artifact | Max `.su` Stack Frame | `.bss` Mutable Globals | Host Imports | Exports | Binary Size |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| `libairgap.so.1` (`x86-64` GCC-13 / Clang-20) | `9,248 B` ($`\le 12,288\text{ B}`$) | `0 B` | libc / libm only | `24` (`AIRGAP_1.0`) | — |
+| `libairgap.so.1` (`x86-64` GCC-13 / Clang-20) | `9,248 B` ($`\le 12,288\text{ B}`$) | `0 B` | libc / libm only | `24` (`AIRGAP_1.0`) | `4.08 MiB` `.text` |
 | `libairgap.so.1` (`ARM64` GCC-13 baseline `ARMv8.0-A`) | `9,024 B` ($`\le 12,288\text{ B}`$) | `0 B` | libc / libm only | `24` (`AIRGAP_1.0`) | — |
 | `purrfec_airgap_simd128.wasm` (`wasm32` + `SIMD128`) | $`\le 12,288\text{ B}`$ | `0 B` | **`0` imports** | `26` (`24` ABI + `malloc`/`free`) | `1,208.8 KiB` raw / **`497.3 KiB` Brotli** |
 | `purrfec_airgap_scalar.wasm` (`wasm32` portable scalar) | $`\le 12,288\text{ B}`$ | `0 B` | **`0` imports** | `26` (`24` ABI + `malloc`/`free`) | `1,034.3 KiB` raw / **`460.6 KiB` Brotli** |

@@ -188,6 +188,6 @@ To run the offline browser Send/Receive UI locally, serve the repository root ov
 ./build/airgap_cli bench
 
 # Render a file into a sequence of portable PPM frames and decode them back:
-./build/airgap_cli send secret.bin /tmp/frames_dir balanced 20
+./build/airgap_cli send secret.bin /tmp/frames_dir --preset balanced --extra-frames 4
 ./build/airgap_cli recv /tmp/frames_dir recovered.bin
 ```
