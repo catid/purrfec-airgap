@@ -1,0 +1,232 @@
+/*
+ * purrfec-airgap (AIRGAP_1.0) — Camera-Artifact-Proof Orthogonal Optical File Transfer
+ * Copyright (c) 2026 Christopher A. Taylor.  All rights reserved.
+ * SPDX-License-Identifier: BSD-3-Clause
+ */
+
+#ifndef PURRFEC_AIRGAP_H
+#define PURRFEC_AIRGAP_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#define AIRGAP_VERSION_MAJOR        1
+#define AIRGAP_VERSION_MINOR        0
+#define AIRGAP_VERSION_PATCH        0
+#define AIRGAP_ABI_VERSION          1u
+#define AIRGAP_WORKSPACE_ALIGN      64u
+
+#define AIRGAP_DEFAULT_WIDTH        1664u
+#define AIRGAP_DEFAULT_HEIGHT       960u
+#define AIRGAP_CELL_PIXELS          8u
+#define AIRGAP_GRID_COLS            208u
+#define AIRGAP_GRID_ROWS            120u
+#define AIRGAP_STRIP_COUNT          8u
+#define AIRGAP_STRIP_CELL_ROWS      15u
+#define AIRGAP_DATA_CELLS_PER_STRIP 2048u
+#define AIRGAP_MRC_RING_SLOTS       16u
+#define AIRGAP_MANIFEST_WIRE_BYTES  64u
+#define AIRGAP_MAX_FILENAME_BYTES   16u
+#define AIRGAP_MAX_TRANSFER_BYTES   33554432u
+
+#if defined(AIRGAP_STATIC)
+#  define AIRGAP_API
+#elif defined(_WIN32) && defined(AIRGAP_SHARED)
+#  if defined(AIRGAP_BUILD)
+#    define AIRGAP_API __declspec(dllexport)
+#  else
+#    define AIRGAP_API __declspec(dllimport)
+#  endif
+#elif defined(__GNUC__) || defined(__clang__)
+#  define AIRGAP_API __attribute__((visibility("default")))
+#else
+#  define AIRGAP_API
+#endif
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef enum airgap_status_t {
+  AIRGAP_OK                      =  0,
+  AIRGAP_NEED_MORE               =  1,
+  AIRGAP_COMPLETE                =  2,
+  AIRGAP_ERR_INVALID_ARG         = -1,
+  AIRGAP_ERR_ABI_MISMATCH        = -2,
+  AIRGAP_ERR_BUFFER_TOO_SMALL    = -3,
+  AIRGAP_ERR_UNALIGNED_WORKSPACE = -4,
+  AIRGAP_ERR_UNSUPPORTED_BACKEND = -5,
+  AIRGAP_ERR_CORRUPT_PAYLOAD     = -6,
+  AIRGAP_ERR_INTERNAL            = -7
+} airgap_status_t;
+
+typedef enum airgap_preset_t {
+  AIRGAP_PRESET_SAFE          = 0,
+  AIRGAP_PRESET_BALANCED      = 1,
+  AIRGAP_PRESET_TURBO         = 2,
+  AIRGAP_PRESET_NAIVE_CONTROL = 3
+} airgap_preset_t;
+
+typedef enum airgap_backend_t {
+  AIRGAP_BACKEND_AUTO         = 0,
+  AIRGAP_BACKEND_SCALAR       = 1,
+  AIRGAP_BACKEND_AVX2         = 2,
+  AIRGAP_BACKEND_AVX512BW     = 3,
+  AIRGAP_BACKEND_NEON         = 4,
+  AIRGAP_BACKEND_WASM_SIMD128 = 5
+} airgap_backend_t;
+
+typedef enum airgap_pixel_format_t {
+  AIRGAP_PIXFMT_RGBA8 = 0,
+  AIRGAP_PIXFMT_RGB8  = 1,
+  AIRGAP_PIXFMT_BGRA8 = 2,
+  AIRGAP_PIXFMT_GRAY8 = 3
+} airgap_pixel_format_t;
+
+typedef struct airgap_config_t {
+  uint32_t abi_version;
+  uint32_t struct_size;
+  uint32_t preset;
+  uint32_t backend;
+  uint32_t canvas_width;
+  uint32_t canvas_height;
+  uint32_t max_camera_width;
+  uint32_t max_camera_height;
+  uint64_t max_transfer_bytes;
+  uint32_t session_seed;
+  uint32_t session_epoch;
+  double modulation_depth;
+} airgap_config_t;
+
+typedef struct airgap_preset_info_t {
+  uint32_t preset;
+  uint32_t phase_count;
+  uint32_t bits_per_cell;
+  uint32_t strip_count;
+  uint32_t strip_payload_bytes;
+  uint32_t frame_payload_bytes;
+  uint32_t inner_wire_bits;
+  uint32_t inner_data_bytes;
+} airgap_preset_info_t;
+
+typedef struct airgap_manifest_t {
+  uint64_t file_bytes;
+  uint32_t total_blocks;
+  uint32_t block_bytes;
+  uint32_t session_seed;
+  uint32_t preset;
+  uint8_t sha256[32];
+  char filename[16];
+} airgap_manifest_t;
+
+typedef struct airgap_frame_stats_t {
+  uint32_t anchors_detected;
+  uint32_t saddles_tracked;
+  uint32_t strips_decoded_this_frame;
+  uint32_t strips_mrc_combined_this_frame;
+  uint32_t strips_dfgc_applied;
+  uint32_t strips_vtc_rejected;
+  uint32_t unique_blocks_collected;
+  uint32_t blocks_needed;
+  uint32_t detected_preset;
+  uint32_t transfer_complete;
+  double estimated_blend_alpha;
+  double estimated_ghost_beta;
+  double estimated_radial_k1;
+  double mean_pilot_snr_db;
+  double corners_xy[8];
+} airgap_frame_stats_t;
+
+typedef struct airgap_sender_t airgap_sender_t;
+typedef struct airgap_receiver_t airgap_receiver_t;
+
+/* Strict LP64 & ILP32 C99 compile-time ABI layout verification */
+typedef char airgap_abi_check_status_[(sizeof(airgap_status_t) == 4u) ? 1 : -1];
+typedef char airgap_abi_check_preset_[(sizeof(airgap_preset_t) == 4u) ? 1 : -1];
+typedef char airgap_abi_check_backend_[(sizeof(airgap_backend_t) == 4u) ? 1 : -1];
+typedef char airgap_abi_check_pixfmt_[(sizeof(airgap_pixel_format_t) == 4u) ? 1 : -1];
+typedef char airgap_abi_check_cfg_[(sizeof(airgap_config_t) == 56u &&
+    offsetof(airgap_config_t, max_transfer_bytes) == 32u &&
+    offsetof(airgap_config_t, modulation_depth) == 48u) ? 1 : -1];
+typedef char airgap_abi_check_pinfo_[(sizeof(airgap_preset_info_t) == 32u) ? 1 : -1];
+typedef char airgap_abi_check_man_[(sizeof(airgap_manifest_t) == 72u &&
+    offsetof(airgap_manifest_t, sha256) == 24u &&
+    offsetof(airgap_manifest_t, filename) == 56u) ? 1 : -1];
+typedef char airgap_abi_check_stats_[(sizeof(airgap_frame_stats_t) == 136u &&
+    offsetof(airgap_frame_stats_t, estimated_blend_alpha) == 40u &&
+    offsetof(airgap_frame_stats_t, corners_xy) == 72u) ? 1 : -1];
+
+/* 01-07. Version & runtime SIMD backend introspection */
+AIRGAP_API uint32_t airgap_abi_version(void);
+AIRGAP_API const char *airgap_version_string(void);
+AIRGAP_API const char *airgap_status_string(airgap_status_t status);
+AIRGAP_API uint32_t airgap_available_backends(void);
+AIRGAP_API airgap_backend_t airgap_active_backend(int requested);
+AIRGAP_API const char *airgap_backend_name(int backend);
+AIRGAP_API int airgap_backend_available(int backend);
+
+/* 08-09. Configuration & preset geometry */
+AIRGAP_API void airgap_config_init(airgap_config_t *cfg);
+AIRGAP_API airgap_status_t airgap_preset_info(uint32_t preset, airgap_preset_info_t *out);
+
+/* 10-14. Deterministic digests, IEC 61966-2-1 EOTF LUT & SIMD DSP primitives */
+AIRGAP_API airgap_status_t airgap_sha256(const void *data, size_t bytes, uint8_t out_digest[32]);
+AIRGAP_API uint32_t airgap_crc32c(uint32_t seed, const void *data, size_t bytes);
+AIRGAP_API uint8_t airgap_srgb_encode_q12(int32_t linear_q12);
+AIRGAP_API airgap_status_t airgap_fwht8x8_q12(
+    int backend, const int16_t in_q12[64], int16_t out_walsh[64]);
+AIRGAP_API airgap_status_t airgap_mrc_accumulate_i16(
+    int backend, int16_t *accum, const int16_t *obs,
+    const uint8_t *glare_erasure_mask, size_t count);
+
+/* 15-18. Zero-allocation caller-arena optical sender */
+AIRGAP_API airgap_status_t airgap_sender_workspace_size(
+    const airgap_config_t *cfg, size_t payload_bytes, size_t *out_bytes);
+AIRGAP_API airgap_status_t airgap_sender_init(
+    const airgap_config_t *cfg,
+    const void *payload,
+    size_t payload_bytes,
+    const char *filename,
+    void *workspace,
+    size_t workspace_bytes,
+    airgap_sender_t **out_sender);
+AIRGAP_API airgap_status_t airgap_sender_manifest(
+    const airgap_sender_t *sender, airgap_manifest_t *out_manifest);
+AIRGAP_API airgap_status_t airgap_sender_render_frame(
+    airgap_sender_t *sender,
+    uint32_t frame_seq,
+    uint32_t pixfmt,
+    void *pixels_out,
+    size_t stride_bytes,
+    size_t buffer_bytes);
+
+/* 19-24. Zero-allocation caller-arena camera receiver */
+AIRGAP_API airgap_status_t airgap_receiver_workspace_size(
+    const airgap_config_t *cfg, size_t *out_bytes);
+AIRGAP_API airgap_status_t airgap_receiver_init(
+    const airgap_config_t *cfg,
+    void *workspace,
+    size_t workspace_bytes,
+    airgap_receiver_t **out_receiver);
+AIRGAP_API airgap_status_t airgap_receiver_reset(airgap_receiver_t *receiver);
+AIRGAP_API airgap_status_t airgap_receiver_ingest_frame(
+    airgap_receiver_t *receiver,
+    uint32_t pixfmt,
+    const void *pixels,
+    uint32_t width,
+    uint32_t height,
+    size_t stride_bytes,
+    airgap_frame_stats_t *out_stats);
+AIRGAP_API airgap_status_t airgap_receiver_manifest(
+    const airgap_receiver_t *receiver, airgap_manifest_t *out_manifest);
+AIRGAP_API airgap_status_t airgap_receiver_copy_payload(
+    const airgap_receiver_t *receiver,
+    void *out_payload,
+    size_t capacity_bytes,
+    size_t *out_bytes);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* PURRFEC_AIRGAP_H */

@@ -1,0 +1,142 @@
+/*
+ * purrfec-airgap (AIRGAP_1.0) — Strict Baseline ARMv8.0-A NEON 8x8 FWHT & MRC Kernels
+ * Copyright (c) 2026 Christopher A. Taylor.  All rights reserved.
+ * SPDX-License-Identifier: BSD-3-Clause
+ */
+
+#include "airgap_kernels.hpp"
+
+#if defined(AIRGAP_HAS_NEON)
+#include <arm_neon.h>
+
+namespace airgap::kernels {
+namespace {
+
+[[maybe_unused]] static inline int16x8_t load_q9_neon(const int16_t *p) noexcept {
+  int16x8_t v = vld1q_s16(p);
+  v = vminq_s16(v, vdupq_n_s16(4088));
+  v = vmaxq_s16(v, vdupq_n_s16(-4088));
+  return vshrq_n_s16(v, 3);
+}
+
+[[maybe_unused]] static inline void transpose8x8_neon(
+    int16x8_t &r0, int16x8_t &r1, int16x8_t &r2, int16x8_t &r3,
+    int16x8_t &r4, int16x8_t &r5, int16x8_t &r6, int16x8_t &r7) noexcept {
+  const int16x8x2_t t01 = vzipq_s16(r0, r1);
+  const int16x8x2_t t23 = vzipq_s16(r2, r3);
+  const int16x8x2_t t45 = vzipq_s16(r4, r5);
+  const int16x8x2_t t67 = vzipq_s16(r6, r7);
+
+  const int32x4x2_t s0 = vzipq_s32(vreinterpretq_s32_s16(t01.val[0]), vreinterpretq_s32_s16(t23.val[0]));
+  const int32x4x2_t s1 = vzipq_s32(vreinterpretq_s32_s16(t01.val[1]), vreinterpretq_s32_s16(t23.val[1]));
+  const int32x4x2_t s2 = vzipq_s32(vreinterpretq_s32_s16(t45.val[0]), vreinterpretq_s32_s16(t67.val[0]));
+  const int32x4x2_t s3 = vzipq_s32(vreinterpretq_s32_s16(t45.val[1]), vreinterpretq_s32_s16(t67.val[1]));
+
+  r0 = vreinterpretq_s16_s32(vcombine_s32(vget_low_s32(s0.val[0]), vget_low_s32(s2.val[0])));
+  r1 = vreinterpretq_s16_s32(vcombine_s32(vget_high_s32(s0.val[0]), vget_high_s32(s2.val[0])));
+  r2 = vreinterpretq_s16_s32(vcombine_s32(vget_low_s32(s0.val[1]), vget_low_s32(s2.val[1])));
+  r3 = vreinterpretq_s16_s32(vcombine_s32(vget_high_s32(s0.val[1]), vget_high_s32(s2.val[1])));
+  r4 = vreinterpretq_s16_s32(vcombine_s32(vget_low_s32(s1.val[0]), vget_low_s32(s3.val[0])));
+  r5 = vreinterpretq_s16_s32(vcombine_s32(vget_high_s32(s1.val[0]), vget_high_s32(s3.val[0])));
+  r6 = vreinterpretq_s16_s32(vcombine_s32(vget_low_s32(s1.val[1]), vget_low_s32(s3.val[1])));
+  r7 = vreinterpretq_s16_s32(vcombine_s32(vget_high_s32(s1.val[1]), vget_high_s32(s3.val[1])));
+}
+
+[[maybe_unused]] static inline void butterfly8_neon(
+    int16x8_t &r0, int16x8_t &r1, int16x8_t &r2, int16x8_t &r3,
+    int16x8_t &r4, int16x8_t &r5, int16x8_t &r6, int16x8_t &r7) noexcept {
+  const int16x8_t a0 = vaddq_s16(r0, r1), a1 = vsubq_s16(r0, r1);
+  const int16x8_t a2 = vaddq_s16(r2, r3), a3 = vsubq_s16(r2, r3);
+  const int16x8_t a4 = vaddq_s16(r4, r5), a5 = vsubq_s16(r4, r5);
+  const int16x8_t a6 = vaddq_s16(r6, r7), a7 = vsubq_s16(r6, r7);
+
+  const int16x8_t b0 = vaddq_s16(a0, a2), b1 = vaddq_s16(a1, a3);
+  const int16x8_t b2 = vsubq_s16(a0, a2), b3 = vsubq_s16(a1, a3);
+  const int16x8_t b4 = vaddq_s16(a4, a6), b5 = vaddq_s16(a5, a7);
+  const int16x8_t b6 = vsubq_s16(a4, a6), b7 = vsubq_s16(a5, a7);
+
+  r0 = vaddq_s16(b0, b4); r1 = vaddq_s16(b1, b5);
+  r2 = vaddq_s16(b2, b6); r3 = vaddq_s16(b3, b7);
+  r4 = vsubq_s16(b0, b4); r5 = vsubq_s16(b1, b5);
+  r6 = vsubq_s16(b2, b6); r7 = vsubq_s16(b3, b7);
+}
+
+static void fwht8x8_neon(const int16_t in_q12[64], int16_t out_walsh[64]) noexcept {
+  int16x8_t r0 = load_q9_neon(in_q12 + 0 * 8);
+  int16x8_t r1 = load_q9_neon(in_q12 + 1 * 8);
+  int16x8_t r2 = load_q9_neon(in_q12 + 2 * 8);
+  int16x8_t r3 = load_q9_neon(in_q12 + 3 * 8);
+  int16x8_t r4 = load_q9_neon(in_q12 + 4 * 8);
+  int16x8_t r5 = load_q9_neon(in_q12 + 5 * 8);
+  int16x8_t r6 = load_q9_neon(in_q12 + 6 * 8);
+  int16x8_t r7 = load_q9_neon(in_q12 + 7 * 8);
+
+  butterfly8_neon(r0, r1, r2, r3, r4, r5, r6, r7);
+  transpose8x8_neon(r0, r1, r2, r3, r4, r5, r6, r7);
+  butterfly8_neon(r0, r1, r2, r3, r4, r5, r6, r7);
+  transpose8x8_neon(r0, r1, r2, r3, r4, r5, r6, r7);
+
+  vst1q_s16(out_walsh + 0 * 8, r0);
+  vst1q_s16(out_walsh + 1 * 8, r1);
+  vst1q_s16(out_walsh + 2 * 8, r2);
+  vst1q_s16(out_walsh + 3 * 8, r3);
+  vst1q_s16(out_walsh + 4 * 8, r4);
+  vst1q_s16(out_walsh + 5 * 8, r5);
+  vst1q_s16(out_walsh + 6 * 8, r6);
+  vst1q_s16(out_walsh + 7 * 8, r7);
+}
+
+static void fwht8x8_batch_neon(const int16_t *in_q12, int16_t *out_walsh, size_t cell_count) noexcept {
+  for (size_t c = 0; c < cell_count; ++c) {
+    fwht8x8_neon(in_q12 + c * 64, out_walsh + c * 64);
+  }
+}
+
+static void mrc_accum_neon(
+    int16_t *accum, const int16_t *obs, const uint8_t *glare_erasure_mask, size_t count) noexcept {
+  const int16x8_t floor_sym = vdupq_n_s16(-32767);
+  size_t i = 0;
+  if (glare_erasure_mask == nullptr) {
+    for (; i + 8 <= count; i += 8) {
+      const int16x8_t acc = vld1q_s16(accum + i);
+      const int16x8_t ob = vld1q_s16(obs + i);
+      vst1q_s16(accum + i, vmaxq_s16(vqaddq_s16(acc, ob), floor_sym));
+    }
+  } else {
+    static const uint16_t kBits[8] = {0x80u, 0x40u, 0x20u, 0x10u, 0x08u, 0x04u, 0x02u, 0x01u};
+    const uint16x8_t bmask = vld1q_u16(kBits);
+    for (; i + 8 <= count; i += 8) {
+      const uint16x8_t mb = vdupq_n_u16(static_cast<uint16_t>(glare_erasure_mask[i >> 3]));
+      const uint16x8_t keep = vceqq_u16(vandq_u16(mb, bmask), vdupq_n_u16(0u));
+      const int16x8_t acc = vld1q_s16(accum + i);
+      const int16x8_t ob = vreinterpretq_s16_u16(vandq_u16(vreinterpretq_u16_s16(vld1q_s16(obs + i)), keep));
+      vst1q_s16(accum + i, vmaxq_s16(vqaddq_s16(acc, ob), floor_sym));
+    }
+  }
+  for (; i < count; ++i) {
+    const uint8_t erased = (glare_erasure_mask == nullptr)
+        ? 0u
+        : static_cast<uint8_t>((glare_erasure_mask[i >> 3] >> (7u - (i & 7u))) & 1u);
+    const int32_t add = erased ? 0 : static_cast<int32_t>(obs[i]);
+    int32_t s = static_cast<int32_t>(accum[i]) + add;
+    if (s > 32767) s = 32767;
+    if (s < -32767) s = -32767;
+    accum[i] = static_cast<int16_t>(s);
+  }
+}
+
+static const KernelTable kNeonTable = {
+    AIRGAP_BACKEND_NEON,
+    &fwht8x8_neon,
+    &fwht8x8_batch_neon,
+    &mrc_accum_neon,
+};
+
+} // namespace
+
+const KernelTable &table_neon() noexcept {
+  return kNeonTable;
+}
+
+} // namespace airgap::kernels
+#endif

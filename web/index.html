@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>purrfec-airgap — Offline Display-to-Camera Fountain Bridge</title>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <header>
+    <h1>purrfec-airgap <span style="color:#8ea0bc;font-weight:400;">v1.0.0 Optical Air-Gap Bridge</span></h1>
+    <div>
+      <span id="wasmBadge" class="badge">Loading Freestanding WASM…</span>
+    </div>
+  </header>
+
+  <main>
+    <div class="tabs">
+      <button id="tabSendBtn" class="tab-btn active" type="button">Optical Sender (Display)</button>
+      <button id="tabRecvBtn" class="tab-btn" type="button">Camera Receiver (Scanner)</button>
+    </div>
+
+    <section id="sendSection" class="panel">
+      <div class="controls">
+        <label class="file-label">
+          Choose File…
+          <input id="fileInput" type="file" hidden />
+        </label>
+        <button id="demoFileBtn" type="button">Load 64 KiB Self-Test Payload</button>
+        <select id="presetSelect" aria-label="Modulation preset">
+          <option value="0">Safe (K=3 Mono + LDPC 1/2)</option>
+          <option value="1" selected>Balanced (K=2 YCoCg-R + TPC)</option>
+          <option value="2">Turbo (K=2 YCoCg-R + Soft RS1B)</option>
+        </select>
+        <select id="fpsSelect" aria-label="Target refresh rate">
+          <option value="30">30 FPS</option>
+          <option value="60" selected>60 FPS</option>
+          <option value="120">120 FPS</option>
+        </select>
+        <button id="txToggleBtn" class="primary" type="button" disabled>Start Optical Fountain</button>
+        <button id="fullscreenBtn" type="button">Fullscreen Canvas</button>
+      </div>
+
+      <div id="dropZone" class="canvas-wrap">
+        <canvas id="txCanvas" width="1664" height="960"></canvas>
+      </div>
+
+      <div class="hud-grid">
+        <div class="metric"><div class="k">Payload</div><div id="txFileInfo" class="v">No file loaded</div></div>
+        <div class="metric"><div class="k">Fountain Blocks</div><div id="txBlocksInfo" class="v">—</div></div>
+        <div class="metric"><div class="k">Frames Emitted</div><div id="txFrameSeq" class="v">0</div></div>
+        <div class="metric"><div class="k">Raw Goodput</div><div id="txGoodput" class="v">0.00 MB/s</div></div>
+        <div class="metric"><div class="k">Manifest SHA-256</div><div id="txSha256" class="v">—</div></div>
+      </div>
+    </section>
+
+    <section id="recvSection" class="panel hidden">
+      <div class="controls">
+        <button id="camStartBtn" class="primary" type="button" disabled>Start 1080p Camera</button>
+        <button id="camStopBtn" type="button" disabled>Stop Camera</button>
+        <button id="loopbackBtn" type="button" disabled>Run In-Browser WASM Loopback Self-Test</button>
+        <button id="rxResetBtn" type="button" disabled>Reset Fountain</button>
+      </div>
+
+      <div class="canvas-wrap">
+        <video id="camVideo" playsinline muted class="hidden"></video>
+        <canvas id="rxCanvas" width="1664" height="960"></canvas>
+        <canvas id="rxOverlay" width="1664" height="960"></canvas>
+      </div>
+
+      <div class="progress-track">
+        <div id="rxProgressFill" class="progress-fill"></div>
+      </div>
+
+      <div class="hud-grid">
+        <div class="metric"><div class="k">Fountain Progress</div><div id="rxBlocks" class="v">0 / ? blocks</div></div>
+        <div class="metric"><div class="k">Anchors &amp; Saddles</div><div id="rxGeom" class="v">0 / 4 · 0 saddles</div></div>
+        <div class="metric"><div class="k">Auto-Preset &amp; Lens k1</div><div id="rxPresetK1" class="v">—</div></div>
+        <div class="metric"><div class="k">Strips / MRC / DFGC</div><div id="rxStripsHud" class="v">0 / 0 / 0</div></div>
+        <div class="metric"><div class="k">Pilot SNR / Blend α</div><div id="rxChannelHud" class="v">—</div></div>
+      </div>
+
+      <div id="rxDownloadBox" class="download-box hidden">
+        <div id="rxVerifiedLabel">SHA-256 Verified Payload Ready</div>
+        <a id="rxDownloadLink" href="#" download="recovered.bin">Download Verified File</a>
+      </div>
+    </section>
+  </main>
+
+  <script type="module" src="./app.mjs"></script>
+</body>
+</html>

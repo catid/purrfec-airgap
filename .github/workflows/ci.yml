@@ -1,0 +1,95 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  x86_64-linux:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: gcc-shared
+            cc: gcc
+            cxx: g++
+            shared: "ON"
+            sanitizers: "OFF"
+          - name: gcc-static
+            cc: gcc
+            cxx: g++
+            shared: "OFF"
+            sanitizers: "OFF"
+          - name: clang-shared
+            cc: clang
+            cxx: clang++
+            shared: "ON"
+            sanitizers: "OFF"
+          - name: clang-asan-ubsan
+            cc: clang
+            cxx: clang++
+            shared: "OFF"
+            sanitizers: "ON"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Source & Spec Anchor Gate
+        run: PYTHONOPTIMIZE=1 python3 -O scripts/verify_perf_gates.py --self-test --check-source .
+      - name: Configure
+        env:
+          CC: ${{ matrix.cc }}
+          CXX: ${{ matrix.cxx }}
+        run: |
+          EXTRA_ARGS=()
+          if [[ "${{ matrix.sanitizers }}" == "ON" ]]; then
+            EXTRA_ARGS+=(
+              -DCMAKE_BUILD_TYPE=RelWithDebInfo
+              -DAIRGAP_ENABLE_ZERO_ALLOC_WRAP=OFF
+              "-DCMAKE_C_FLAGS=-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer"
+              "-DCMAKE_CXX_FLAGS=-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer"
+              "-DCMAKE_EXE_LINKER_FLAGS=-fsanitize=address,undefined"
+            )
+          else
+            EXTRA_ARGS+=(-DCMAKE_BUILD_TYPE=Release)
+          fi
+          cmake -S . -B build -DBUILD_SHARED_LIBS=${{ matrix.shared }} "${EXTRA_ARGS[@]}"
+      - name: Build
+        run: cmake --build build -j "$(nproc)"
+      - name: Test
+        env:
+          ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+        run: ctest --test-dir build --output-on-failure
+      - name: ISA, Stack & ABI Audit
+        if: matrix.sanitizers == 'OFF'
+        run: |
+          REQ_SHARED=()
+          [[ "${{ matrix.shared }}" == "ON" ]] && REQ_SHARED+=(--require-shared)
+          PYTHONOPTIMIZE=1 python3 -O tests/audit_airgap.py --build-dir build "${REQ_SHARED[@]}"
+
+  arm64-linux:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure & Build Shared + Static
+        run: |
+          cmake -S . -B build_shared -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON
+          cmake --build build_shared -j "$(nproc)"
+          ctest --test-dir build_shared --output-on-failure
+          PYTHONOPTIMIZE=1 python3 -O tests/audit_airgap.py --build-dir build_shared --require-shared
+          cmake -S . -B build_static -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF
+          cmake --build build_static -j "$(nproc)"
+          ctest --test-dir build_static --output-on-failure
+          PYTHONOPTIMIZE=1 python3 -O tests/audit_airgap.py --build-dir build_static
+
+  lean4-proofs:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install elan & Build Zero-Mathlib Proofs
+        run: |
+          curl https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -sSf | sh -s -- -y --default-toolchain none
+          export PATH="$HOME/.elan/bin:$PATH"
+          cd proofs/airgap_bounds
+          lake build AirgapBounds Challenge Solution AxiomAudit -KleanArgs=-DwarningAsError=true

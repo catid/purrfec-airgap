@@ -1,0 +1,15 @@
+{
+  "challenge_module": "Challenge",
+  "solution_module": "Solution",
+  "theorem_names": [
+    "AirgapBounds.walsh8_reflection_parity_grading",
+    "AirgapBounds.symmetric_psf_preserves_parity_orthogonality",
+    "AirgapBounds.quadratic_gamma_zero_crosstalk_oe_eo",
+    "AirgapBounds.three_phase_cyclic_exposure_ghost_separation"
+  ],
+  "permitted_axioms": [
+    "propext",
+    "Quot.sound",
+    "Classical.choice"
+  ]
+}

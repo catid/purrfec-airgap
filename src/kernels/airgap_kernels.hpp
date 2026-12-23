@@ -1,0 +1,48 @@
+/*
+ * purrfec-airgap (AIRGAP_1.0) — Internal Per-ISA Kernel Dispatch Table
+ * Copyright (c) 2026 Christopher A. Taylor.  All rights reserved.
+ * SPDX-License-Identifier: BSD-3-Clause
+ */
+
+#ifndef PURRFEC_AIRGAP_KERNELS_HPP
+#define PURRFEC_AIRGAP_KERNELS_HPP
+
+#include "airgap/airgap.h"
+#include <cstddef>
+#include <cstdint>
+
+namespace airgap::kernels {
+
+using Fwht8x8Fn = void (*)(const int16_t in_q12[64], int16_t out_walsh[64]) noexcept;
+using Fwht8x8BatchFn = void (*)(const int16_t *in_q12, int16_t *out_walsh, size_t cell_count) noexcept;
+using MrcAccumFn = void (*)(
+    int16_t *accum, const int16_t *obs, const uint8_t *glare_erasure_mask, size_t count) noexcept;
+
+struct KernelTable {
+  airgap_backend_t backend;
+  Fwht8x8Fn fwht8x8_q12;
+  Fwht8x8BatchFn fwht8x8_batch_q12;
+  MrcAccumFn mrc_accumulate_i16;
+};
+
+const KernelTable &table_scalar() noexcept;
+#if defined(AIRGAP_HAS_AVX2)
+const KernelTable &table_avx2() noexcept;
+#endif
+#if defined(AIRGAP_HAS_AVX512BW)
+const KernelTable &table_avx512bw() noexcept;
+#endif
+#if defined(AIRGAP_HAS_NEON)
+const KernelTable &table_neon() noexcept;
+#endif
+#if defined(AIRGAP_HAS_WASM_SIMD128)
+const KernelTable &table_wasm_simd128() noexcept;
+#endif
+
+uint32_t detect_available_backends() noexcept;
+airgap_backend_t resolve_backend(int requested) noexcept;
+const KernelTable *get_kernel_table(int requested) noexcept;
+
+} // namespace airgap::kernels
+
+#endif /* PURRFEC_AIRGAP_KERNELS_HPP */

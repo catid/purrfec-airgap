@@ -1,0 +1,15 @@
+/build*/
+/cmake-build-*/
+/.cache/
+/proofs/airgap_bounds/.lake/
+*.o
+*.a
+*.so
+*.so.*
+*.dylib
+*.dll
+*.su
+*.wasm
+__pycache__/
+*.pyc
+.DS_Store

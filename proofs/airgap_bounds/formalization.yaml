@@ -1,0 +1,57 @@
+# yaml-language-server: $schema=https://raw.githubusercontent.com/mathlib-initiative/formalization.yaml/main/schema/formalization.schema.json
+version: "v0.4"
+
+project:
+  name: "AirgapBounds"
+  description: >-
+    Complete zero-Mathlib (Init-only) Lean 4 formalization of the AIRGAP_1.0
+    (purrfec-airgap) reflection-parity 8x8 2D Walsh modulation, symmetric optical
+    defocus-PSF subspace invariance, F_2^2-graded unknown-quadratic-gamma cross-talk
+    immunity, and 3-phase cyclic exposure-blend + LCD-ghost orthogonal separation
+    (all 4 public theorems 01..04 across ParityWalsh, SymmetricPsf, QuadraticGamma,
+    and CyclicGhost).
+  authors:
+    - "Christopher A. Taylor"
+  license: "BSD-3-Clause"
+  responsible_maintainers:
+    - "Christopher A. Taylor"
+
+classification:
+  arxiv: ["cs.IT", "cs.CV", "eess.SP", "cs.LO"]
+  msc2020: ["94A12", "94B05", "42C10", "68T45"]
+
+sources:
+  - title: "purrfec-airgap: Camera-Artifact-Proof Orthogonal Multi-Cat Optical File Transfer"
+    type: "other"
+    relationship: "adapts"
+    authors:
+      - "Christopher A. Taylor"
+    id: "https://github.com/catid/purrfec-airgap"
+    location: "math.md, README.md, and src/"
+
+formalizations:
+  - language: "lean4"
+    toolchain: "leanprover/lean4:v4.35.0-rc2"
+    mathlib: "none (Init-only)"
+    build_command: "lake build AirgapBounds Challenge Solution AxiomAudit -KleanArgs=-DwarningAsError=true"
+    declarations:
+      - source: "Ledger 01: 1D H_8 Center-Reflection E_8 = {0,3,5,6} / O_8 = {1,2,4,7} Split, 4 Pairwise-Orthogonal 16-Mode 2D Subspaces V_{0,0}, V_{1,0}, V_{0,1}, V_{1,1} over Z^64, and >= 2 px Run-Length Low-Sequency Certificate"
+        lean: "AirgapBounds.walsh8_reflection_parity_grading"
+        module: "AirgapBounds.ParityWalsh"
+        status: "proved"
+      - source: "Ledger 02: Reflection-Symmetric 2D PSF Subspace Preservation (h(V_a) subseteq V_a), Zero Cross-Subspace Inner Product (inner(v_b, h(u_a)) = 0 for a != b), Projector Commutation, and Radial/Even Spatial Convolution Realization"
+        lean: "AirgapBounds.symmetric_psf_preserves_parity_orthogonality"
+        module: "AirgapBounds.SymmetricPsf"
+        status: "proved"
+      - source: "Ledger 03: F_2^2-Graded Pointwise Algebra (V_a * V_b subseteq V_{a xor b}) and Exact Zero Interference from Unknown Quadratic Display/ISP Gamma Phi(z) = c_0 + c_1 z + c_2 z^2 + Symmetric PSF h on V_{1,0} <-> V_{0,1}"
+        lean: "AirgapBounds.quadratic_gamma_zero_crosstalk_oe_eo"
+        module: "AirgapBounds.QuadraticGamma"
+        status: "proved"
+      - source: "Ledger 04: Three-Phase t mod 3 Cyclic Subspace Schedule (V_{1,0}, V_{0,1}, V_{1,1}) Orthogonal Separation of Consecutive Frame Triples (F_{t-1}, F_t, F_{t+1}) Under Arbitrary LCD-Ghost + Exposure-Blend Weights (beta, scale - alpha - beta, alpha)"
+        lean: "AirgapBounds.three_phase_cyclic_exposure_ghost_separation"
+        module: "AirgapBounds.CyclicGhost"
+        status: "proved"
+
+acknowledgements: >-
+  Built strictly on Lean 4 core (v4.35.0-rc2) with zero external dependencies,
+  structured for independent multi-kernel verification via comparator.json.
