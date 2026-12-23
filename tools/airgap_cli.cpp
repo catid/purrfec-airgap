@@ -35,6 +35,16 @@ static airgap_preset_t parse_preset(const char *s) {
   std::exit(1);
 }
 
+static airgap_grid_t parse_grid(const char *s) {
+  if (std::strcmp(s, "auto") == 0) return AIRGAP_GRID_AUTO;
+  if (std::strcmp(s, "coarse") == 0) return AIRGAP_GRID_COARSE_69X40;
+  if (std::strcmp(s, "wide") == 0) return AIRGAP_GRID_WIDE_104X60;
+  if (std::strcmp(s, "med") == 0) return AIRGAP_GRID_MED_138X80;
+  if (std::strcmp(s, "dense") == 0) return AIRGAP_GRID_DENSE_208X120;
+  std::fprintf(stderr, "Unknown grid '%s' (expected auto, coarse, wide, med, or dense)\n", s);
+  std::exit(1);
+}
+
 static bool write_ppm(const std::string &path, uint32_t w, uint32_t h, const uint8_t *rgb) {
   std::ofstream f(path, std::ios::binary);
   if (!f) return false;
@@ -105,9 +115,14 @@ static int run_bench() {
     const auto t1 = std::chrono::steady_clock::now();
     const double tx_ms = std::chrono::duration<double, std::milli>(t1 - t0).count() / n_render;
 
+    airgap_manifest_t man{};
+    if (sender.manifest(man) != AIRGAP_OK) return 1;
+    airgap_preset_info_t pinfo{};
+    airgap_preset_info(p, &pinfo);
+    const uint32_t max_frames = (man.total_blocks + pinfo.strip_count - 1u) / pinfo.strip_count + 32u;
     uint32_t rx_frames = 0u;
     const auto t2 = std::chrono::steady_clock::now();
-    for (uint32_t f = 0u; f < 120u; ++f) {
+    for (uint32_t f = 0u; f < max_frames; ++f) {
       if (sender.render_frame(f, AIRGAP_PIXFMT_RGBA8, frame, AIRGAP_DEFAULT_WIDTH * 4u) != AIRGAP_OK) return 1;
       ++rx_frames;
       if (receiver.ingest_frame(AIRGAP_PIXFMT_RGBA8, frame.data(),
@@ -138,9 +153,11 @@ int main(int argc, char **argv) {
     const std::string in_path = argv[2];
     const std::string out_dir = argv[3];
     airgap_preset_t preset = AIRGAP_PRESET_BALANCED;
+    airgap_grid_t grid = AIRGAP_GRID_AUTO;
     uint32_t extra_frames = 4u;
     for (int i = 4; i + 1 < argc; i += 2) {
       if (std::strcmp(argv[i], "--preset") == 0) preset = parse_preset(argv[i + 1]);
+      else if (std::strcmp(argv[i], "--grid") == 0) grid = parse_grid(argv[i + 1]);
       else if (std::strcmp(argv[i], "--extra-frames") == 0) extra_frames = static_cast<uint32_t>(std::atoi(argv[i + 1]));
     }
     std::ifstream ifs(in_path, std::ios::binary);
@@ -149,7 +166,7 @@ int main(int argc, char **argv) {
       return 1;
     }
     std::vector<uint8_t> data((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
-    airgap_config_t cfg = airgap::default_config(preset, AIRGAP_BACKEND_AUTO);
+    airgap_config_t cfg = airgap::default_config(preset, AIRGAP_BACKEND_AUTO, grid);
     cfg.max_transfer_bytes = std::max<uint64_t>(1048576ULL, data.size() + 4096ULL);
 
     size_t sws_n = 0u;
@@ -161,7 +178,12 @@ int main(int argc, char **argv) {
 
     airgap_manifest_t man{};
     if (sender.manifest(man) != AIRGAP_OK) return 1;
-    const uint32_t min_frames = (man.total_blocks + AIRGAP_STRIP_COUNT - 1u) / AIRGAP_STRIP_COUNT;
+    const uint32_t eff_grid = (grid == AIRGAP_GRID_AUTO)
+        ? static_cast<uint32_t>(preset == AIRGAP_PRESET_SAFE ? AIRGAP_GRID_WIDE_104X60 : AIRGAP_GRID_DENSE_208X120)
+        : static_cast<uint32_t>(grid);
+    airgap_grid_info_t ginfo{};
+    if (airgap_grid_info(eff_grid, &ginfo) != AIRGAP_OK) return 1;
+    const uint32_t min_frames = (man.total_blocks + ginfo.strip_count - 1u) / ginfo.strip_count;
     const uint32_t total_frames = min_frames + extra_frames;
 
     std::filesystem::create_directories(out_dir);

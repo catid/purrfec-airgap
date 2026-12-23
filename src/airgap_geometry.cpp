@@ -1,5 +1,5 @@
 /*
- * purrfec-airgap (AIRGAP_1.0) — Caracal v1.0 4-Corner + Radial k1 + 100-Saddle Mesh Tracker
+ * purrfec-airgap (AIRGAP_1.0) — Caracal v1.0 4-Corner + Radial k1 + Multi-Grid Saddle Mesh Tracker
  * Copyright (c) 2026 Christopher A. Taylor.  All rights reserved.
  * SPDX-License-Identifier: BSD-3-Clause
  */
@@ -54,7 +54,6 @@ struct PtCorr {
   return true;
 }
 
-// Hartley-normalized least-squares 2D projective homography (disp_x, disp_y) -> pinhole (xn, yn)
 static bool fit_homography_norm(
     const PtCorr *pts, const double *pin_x, const double *pin_y,
     uint32_t n, double out_H[9]) noexcept {
@@ -100,9 +99,6 @@ static bool fit_homography_norm(
   double h_norm[8] = {};
   if (!solve_linear_8x8(AtA, h_norm)) return false;
 
-  // Denormalize: H = T_p^{-1} * H_norm * T_d
-  // T_d = [s_d, 0, -s_d*mx; 0, s_d, -s_d*my; 0, 0, 1]
-  // T_p^{-1} = [1/s_p, 0, ux; 0, 1/s_p, uy; 0, 0, 1]
   const double Hn[9] = {
       h_norm[0], h_norm[1], h_norm[2],
       h_norm[3], h_norm[4], h_norm[5],
@@ -175,7 +171,6 @@ static double eval_k1_model(
     return 1e18;
   }
 
-  // 2 IRLS / linearized Gauss-Newton reprojection polish iterations on H
   for (int it = 0; it < 2; ++it) {
     double AtA[8][9] = {};
     for (uint32_t i = 0u; i < n; ++i) {
@@ -279,9 +274,10 @@ static double eval_k1_model(
   }
 }
 
-// Subpixel X-saddle refiner in display-tangent space around predicted (disp_sx, disp_sy)
+// Subpixel X-saddle refiner scaled by `cell_scale = cell_px / 8.0`
 static bool refine_saddle_point(
     const ScreenRegistration &reg,
+    double cell_scale,
     const uint8_t *cam_luma,
     const void *cam_pixels,
     uint32_t cam_pixfmt,
@@ -294,13 +290,12 @@ static bool refine_saddle_point(
     double *out_dv) noexcept {
   double u0 = 0.0, v0 = 0.0;
   project_distorted(reg.H, reg.radial_k1, reg.cam_cx, reg.cam_cy, reg.cam_f, disp_sx, disp_sy, &u0, &v0);
-  if (!(u0 >= 10.0 && v0 >= 10.0 &&
-        u0 <= static_cast<double>(cam_w) - 11.0 &&
-        v0 <= static_cast<double>(cam_h) - 11.0)) {
+  if (!(u0 >= 8.0 && v0 >= 8.0 &&
+        u0 <= static_cast<double>(cam_w) - 9.0 &&
+        v0 <= static_cast<double>(cam_h) - 9.0)) {
     return false;
   }
 
-  // Reject glare-saturated saddles
   for (int gy = -4; gy <= 4; gy += 4) {
     for (int gx = -4; gx <= 4; gx += 4) {
       if (sample_max_rgb_nearest(
@@ -311,7 +306,6 @@ static bool refine_saddle_point(
     }
   }
 
-  // Local Jacobian from display pixels -> camera pixels at (disp_sx, disp_sy)
   double ux1 = 0.0, vx1 = 0.0, uy1 = 0.0, vy1 = 0.0;
   project_distorted(reg.H, reg.radial_k1, reg.cam_cx, reg.cam_cy, reg.cam_f, disp_sx + 1.0, disp_sy, &ux1, &vx1);
   project_distorted(reg.H, reg.radial_k1, reg.cam_cx, reg.cam_cy, reg.cam_f, disp_sx, disp_sy + 1.0, &uy1, &vy1);
@@ -321,9 +315,8 @@ static bool refine_saddle_point(
   auto score_disp_offset = [&](double dx, double dy) noexcept -> double {
     const double cu = u0 + j_ux * dx + j_uy * dy;
     const double cv = v0 + j_vx * dx + j_vy * dy;
-    // Sample 4 quadrant centers at +/-2.5 and +/-4.5 display pixels from saddle center
     double acc = 0.0;
-    const double offs[4] = {0.5, 1.5, 2.5, 3.5};
+    const double offs[4] = {0.5 * cell_scale, 1.5 * cell_scale, 2.5 * cell_scale, 3.5 * cell_scale};
     const double wts[4]  = {0.40, 0.30, 0.20, 0.10};
     for (int qi = 0; qi < 4; ++qi) {
       const double rx = offs[qi];
@@ -348,13 +341,14 @@ static bool refine_saddle_point(
     return acc * 0.5;
   };
 
-  // Two-stage coarse (step 1.5 px) + local fine (step 0.5 px) search over [-4.5, +4.5] display pixels
+  const double c_step = 1.5 * cell_scale;
+  const double f_step = 0.5 * cell_scale;
   double coarse_dx = 0.0, coarse_dy = 0.0;
   double best_sc = -1e18;
   for (int iy = -3; iy <= 3; ++iy) {
     for (int ix = -3; ix <= 3; ++ix) {
-      const double dx = static_cast<double>(ix) * 1.5;
-      const double dy = static_cast<double>(iy) * 1.5;
+      const double dx = static_cast<double>(ix) * c_step;
+      const double dy = static_cast<double>(iy) * c_step;
       const double sc = score_disp_offset(dx, dy);
       if (sc > best_sc) {
         best_sc = sc;
@@ -366,8 +360,8 @@ static bool refine_saddle_point(
   double best_dx = coarse_dx, best_dy = coarse_dy;
   for (int iy = -2; iy <= 2; ++iy) {
     for (int ix = -2; ix <= 2; ++ix) {
-      const double dx = coarse_dx + static_cast<double>(ix) * 0.5;
-      const double dy = coarse_dy + static_cast<double>(iy) * 0.5;
+      const double dx = coarse_dx + static_cast<double>(ix) * f_step;
+      const double dy = coarse_dy + static_cast<double>(iy) * f_step;
       const double sc = score_disp_offset(dx, dy);
       if (sc > best_sc) {
         best_sc = sc;
@@ -376,11 +370,9 @@ static bool refine_saddle_point(
       }
     }
   }
-  // Require meaningful contrast across the X-saddle
   if (!(best_sc > 22.0)) return false;
 
-  // Fine 3x3 parabola peak interpolation at step h = 0.35 display px
-  const double h = 0.35;
+  const double h = 0.35 * cell_scale;
   const double s00 = score_disp_offset(best_dx, best_dy);
   const double sxm = score_disp_offset(best_dx - h, best_dy);
   const double sxp = score_disp_offset(best_dx + h, best_dy);
@@ -403,10 +395,38 @@ static bool refine_saddle_point(
   return true;
 }
 
+static uint32_t infer_grid_from_top_anchors(
+    const caracal_detection_t *tl, const caracal_detection_t *tr) noexcept {
+  if (tl == nullptr || tr == nullptr) return 0u;
+  const double span = std::hypot(tr->corners[2] - tl->corners[0], tr->corners[3] - tl->corners[1]);
+  if (!(span > 32.0)) return 0u;
+  const double w_tl = std::hypot(tl->corners[2] - tl->corners[0], tl->corners[3] - tl->corners[1]);
+  const double w_tr = std::hypot(tr->corners[2] - tr->corners[0], tr->corners[3] - tr->corners[1]);
+  const double ratio = 0.5 * (w_tl + w_tr) / span;
+  const double expected[4] = {
+      144.0 / 1608.0, // COARSE_69X40  = 0.08955
+      120.0 / 1624.0, // WIDE_104X60   = 0.07389
+      108.0 / 1637.0, // MED_138X80    = 0.06597
+       96.0 / 1640.0, // DENSE_208X120 = 0.05854
+  };
+  uint32_t best_g = AIRGAP_GRID_DENSE_208X120;
+  double best_err = 1e9;
+  for (uint32_t i = 0u; i < 4u; ++i) {
+    const double err = std::abs(ratio - expected[i]);
+    if (err < best_err) {
+      best_err = err;
+      best_g = i + 1u;
+    }
+  }
+  return best_g;
+}
+
 } // namespace
 
 bool register_camera_frame(
     const airgap_config_t &cfg,
+    uint32_t fallback_grid,
+    uint32_t fallback_preset,
     airgap_backend_t active_backend,
     const uint8_t *cam_luma,
     const void *cam_pixels,
@@ -418,7 +438,8 @@ bool register_camera_frame(
     caracal_detection_t *det_scratch16,
     ScreenRegistration *out_reg) noexcept {
   std::memset(out_reg, 0, sizeof(*out_reg));
-  out_reg->detected_preset = cfg.preset;
+  out_reg->detected_preset = fallback_preset;
+  out_reg->detected_grid = resolve_concrete_grid(fallback_grid, fallback_preset);
 
   caracal_config_t ccfg{};
   caracal_config_init(&ccfg);
@@ -443,7 +464,7 @@ bool register_camera_frame(
   }
 
   // Match up to 4 corner CARACAL_FAR anchors:
-  // 0 = TL (ID 0), 1 = TR (ID 1), 2 = BR (ID 2), 3 = BL (ID 64..127)
+  // 0 = TL (ID 0), 1 = TR (ID 1), 2 = BR (ID 2), 3 = BL (ID 64..191)
   const caracal_detection_t *matched[4] = {nullptr, nullptr, nullptr, nullptr};
   for (int i = 0; i < det_count; ++i) {
     const auto &d = det_scratch16[i];
@@ -452,60 +473,67 @@ bool register_camera_frame(
       if (matched[d.id] == nullptr || d.confidence > matched[d.id]->confidence) {
         matched[d.id] = &d;
       }
-    } else if (d.id >= 64 && d.id <= 127) {
+    } else if (d.id >= kCornerBlBaseId && d.id <= kCornerBlMaxId) {
       if (matched[3] == nullptr || d.confidence > matched[3]->confidence) {
         matched[3] = &d;
       }
     }
   }
 
-  // Canonical print core corners (integer pixel centers: [11.5, 107.5] inside 120x120 box)
-  const double ax0[4] = {0.0, static_cast<double>(AIRGAP_DEFAULT_WIDTH - 120u),
-                         static_cast<double>(AIRGAP_DEFAULT_WIDTH - 120u), 0.0};
-  const double ay0[4] = {0.0, 0.0, static_cast<double>(AIRGAP_DEFAULT_HEIGHT - 120u),
-                         static_cast<double>(AIRGAP_DEFAULT_HEIGHT - 120u)};
-  const double core_dx[4] = {11.5, 107.5, 107.5, 11.5};
-  const double core_dy[4] = {11.5, 11.5, 107.5, 107.5};
+  uint32_t n_anchors = 0u;
+  for (uint32_t a = 0u; a < 4u; ++a) {
+    if (matched[a] != nullptr) ++n_anchors;
+  }
+  out_reg->anchors_detected = n_anchors;
+  if (n_anchors < 3u) {
+    return false;
+  }
+
+  // Decode exact (preset, grid, adaptive_subblocks) from BL anchor ID BEFORE building homography points!
+  if (matched[3] != nullptr) {
+    const uint32_t w7 = static_cast<uint32_t>(matched[3]->id - kCornerBlBaseId);
+    out_reg->detected_mode_word7 = w7;
+    out_reg->detected_preset = w7 & 0x3u;
+    out_reg->detected_grid = ((w7 >> 2u) & 0x3u) + 1u;
+    out_reg->detected_adaptive_subblocks = ((w7 >> 4u) & 0x1u) != 0u;
+    out_reg->mode_from_anchor = true;
+  } else if (cfg.grid == AIRGAP_GRID_AUTO && fallback_grid == AIRGAP_GRID_AUTO) {
+    const uint32_t inf_g = infer_grid_from_top_anchors(matched[0], matched[1]);
+    if (inf_g != 0u) out_reg->detected_grid = inf_g;
+  }
+
+  const GridSpec &sp = grid_spec(out_reg->detected_grid);
+  const double c_lo = 0.1 * static_cast<double>(sp.anchor_px) - 0.5;
+  const double c_hi = 0.9 * static_cast<double>(sp.anchor_px) - 0.5;
+  const double core_dx[4] = {c_lo, c_hi, c_hi, c_lo};
+  const double core_dy[4] = {c_lo, c_lo, c_hi, c_hi};
 
   PtCorr corrs[16];
   uint32_t n_pts = 0u;
-  uint32_t n_anchors = 0u;
   for (uint32_t a = 0u; a < 4u; ++a) {
     if (matched[a] == nullptr) continue;
-    ++n_anchors;
-    if (a == 3u) {
-      out_reg->detected_mode_epoch = static_cast<uint32_t>(matched[3]->id - 64);
-      out_reg->detected_preset = out_reg->detected_mode_epoch & 0x3u;
-      out_reg->preset_from_anchor = true;
-    }
+    const double ax = static_cast<double>(sp.anchor_ax0[a]);
+    const double ay = static_cast<double>(sp.anchor_ay0[a]);
     for (uint32_t c = 0u; c < 4u; ++c) {
       corrs[n_pts++] = {
-          ax0[a] + core_dx[c],
-          ay0[a] + core_dy[c],
+          ax + core_dx[c],
+          ay + core_dy[c],
           matched[a]->corners[2u * c],
           matched[a]->corners[2u * c + 1u],
       };
     }
   }
-
-  out_reg->anchors_detected = n_anchors;
-  // Require at least 3 corner anchors (>= 12 non-collinear points spanning screen!)
-  if (n_anchors < 3u || n_pts < 12u) {
-    return false;
-  }
+  if (n_pts < 12u) return false;
 
   out_reg->cam_cx = (static_cast<double>(cam_w) - 1.0) * 0.5;
   out_reg->cam_cy = (static_cast<double>(cam_h) - 1.0) * 0.5;
   out_reg->cam_f = 0.5 * std::hypot(static_cast<double>(cam_w), static_cast<double>(cam_h));
 
-  // Self-calibrating 1D search over radial distortion k1 in [-0.45, +0.20]:
-  // Evaluates k1 == 0 first, then coarse + golden-section search
   double best_H[9] = {};
   double best_k1 = 0.0;
   double best_sse = eval_k1_model(
       corrs, n_pts, 0.0, out_reg->cam_cx, out_reg->cam_cy, out_reg->cam_f, best_H);
 
-  // Only search k1 if pinhole fit has non-trivial curvature residual (> 0.6 px RMS)
   if (best_sse > 0.36 * static_cast<double>(n_pts)) {
     double cand_H[9] = {};
     for (int step = -18; step <= 8; ++step) {
@@ -518,7 +546,6 @@ bool register_camera_frame(
         std::memcpy(best_H, cand_H, sizeof(best_H));
       }
     }
-    // Golden-section polish around best_k1 +/- 0.03
     double lo = std::max(-0.50, best_k1 - 0.03);
     double hi = std::min(0.25, best_k1 + 0.03);
     const double phi = 0.6180339887498949;
@@ -549,7 +576,6 @@ bool register_camera_frame(
   out_reg->radial_k1 = best_k1;
   std::memcpy(out_reg->H, best_H, sizeof(best_H));
 
-  // Populate 4 outer screen corners in camera pixels for HUD overlay
   const double sx[4] = {-0.5, static_cast<double>(AIRGAP_DEFAULT_WIDTH) - 0.5,
                         static_cast<double>(AIRGAP_DEFAULT_WIDTH) - 0.5, -0.5};
   const double sy[4] = {-0.5, -0.5, static_cast<double>(AIRGAP_DEFAULT_HEIGHT) - 0.5,
@@ -560,56 +586,79 @@ bool register_camera_frame(
         sx[c], sy[c], &out_reg->screen_quad[2 * c], &out_reg->screen_quad[2 * c + 1]);
   }
 
-  // Build 8 x 13 subpixel X-saddle residual mesh:
-  // Col 0 = left edge (x = 55.5), Cols 1..11 = 11 interior saddles, Col 12 = right edge (x = 1607.5)
-  out_reg->mesh_x[0] = static_cast<double>(kEdgeSaddleGlobalCols[0] * 8u) + 7.5;
-  for (uint32_t s = 0u; s < kInnerSaddlesPerStrip; ++s) {
-    out_reg->mesh_x[1u + s] =
-        static_cast<double>((kActiveColStart + kInnerSaddleLocalCols[s]) * 8u) + 7.5;
+  // Measure conservative camera-pixels-per-display-pixel & camera-pixels-per-cell
+  const double *q = out_reg->screen_quad;
+  const double w_top = std::hypot(q[2] - q[0], q[3] - q[1]);
+  const double w_bot = std::hypot(q[4] - q[6], q[5] - q[7]);
+  const double h_lft = std::hypot(q[6] - q[0], q[7] - q[1]);
+  const double h_rgt = std::hypot(q[4] - q[2], q[5] - q[3]);
+  out_reg->cam_px_per_disp_px = std::min(
+      0.5 * (w_top + w_bot) / static_cast<double>(AIRGAP_DEFAULT_WIDTH),
+      0.5 * (h_lft + h_rgt) / static_cast<double>(AIRGAP_DEFAULT_HEIGHT));
+  out_reg->measured_px_per_cell =
+      out_reg->cam_px_per_disp_px * static_cast<double>(sp.cell_px);
+
+  // Build strip_count x (inner_saddle_count + 2) subpixel X-saddle residual mesh
+  const uint32_t m_rows = sp.strip_count;
+  const uint32_t m_cols = sp.inner_saddle_count + 2u;
+  out_reg->mesh_rows = m_rows;
+  out_reg->mesh_cols = m_cols;
+  const double cell_scale = static_cast<double>(sp.cell_px) / 8.0;
+
+  out_reg->mesh_x[0] = static_cast<double>(
+      sp.x_margin + (static_cast<uint32_t>(sp.edge_saddle_global_cols[0]) + 1u) * sp.cell_px) - 0.5;
+  for (uint32_t s = 0u; s < sp.inner_saddle_count; ++s) {
+    const uint32_t gc = sp.active_col_start + sp.inner_saddle_local_cols[s];
+    out_reg->mesh_x[1u + s] = static_cast<double>(sp.x_margin + (gc + 1u) * sp.cell_px) - 0.5;
   }
-  out_reg->mesh_x[12] = static_cast<double>(kEdgeSaddleGlobalCols[1] * 8u) + 7.5;
+  out_reg->mesh_x[m_cols - 1u] = static_cast<double>(
+      sp.x_margin + (static_cast<uint32_t>(sp.edge_saddle_global_cols[1]) + 1u) * sp.cell_px) - 0.5;
 
   uint32_t tracked = 0u;
-  for (uint32_t r = 0u; r < AIRGAP_STRIP_COUNT; ++r) {
-    const double sy_mid = static_cast<double>((r * AIRGAP_STRIP_CELL_ROWS + 6u) * 8u) + 7.5;
+  for (uint32_t r = 0u; r < m_rows; ++r) {
+    const uint32_t gr = r * sp.strip_rows + sp.saddle_local_row;
+    const double sy_mid = static_cast<double>(sp.y_margin + (gr + 1u) * sp.cell_px) - 0.5;
     out_reg->mesh_y[r] = sy_mid;
 
-    bool ok[13] = {};
-    double du[13] = {};
-    double dv[13] = {};
+    bool ok[kMaxMeshCols] = {};
+    double du[kMaxMeshCols] = {};
+    double dv[kMaxMeshCols] = {};
 
-    // In strips 0 & 7, cols 0 & 12 sit inside the corner FAR anchors (residual ~ 0 if anchor matched)
-    if (r == 0u) {
-      if (matched[0] != nullptr) { ok[0] = true; du[0] = 0.0; dv[0] = 0.0; }
-      if (matched[1] != nullptr) { ok[12] = true; du[12] = 0.0; dv[12] = 0.0; }
-    } else if (r == 7u) {
-      if (matched[3] != nullptr) { ok[0] = true; du[0] = 0.0; dv[0] = 0.0; }
-      if (matched[2] != nullptr) { ok[12] = true; du[12] = 0.0; dv[12] = 0.0; }
+    const bool use_anchor_pin = (!sp.edge_saddles_in_outer_strips) &&
+                                (r == 0u || r + 1u == m_rows);
+    if (use_anchor_pin) {
+      if (r == 0u) {
+        if (matched[0] != nullptr) { ok[0] = true; du[0] = 0.0; dv[0] = 0.0; }
+        if (matched[1] != nullptr) { ok[m_cols - 1u] = true; du[m_cols - 1u] = 0.0; dv[m_cols - 1u] = 0.0; }
+      } else {
+        if (matched[3] != nullptr) { ok[0] = true; du[0] = 0.0; dv[0] = 0.0; }
+        if (matched[2] != nullptr) { ok[m_cols - 1u] = true; du[m_cols - 1u] = 0.0; dv[m_cols - 1u] = 0.0; }
+      }
     } else {
-      if (refine_saddle_point(*out_reg, cam_luma, cam_pixels, cam_pixfmt, cam_w, cam_h, cam_stride,
+      if (refine_saddle_point(*out_reg, cell_scale, cam_luma, cam_pixels, cam_pixfmt, cam_w, cam_h, cam_stride,
                               out_reg->mesh_x[0], sy_mid, &du[0], &dv[0])) {
         ok[0] = true;
         ++tracked;
       }
-      if (refine_saddle_point(*out_reg, cam_luma, cam_pixels, cam_pixfmt, cam_w, cam_h, cam_stride,
-                              out_reg->mesh_x[12], sy_mid, &du[12], &dv[12])) {
-        ok[12] = true;
+      if (refine_saddle_point(*out_reg, cell_scale, cam_luma, cam_pixels, cam_pixfmt, cam_w, cam_h, cam_stride,
+                              out_reg->mesh_x[m_cols - 1u], sy_mid, &du[m_cols - 1u], &dv[m_cols - 1u])) {
+        ok[m_cols - 1u] = true;
         ++tracked;
       }
     }
 
-    for (uint32_t s = 0u; s < kInnerSaddlesPerStrip; ++s) {
+    for (uint32_t s = 0u; s < sp.inner_saddle_count; ++s) {
       const uint32_t idx = 1u + s;
-      if (refine_saddle_point(*out_reg, cam_luma, cam_pixels, cam_pixfmt, cam_w, cam_h, cam_stride,
+      if (refine_saddle_point(*out_reg, cell_scale, cam_luma, cam_pixels, cam_pixfmt, cam_w, cam_h, cam_stride,
                               out_reg->mesh_x[idx], sy_mid, &du[idx], &dv[idx])) {
         ok[idx] = true;
         ++tracked;
       }
     }
 
-    // Fill any glare-occluded / missed saddle columns along strip r by nearest/linear interpolation
+    const int n_mc = static_cast<int>(m_cols);
     int first_ok = -1;
-    for (int c = 0; c < 13; ++c) {
+    for (int c = 0; c < n_mc; ++c) {
       if (ok[c]) { first_ok = c; break; }
     }
     if (first_ok >= 0) {
@@ -618,7 +667,7 @@ bool register_camera_frame(
         dv[c] = dv[first_ok];
       }
       int prev = first_ok;
-      for (int c = first_ok + 1; c < 13; ++c) {
+      for (int c = first_ok + 1; c < n_mc; ++c) {
         if (ok[c]) {
           for (int m = prev + 1; m < c; ++m) {
             const double t = (out_reg->mesh_x[m] - out_reg->mesh_x[prev]) /
@@ -629,15 +678,15 @@ bool register_camera_frame(
           prev = c;
         }
       }
-      for (int c = prev + 1; c < 13; ++c) {
+      for (int c = prev + 1; c < n_mc; ++c) {
         du[c] = du[prev];
         dv[c] = dv[prev];
       }
     }
 
-    for (int c = 0; c < 13; ++c) {
+    for (int c = 0; c < n_mc; ++c) {
       const int cm = (c > 0) ? (c - 1) : 0;
-      const int cp = (c < 12) ? (c + 1) : 12;
+      const int cp = (c + 1 < n_mc) ? (c + 1) : (n_mc - 1);
       out_reg->mesh_du[r][c] = 0.25 * du[cm] + 0.50 * du[c] + 0.25 * du[cp];
       out_reg->mesh_dv[r][c] = 0.25 * dv[cm] + 0.50 * dv[c] + 0.25 * dv[cp];
     }
@@ -654,34 +703,47 @@ void map_display_to_camera(
   double u = 0.0, v = 0.0;
   project_distorted(reg.H, reg.radial_k1, reg.cam_cx, reg.cam_cy, reg.cam_f, disp_x, disp_y, &u, &v);
 
-  // Bilinear interpolation in the 8 x 13 X-saddle residual mesh
-  int r0 = 0;
-  double ty = 0.0;
-  if (disp_y <= reg.mesh_y[0]) {
-    r0 = 0; ty = 0.0;
-  } else if (disp_y >= reg.mesh_y[AIRGAP_STRIP_COUNT - 1u]) {
-    r0 = static_cast<int>(AIRGAP_STRIP_COUNT) - 2; ty = 1.0;
-  } else {
-    for (int r = 0; r < static_cast<int>(AIRGAP_STRIP_COUNT) - 1; ++r) {
-      if (disp_y <= reg.mesh_y[r + 1]) {
-        r0 = r;
-        ty = (disp_y - reg.mesh_y[r]) / (reg.mesh_y[r + 1] - reg.mesh_y[r]);
-        break;
-      }
-    }
+  const int n_mc = static_cast<int>(reg.mesh_cols);
+  if (n_mc < 2 || reg.mesh_rows == 0u) {
+    *out_u = u;
+    *out_v = v;
+    return;
   }
 
   int c0 = 0;
   double tx = 0.0;
   if (disp_x <= reg.mesh_x[0]) {
     c0 = 0; tx = 0.0;
-  } else if (disp_x >= reg.mesh_x[12]) {
-    c0 = 11; tx = 1.0;
+  } else if (disp_x >= reg.mesh_x[n_mc - 1]) {
+    c0 = n_mc - 2; tx = 1.0;
   } else {
-    for (int c = 0; c < 12; ++c) {
+    for (int c = 0; c < n_mc - 1; ++c) {
       if (disp_x <= reg.mesh_x[c + 1]) {
         c0 = c;
         tx = (disp_x - reg.mesh_x[c]) / (reg.mesh_x[c + 1] - reg.mesh_x[c]);
+        break;
+      }
+    }
+  }
+
+  if (reg.mesh_rows == 1u) {
+    *out_u = u + (1.0 - tx) * reg.mesh_du[0][c0] + tx * reg.mesh_du[0][c0 + 1];
+    *out_v = v + (1.0 - tx) * reg.mesh_dv[0][c0] + tx * reg.mesh_dv[0][c0 + 1];
+    return;
+  }
+
+  int r0 = 0;
+  double ty = 0.0;
+  const int n_mr = static_cast<int>(reg.mesh_rows);
+  if (disp_y <= reg.mesh_y[0]) {
+    r0 = 0; ty = 0.0;
+  } else if (disp_y >= reg.mesh_y[n_mr - 1]) {
+    r0 = n_mr - 2; ty = 1.0;
+  } else {
+    for (int r = 0; r < n_mr - 1; ++r) {
+      if (disp_y <= reg.mesh_y[r + 1]) {
+        r0 = r;
+        ty = (disp_y - reg.mesh_y[r]) / (reg.mesh_y[r + 1] - reg.mesh_y[r]);
         break;
       }
     }

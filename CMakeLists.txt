@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(purrfec_airgap VERSION 1.0.0 LANGUAGES C CXX)
+project(purrfec_airgap VERSION 1.1.0 LANGUAGES C CXX)
 
 set(CMAKE_C_STANDARD 99)
 set(CMAKE_C_STANDARD_REQUIRED ON)

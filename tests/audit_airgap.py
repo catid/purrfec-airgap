@@ -26,8 +26,8 @@ EXP_TEXT = (ROOT / "src" / "airgap.exports").read_text(encoding="utf-8")
 
 EXPECTED_EXPORTS = set(re.findall(r"\bairgap_[a-z0-9_]+(?=;)", MAP_TEXT))
 ensure(
-    len(EXPECTED_EXPORTS) == 24,
-    f"Expected 24 AIRGAP_1.0 exports in src/airgap.map, got {len(EXPECTED_EXPORTS)}",
+    len(EXPECTED_EXPORTS) == 28,
+    f"Expected 28 AIRGAP_1.0 exports in src/airgap.map, got {len(EXPECTED_EXPORTS)}",
 )
 ensure(
     {"_" + s for s in EXPECTED_EXPORTS} == set(EXP_TEXT.split()),
@@ -209,7 +209,7 @@ def audit_native_build(build_dir: Path, require_shared: bool) -> None:
 
     print(
         f"audit_airgap(native): PASS — {len(all_airgap_objs)} TUs, max_stack={max_sz} B <= 12288 B ({max_fn}), "
-        f"exports={len(EXPECTED_EXPORTS)}/24, simd_tus={sorted(simd_objs.keys())}"
+        f"exports={len(EXPECTED_EXPORTS)}/28, simd_tus={sorted(simd_objs.keys())}"
     )
 
 

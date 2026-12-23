@@ -71,6 +71,8 @@ struct OpticalProfile {
   bool add_glare_patch;      // 254 DN specular lamp reflection patch
   bool blackout_midstream;   // 1.5 s (90-frame) complete hand blackout + noise H0 mid-transfer
   double noise_sigma_dn;     // Additive sensor noise in 8-bit DNs
+  airgap_grid_t grid = AIRGAP_GRID_DENSE_208X120;
+  double distance_scale = 1.0;
 };
 
 struct DisplayFrameCache {
@@ -176,7 +178,7 @@ struct CameraWarpLUT {
   std::vector<float> map_x;
   std::vector<float> map_y;
 
-  void build(uint32_t w, uint32_t h, double tilt_deg, double barrel_k1, double pan_shear_px) {
+  void build(uint32_t w, uint32_t h, double tilt_deg, double barrel_k1, double pan_shear_px, double distance_scale = 1.0) {
     cam_w = w;
     cam_h = h;
     map_x.resize(static_cast<size_t>(w) * h);
@@ -199,7 +201,9 @@ struct CameraWarpLUT {
     const double R21 = ax * st;
 
     // Choose Z0 so the 1664x960 screen comfortably fits inside `w x h` even under tilt + barrel distortion
-    const double Z0 = (tilt_deg > 1.0 || std::abs(barrel_k1) > 1e-4) ? (f * 1.42) : (f * 1.08);
+    const double fov_norm = 1920.0 / static_cast<double>(w);
+    const double base_z = (tilt_deg > 1.0 || std::abs(barrel_k1) > 1e-4) ? (f * 1.42) : (f * 1.08);
+    const double Z0 = base_z * fov_norm * distance_scale;
     const double half_dw = (static_cast<double>(AIRGAP_DEFAULT_WIDTH) - 1.0) * 0.5;
     const double half_dh = (static_cast<double>(AIRGAP_DEFAULT_HEIGHT) - 1.0) * 0.5;
 
@@ -305,7 +309,7 @@ static SimStats run_optical_scenario(const OpticalProfile &prof, uint32_t max_ca
   std::vector<uint8_t> payload(prof.file_bytes);
   for (auto &b : payload) b = static_cast<uint8_t>(splitmix(rng) & 0xFFu);
 
-  airgap_config_t scfg = airgap::default_config(prof.preset, AIRGAP_BACKEND_AUTO);
+  airgap_config_t scfg = airgap::default_config(prof.preset, AIRGAP_BACKEND_AUTO, prof.grid);
   scfg.max_transfer_bytes = std::max<uint64_t>(131072ULL, prof.file_bytes * 2ULL);
 
   // Initialize receiver with BALANCED by default to verify automatic preset detection from Corner BL!
@@ -328,7 +332,7 @@ static SimStats run_optical_scenario(const OpticalProfile &prof, uint32_t max_ca
   CHECK(receiver.init(rcfg, rws.span()) == AIRGAP_OK);
 
   CameraWarpLUT warp;
-  warp.build(prof.cam_w, prof.cam_h, prof.tilt_deg, prof.barrel_k1, prof.pan_shear_px);
+  warp.build(prof.cam_w, prof.cam_h, prof.tilt_deg, prof.barrel_k1, prof.pan_shear_px, prof.distance_scale);
 
   DisplayFrameCache cache;
   std::vector<float> sensor_lin(static_cast<size_t>(prof.cam_w) * prof.cam_h * 3u);
@@ -486,10 +490,211 @@ static SimStats run_optical_scenario(const OpticalProfile &prof, uint32_t max_ca
   return out;
 }
 
+
+static void run_scenario_9_720p_long_range() {
+  // Control-9: Fixed DENSE 208x120 grid on 720p (1280x720) at 1.85x distance (2.78x pixel demagnification) aliases to 0 strips
+  {
+    OpticalProfile aliased{};
+    aliased.name = "Control-9: Dense 208x120 on 720p Webcam @ 1.85x (2.78x Scale)";
+    aliased.preset = AIRGAP_PRESET_SAFE;
+    aliased.grid = AIRGAP_GRID_DENSE_208X120;
+    aliased.distance_scale = 1.85;
+    aliased.file_bytes = 6144u;
+    aliased.cam_w = 1280u; aliased.cam_h = 720u;
+    aliased.frame_step = 1.0;
+    aliased.uniform_alpha = 0.35;
+    aliased.psf_sigma_px = 0.55;
+    aliased.cam_exposure_gain = 1.0;
+    aliased.noise_sigma_dn = 1.5;
+
+    const SimStats st = run_optical_scenario(aliased, 10u);
+    std::printf("  %-62s -> strips=%u completed=%d (EXPECTED ALIASED / FAIL)\n",
+                aliased.name, st.total_strips_decoded, st.completed ? 1 : 0);
+    CHECK(!st.completed && st.total_strips_decoded == 0u);
+  }
+
+  // Scenario-9: Coarse 69x40 (24x24 px cells, 180x180 anchors) on 720p Webcam @ 1.85x Distance (2.78x Scale) + 35% Blend!
+  {
+    OpticalProfile far720{};
+    far720.name = "Scenario-9: 720p Webcam @ 1.85x (2.78x Scale, Coarse 69x40)";
+    far720.preset = AIRGAP_PRESET_SAFE;
+    far720.grid = AIRGAP_GRID_COARSE_69X40;
+    far720.distance_scale = 1.85;
+    far720.file_bytes = 6144u;
+    far720.cam_w = 1280u; far720.cam_h = 720u;
+    far720.frame_step = 1.0;
+    far720.uniform_alpha = 0.35;
+    far720.psf_sigma_px = 0.55;
+    far720.cam_exposure_gain = 1.0;
+    far720.noise_sigma_dn = 1.5;
+
+    const SimStats st = run_optical_scenario(far720, 32u);
+    std::printf("  %-62s -> PASS (caps=%3u strips=%3u mrc=%2u)\n",
+                far720.name, st.captures_used, st.total_strips_decoded, st.total_mrc_combines);
+    CHECK(st.completed);
+  }
+}
+
+static void run_scenario_10_two_laptop_adaptive_handshake() {
+  uint64_t rng = 0x4455504C45583236ULL;
+  const size_t file_bytes = 49152u; // 48 KiB payload (~99 canonical 496 B fountain blocks)
+  std::vector<uint8_t> payload(file_bytes);
+  for (auto &b : payload) b = static_cast<uint8_t>(splitmix(rng) & 0xFFu);
+
+  // Laptop A: Sender initialized in WIDE_104X60 + Safe with AIRGAP_FLAG_ADAPTIVE_STREAM
+  airgap_config_t scfg = airgap::default_config(AIRGAP_PRESET_SAFE, AIRGAP_BACKEND_AUTO, AIRGAP_GRID_WIDE_104X60);
+  scfg.flags = AIRGAP_FLAG_ADAPTIVE_STREAM;
+  scfg.max_camera_width = 1280u;
+  scfg.max_camera_height = 720u;
+  scfg.max_transfer_bytes = 131072u;
+
+  // Laptop B: Receiver initialized with AUTO grid
+  airgap_config_t rcfg = airgap::default_config(AIRGAP_PRESET_BALANCED, AIRGAP_BACKEND_AUTO, AIRGAP_GRID_AUTO);
+  rcfg.max_camera_width = 1920u;
+  rcfg.max_camera_height = 1080u;
+  rcfg.max_transfer_bytes = 131072u;
+
+  size_t sws_n = 0u, rws_n = 0u;
+  CHECK(airgap_sender_workspace_size(&scfg, payload.size(), &sws_n) == AIRGAP_OK);
+  CHECK(airgap_receiver_workspace_size(&rcfg, &rws_n) == AIRGAP_OK);
+  AlignedBuf sws(sws_n), rws(rws_n);
+
+  airgap::SenderView sender;
+  airgap::ReceiverView receiver;
+  CHECK(sender.init(scfg, payload, "duplex48k.bin", sws.span()) == AIRGAP_OK);
+  CHECK(receiver.init(rcfg, rws.span()) == AIRGAP_OK);
+
+  CameraWarpLUT warp_far720, warp_close1080, warp_mid1080;
+  warp_far720.build(1280u, 720u, 6.0, 0.0, 0.0, 1.85);     // Phase 1: 720p @ 1.85x across-the-room -> COARSE_69X40
+  warp_close1080.build(1920u, 1080u, 5.0, 0.0, 0.0, 0.82); // Phase 2: 1080p @ 0.82x close-up -> DENSE_208X120
+  warp_mid1080.build(1920u, 1080u, 8.0, 0.0, 0.0, 1.32);   // Phase 3: 1080p @ 1.32x step-back -> MED_138X80 + ACK DONE
+
+  std::vector<uint8_t> tx_rgb(static_cast<size_t>(AIRGAP_DEFAULT_WIDTH) * AIRGAP_DEFAULT_HEIGHT * 3u);
+  std::vector<float> tx_rad(tx_rgb.size());
+  std::vector<float> sensor_lin;
+  std::vector<float> psf_tmp;
+  std::vector<uint8_t> cam_rgb;
+
+  // Return optical beacon buffers (rendered on Laptop B at 640x360, viewed by Laptop A's blurry 640x360 webcam!)
+  std::vector<uint8_t> beacon_disp(640u * 360u * 3u);
+  std::vector<float> beacon_lin(640u * 360u * 3u);
+  std::vector<uint8_t> beacon_cam(640u * 360u * 3u);
+
+  float eotf_lut[256];
+  for (int d = 0; d < 256; ++d) {
+    const double s = static_cast<double>(d) / 255.0;
+    eotf_lut[d] = static_cast<float>((s <= 0.04045) ? (s / 12.92) : std::pow((s + 0.055) / 1.055, 2.4));
+  }
+  uint8_t oetf_lut[4096];
+  for (int q = 0; q < 4096; ++q) {
+    const double L = static_cast<double>(q) / 4095.0;
+    const double s = (L <= 0.0031308) ? (12.92 * L) : (1.055 * std::pow(L, 1.0 / 2.4) - 0.055);
+    oetf_lut[q] = static_cast<uint8_t>(std::clamp(static_cast<int>(s * 255.0 + 0.5), 0, 255));
+  }
+
+  bool saw_step_down_coarse = false;
+  bool saw_step_up_dense = false;
+  bool saw_step_down_mid = false;
+  bool sender_auto_stopped = false;
+  uint32_t frames_sent = 0u;
+
+  for (uint32_t f = 0u; f < 64u && !sender_auto_stopped; ++f) {
+    // 1. Laptop A renders current optical fountain frame `f`
+    CHECK(sender.render_frame(f, AIRGAP_PIXFMT_RGB8, tx_rgb, AIRGAP_DEFAULT_WIDTH * 3u) == AIRGAP_OK);
+    ++frames_sent;
+    for (size_t i = 0; i < tx_rgb.size(); ++i) tx_rad[i] = eotf_lut[tx_rgb[i]];
+
+    // Select active physical distance phase:
+    // f in [0..5]: 2.25x far 720p -> forces step DOWN from WIDE to COARSE
+    // f in [6..9]: 1.00x close 1080p -> triggers 2-beacon step UP to DENSE (+ high-rate preset!)
+    // f >= 10:     1.65x mid 1080p -> triggers step DOWN to MED, finishes fountain & emits ACK DONE!
+    const CameraWarpLUT &w = (f < 6u) ? warp_far720 : ((f < 10u) ? warp_close1080 : warp_mid1080);
+    sensor_lin.assign(static_cast<size_t>(w.cam_w) * w.cam_h * 3u, 0.04f);
+    for (uint32_t v = 0u; v < w.cam_h; ++v) {
+      for (uint32_t u = 0u; u < w.cam_w; ++u) {
+        const size_t idx = static_cast<size_t>(v) * w.cam_w + u;
+        const float dx = w.map_x[idx], dy = w.map_y[idx];
+        if (dx < 0.0f || dy < 0.0f ||
+            dx > static_cast<float>(AIRGAP_DEFAULT_WIDTH - 1u) ||
+            dy > static_cast<float>(AIRGAP_DEFAULT_HEIGHT - 1u)) {
+          continue;
+        }
+        float r = 0.0f, g = 0.0f, b = 0.0f;
+        sample_disp_rad(tx_rad.data(), dx, dy, r, g, b);
+        sensor_lin[idx * 3u + 0u] = r;
+        sensor_lin[idx * 3u + 1u] = g;
+        sensor_lin[idx * 3u + 2u] = b;
+      }
+    }
+    apply_gaussian_psf(sensor_lin, psf_tmp, w.cam_w, w.cam_h, 0.45);
+    cam_rgb.resize(sensor_lin.size());
+    for (size_t i = 0; i < sensor_lin.size(); ++i) {
+      const int q = std::clamp(static_cast<int>(sensor_lin[i] * 4095.0f + 0.5f), 0, 4095);
+      const double n = rand_normal(rng) * 1.2;
+      cam_rgb[i] = static_cast<uint8_t>(std::clamp(static_cast<int>(oetf_lut[q]) + static_cast<int>(std::lround(n)), 0, 255));
+    }
+
+    airgap_frame_stats_t fstats{};
+    (void)receiver.ingest_frame(AIRGAP_PIXFMT_RGB8, cam_rgb.data(), w.cam_w, w.cam_h, w.cam_w * 3u, &fstats);
+
+    // 2. Laptop B renders its return Caracal beacon and Laptop A views it through a blurry, noisy return webcam!
+    airgap_beacon_state_t bstate{};
+    CHECK(receiver.feedback(bstate) == AIRGAP_OK);
+    CHECK(airgap_beacon_render(&bstate, AIRGAP_PIXFMT_RGB8, 640u, 360u,
+                               beacon_disp.data(), 640u * 3u, beacon_disp.size()) == AIRGAP_OK);
+    // Simulate Laptop A viewing Laptop B's beacon shrunk to 55% inside a blurry 640x360 webcam frame
+    std::fill(beacon_lin.begin(), beacon_lin.end(), 0.06f);
+    for (uint32_t v = 0u; v < 360u; ++v) {
+      for (uint32_t u = 0u; u < 640u; ++u) {
+        const double bx = (static_cast<double>(u) - 320.0) / 0.55 + 320.0;
+        const double by = (static_cast<double>(v) - 180.0) / 0.55 + 180.0;
+        if (bx >= 0.0 && bx < 639.0 && by >= 0.0 && by < 359.0) {
+          const int x0 = static_cast<int>(bx), y0 = static_cast<int>(by);
+          const size_t sidx = (static_cast<size_t>(y0) * 640u + static_cast<size_t>(x0)) * 3u;
+          const size_t didx = (static_cast<size_t>(v) * 640u + u) * 3u;
+          beacon_lin[didx + 0u] = eotf_lut[beacon_disp[sidx + 0u]];
+          beacon_lin[didx + 1u] = eotf_lut[beacon_disp[sidx + 1u]];
+          beacon_lin[didx + 2u] = eotf_lut[beacon_disp[sidx + 2u]];
+        }
+      }
+    }
+    apply_gaussian_psf(beacon_lin, psf_tmp, 640u, 360u, 1.15);
+    for (size_t i = 0; i < beacon_lin.size(); ++i) {
+      const int q = std::clamp(static_cast<int>(beacon_lin[i] * 4095.0f + 0.5f), 0, 4095);
+      const double n = rand_normal(rng) * 1.8;
+      beacon_cam[i] = static_cast<uint8_t>(std::clamp(static_cast<int>(oetf_lut[q]) + static_cast<int>(std::lround(n)), 0, 255));
+    }
+
+    airgap_sender_feedback_result_t sfb{};
+    const airgap_status_t bst = sender.ingest_beacon(
+        AIRGAP_PIXFMT_RGB8, beacon_cam.data(), 640u, 360u, 640u * 3u, &sfb);
+    if (sfb.active_grid == AIRGAP_GRID_COARSE_69X40) saw_step_down_coarse = true;
+    if (sfb.active_grid == AIRGAP_GRID_DENSE_208X120) saw_step_up_dense = true;
+    if (f >= 10u && sfb.active_grid == AIRGAP_GRID_MED_138X80) saw_step_down_mid = true;
+    if (bst == AIRGAP_COMPLETE) {
+      sender_auto_stopped = true;
+    }
+  }
+
+  std::vector<uint8_t> recovered(payload.size());
+  size_t out_n = 0u;
+  CHECK(receiver.copy_payload(recovered, out_n) == AIRGAP_OK);
+  CHECK(out_n == payload.size() && std::memcmp(recovered.data(), payload.data(), out_n) == 0);
+  CHECK(saw_step_down_coarse && saw_step_up_dense && saw_step_down_mid && sender_auto_stopped);
+
+  std::printf("  %-62s -> PASS (frames=%2u coarse=%d dense=%d med=%d auto_stop=%d)\n",
+              "Scenario-10: 2-Laptop Adaptive Handshake (Step Down/Up/Down + ACK)",
+              frames_sent,
+              saw_step_down_coarse ? 1 : 0,
+              saw_step_up_dense ? 1 : 0,
+              saw_step_down_mid ? 1 : 0,
+              sender_auto_stopped ? 1 : 0);
+}
+
 } // namespace
 
 int main() {
-  std::printf("=== purrfec-airgap 8-Scenario Deterministic Ray-Traced Optical Torture Suite ===\n");
+  std::printf("=== purrfec-airgap 10-Scenario Deterministic Ray-Traced Optical Torture Suite ===\n");
 
   // 0. Baseline Control: Naive single-subspace (K=1 reused basis) MUST fail 100% under 50/50 exposure blend!
   {
@@ -578,6 +783,8 @@ int main() {
     }
   }
 
-  std::printf("=== ALL 8 ADVERSARIAL OPTICAL SCENARIOS + NAIVE FAILURE CONTROL PASSED 100%% ===\n");
+  run_scenario_9_720p_long_range();
+  run_scenario_10_two_laptop_adaptive_handshake();
+  std::printf("=== ALL 10 ADVERSARIAL OPTICAL SCENARIOS + 2 CONTROLS PASSED 100%% ===\n");
   return 0;
 }

@@ -8,7 +8,7 @@
 </head>
 <body>
   <header>
-    <h1>purrfec-airgap <span style="color:#8ea0bc;font-weight:400;">v1.0.0 Optical Air-Gap Bridge</span></h1>
+    <h1>purrfec-airgap <span class="subtitle">v1.1.0 Multi-Grid &amp; Duplex Optical Bridge</span></h1>
     <div>
       <span id="wasmBadge" class="badge">Loading Freestanding WASM…</span>
     </div>
@@ -26,11 +26,18 @@
           Choose File…
           <input id="fileInput" type="file" hidden />
         </label>
-        <button id="demoFileBtn" type="button">Load 64 KiB Self-Test Payload</button>
+        <button id="demoFileBtn" type="button">Load 64 KiB Self-Test</button>
         <select id="presetSelect" aria-label="Modulation preset">
           <option value="0">Safe (K=3 Mono + LDPC 1/2)</option>
           <option value="1" selected>Balanced (K=2 YCoCg-R + TPC)</option>
           <option value="2">Turbo (K=2 YCoCg-R + Soft RS1B)</option>
+        </select>
+        <select id="gridSelect" aria-label="Cell grid density">
+          <option value="0" selected>Grid: Auto (Wide Safe / Dense Fast)</option>
+          <option value="1">Coarse 69×40 (24 px · 3× Range / 720p)</option>
+          <option value="2">Wide 104×60 (16 px · 2× Range / 720p)</option>
+          <option value="3">Medium 138×80 (12 px · 1.5× Range)</option>
+          <option value="4">Dense 208×120 (8 px · Max Goodput)</option>
         </select>
         <select id="fpsSelect" aria-label="Target refresh rate">
           <option value="30">30 FPS</option>
@@ -38,26 +45,32 @@
           <option value="120">120 FPS</option>
         </select>
         <button id="txToggleBtn" class="primary" type="button" disabled>Start Optical Fountain</button>
+        <button id="txBeaconCamBtn" type="button" disabled>Enable 2-Laptop Beacon Cam</button>
         <button id="fullscreenBtn" type="button">Fullscreen Canvas</button>
       </div>
 
       <div id="dropZone" class="canvas-wrap">
         <canvas id="txCanvas" width="1664" height="960"></canvas>
       </div>
+      <video id="txBeaconVideo" playsinline muted class="hidden"></video>
+      <canvas id="txBeaconScratch" width="640" height="360" class="hidden"></canvas>
 
       <div class="hud-grid">
         <div class="metric"><div class="k">Payload</div><div id="txFileInfo" class="v">No file loaded</div></div>
+        <div class="metric"><div class="k">Active Grid &amp; Preset</div><div id="txModeInfo" class="v">—</div></div>
         <div class="metric"><div class="k">Fountain Blocks</div><div id="txBlocksInfo" class="v">—</div></div>
         <div class="metric"><div class="k">Frames Emitted</div><div id="txFrameSeq" class="v">0</div></div>
         <div class="metric"><div class="k">Raw Goodput</div><div id="txGoodput" class="v">0.00 MB/s</div></div>
+        <div class="metric"><div class="k">2-Laptop Beacon Link</div><div id="txBeaconHud" class="v">1-Way Open-Loop</div></div>
         <div class="metric"><div class="k">Manifest SHA-256</div><div id="txSha256" class="v">—</div></div>
       </div>
     </section>
 
     <section id="recvSection" class="panel hidden">
       <div class="controls">
-        <button id="camStartBtn" class="primary" type="button" disabled>Start 1080p Camera</button>
+        <button id="camStartBtn" class="primary" type="button" disabled>Start Camera</button>
         <button id="camStopBtn" type="button" disabled>Stop Camera</button>
+        <button id="rxBeaconToggleBtn" type="button" disabled>Show 2-Laptop Return Beacon</button>
         <button id="loopbackBtn" type="button" disabled>Run In-Browser WASM Loopback Self-Test</button>
         <button id="rxResetBtn" type="button" disabled>Reset Fountain</button>
       </div>
@@ -68,14 +81,21 @@
         <canvas id="rxOverlay" width="1664" height="960"></canvas>
       </div>
 
-      <div class="progress-track">
-        <div id="rxProgressFill" class="progress-fill"></div>
+      <div id="rxBeaconPanel" class="beacon-panel hidden">
+        <div class="beacon-header">
+          <strong>Two-Laptop Optical Return Beacon</strong>
+          <span id="rxBeaconSummary" class="subtitle">Waiting for sender lock…</span>
+        </div>
+        <canvas id="rxBeaconCanvas" width="640" height="320"></canvas>
       </div>
+
+      <progress id="rxProgress" class="progress-bar" max="1000" value="0"></progress>
 
       <div class="hud-grid">
         <div class="metric"><div class="k">Fountain Progress</div><div id="rxBlocks" class="v">0 / ? blocks</div></div>
         <div class="metric"><div class="k">Anchors &amp; Saddles</div><div id="rxGeom" class="v">0 / 4 · 0 saddles</div></div>
-        <div class="metric"><div class="k">Auto-Preset &amp; Lens k1</div><div id="rxPresetK1" class="v">—</div></div>
+        <div class="metric"><div class="k">Auto-Grid &amp; Preset</div><div id="rxPresetK1" class="v">—</div></div>
+        <div class="metric"><div class="k">Scale &amp; Recommended</div><div id="rxScaleHud" class="v">—</div></div>
         <div class="metric"><div class="k">Strips / MRC / DFGC</div><div id="rxStripsHud" class="v">0 / 0 / 0</div></div>
         <div class="metric"><div class="k">Pilot SNR / Blend α</div><div id="rxChannelHud" class="v">—</div></div>
       </div>

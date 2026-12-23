@@ -1,5 +1,5 @@
 /*
- * purrfec-airgap (AIRGAP_1.0) — Zero-Allocation Multi-Subspace MRC + DFGC + VTC Receiver
+ * purrfec-airgap (AIRGAP_1.0) — Zero-Allocation Multi-Grid MRC + DFGC + VTC Receiver & Beacon Recommender
  * Copyright (c) 2026 Christopher A. Taylor.  All rights reserved.
  * SPDX-License-Identifier: BSD-3-Clause
  */
@@ -12,6 +12,7 @@ namespace airgap::internal {
 struct MrcRingSlot {
   uint32_t frame_seq;
   uint32_t preset;
+  uint32_t grid;
   uint8_t occupied;
   uint8_t committed;
   uint16_t obs_count;
@@ -21,16 +22,15 @@ struct MrcRingSlot {
 };
 
 struct StripScratch {
-  // 2610 non-patch/non-saddle cells per strip: 72 header + 490 pilot + 2048 data
-  static constexpr uint32_t kModCells = kHeaderCellsPerStrip + kPilotCellsPerStrip + kDataCellsPerStrip;
-  uint16_t active_to_mod[kStripActiveCells];
-  uint8_t cell_glare[kModCells];
-  alignas(64) int16_t cells_y_q12[kModCells * 64u];
-  alignas(64) int16_t cells_co_q12[kModCells * 64u];
-  alignas(64) int16_t cells_cg_q12[kModCells * 64u];
-  alignas(64) int16_t walsh_y[kModCells * 64u];
-  alignas(64) int16_t walsh_co[kModCells * 64u];
-  alignas(64) int16_t walsh_cg[kModCells * 64u];
+  uint32_t cached_map_grid;
+  uint16_t active_to_mod[kMaxStripActiveCells];
+  uint8_t cell_glare[kMaxModCellsPerStrip];
+  alignas(64) int16_t cells_y_q12[kMaxModCellsPerStrip * 64u];
+  alignas(64) int16_t cells_co_q12[kMaxModCellsPerStrip * 64u];
+  alignas(64) int16_t cells_cg_q12[kMaxModCellsPerStrip * 64u];
+  alignas(64) int16_t walsh_y[kMaxModCellsPerStrip * 64u];
+  alignas(64) int16_t walsh_co[kMaxModCellsPerStrip * 64u];
+  alignas(64) int16_t walsh_cg[kMaxModCellsPerStrip * 64u];
 
   alignas(64) int16_t obs_llr[kMaxWireBitsPerStrip];
   alignas(64) uint8_t obs_erasure[kMaxWireBytesPerStrip];
@@ -52,7 +52,9 @@ struct alignas(64) airgap_receiver_t {
   // Session & Wirehair V3 fountain decoder state
   bool fountain_initialized;
   bool transfer_complete;
+  bool active_adaptive_subblocks;
   uint32_t active_preset;
+  uint32_t active_grid;
   uint32_t session_seed;
   uint32_t raw_fountain_bytes;
   uint32_t padded_fountain_bytes;
@@ -63,6 +65,16 @@ struct alignas(64) airgap_receiver_t {
   airgap_manifest_t manifest;
   WirehairV3Descriptor wh_desc;
   WirehairV3Decoder *wh_dec;
+
+  // Live optical link telemetry & hysteresis recommender for return Caracal beacon
+  bool last_rx_locked;
+  bool has_snr_ema;
+  uint32_t recommended_grid;
+  uint32_t recommended_preset;
+  uint32_t zero_decode_streak;
+  double last_cam_px_per_disp_px;
+  double last_measured_px_per_cell;
+  double ema_pilot_snr_db;
 
   // Pointers into caller-owned 64B-aligned arena
   uint8_t *cam_luma_buf;
@@ -77,8 +89,7 @@ struct alignas(64) airgap_receiver_t {
   uint8_t *completed_payload;
   size_t completed_payload_cap;
   airgap::internal::StripScratch *scratch;
-  airgap::internal::MrcRingSlot *mrc_ring; // [AIRGAP_MRC_RING_SLOTS * AIRGAP_STRIP_COUNT]
-  // Dedup bitset for packet_ids < 262144 (32 KiB)
+  airgap::internal::MrcRingSlot *mrc_ring; // [AIRGAP_MRC_RING_SLOTS * AIRGAP_MAX_STRIPS]
   uint64_t seen_packets_bits[4096];
 };
 
@@ -86,6 +97,24 @@ namespace airgap::internal {
 namespace {
 
 static constexpr uint64_t kReceiverMagic = 0x4149524752454356ULL; // "AIRGRECV"
+
+static void ensure_active_to_mod_map(StripScratch &sc, uint32_t concrete_grid) noexcept {
+  if (sc.cached_map_grid == concrete_grid) return;
+  const GridSpec &sp = grid_spec(concrete_grid);
+  const StripCellMap &cmap = strip_cell_map(concrete_grid);
+  std::memset(sc.active_to_mod, 0xFF, sizeof(sc.active_to_mod));
+  for (uint32_t h = 0u; h < kHeaderCellsPerStrip; ++h) {
+    sc.active_to_mod[cmap.header_cells[h]] = static_cast<uint16_t>(h);
+  }
+  for (uint32_t p = 0u; p < sp.pilot_cells_per_strip; ++p) {
+    sc.active_to_mod[cmap.pilot_cells[p]] = static_cast<uint16_t>(kHeaderCellsPerStrip + p);
+  }
+  const uint32_t d_base = kHeaderCellsPerStrip + sp.pilot_cells_per_strip;
+  for (uint32_t d = 0u; d < kDataCellsPerStrip; ++d) {
+    sc.active_to_mod[cmap.data_cells[d]] = static_cast<uint16_t>(d_base + d);
+  }
+  sc.cached_map_grid = concrete_grid;
+}
 
 static bool query_max_receiver_bobcat_ws(size_t *out_ws) noexcept {
   size_t max_ws = 0u;
@@ -216,56 +245,13 @@ static bool compute_receiver_layout(const airgap_config_t *cfg, ReceiverLayout *
 
   L->off_ring = cur;
   L->ring_bytes = align_up_64(
-      static_cast<size_t>(AIRGAP_MRC_RING_SLOTS) * AIRGAP_STRIP_COUNT * sizeof(MrcRingSlot));
+      static_cast<size_t>(AIRGAP_MRC_RING_SLOTS) * AIRGAP_MAX_STRIPS * sizeof(MrcRingSlot));
   cur += L->ring_bytes;
 
   L->total_bytes = cur;
   return true;
 }
 
-static void convert_frame_to_luma(
-    const void *pixels, uint32_t pixfmt, uint32_t w, uint32_t h, size_t stride,
-    uint8_t *out_luma) noexcept {
-  const auto *base = static_cast<const uint8_t *>(pixels);
-  const ptrdiff_t st = static_cast<ptrdiff_t>(stride);
-  for (uint32_t y = 0u; y < h; ++y) {
-    const uint8_t *row = base + static_cast<ptrdiff_t>(y) * st;
-    uint8_t *dst = out_luma + static_cast<size_t>(y) * w;
-    switch (pixfmt) {
-      case AIRGAP_PIXFMT_RGBA8:
-        for (uint32_t x = 0u; x < w; ++x) {
-          const uint8_t *p = row + static_cast<size_t>(x) * 4u;
-          dst[x] = static_cast<uint8_t>((static_cast<uint32_t>(p[0]) +
-                                         static_cast<uint32_t>(p[1]) * 2u +
-                                         static_cast<uint32_t>(p[2]) + 2u) >> 2u);
-        }
-        break;
-      case AIRGAP_PIXFMT_BGRA8:
-        for (uint32_t x = 0u; x < w; ++x) {
-          const uint8_t *p = row + static_cast<size_t>(x) * 4u;
-          dst[x] = static_cast<uint8_t>((static_cast<uint32_t>(p[2]) +
-                                         static_cast<uint32_t>(p[1]) * 2u +
-                                         static_cast<uint32_t>(p[0]) + 2u) >> 2u);
-        }
-        break;
-      case AIRGAP_PIXFMT_RGB8:
-        for (uint32_t x = 0u; x < w; ++x) {
-          const uint8_t *p = row + static_cast<size_t>(x) * 3u;
-          dst[x] = static_cast<uint8_t>((static_cast<uint32_t>(p[0]) +
-                                         static_cast<uint32_t>(p[1]) * 2u +
-                                         static_cast<uint32_t>(p[2]) + 2u) >> 2u);
-        }
-        break;
-      case AIRGAP_PIXFMT_GRAY8:
-        std::memcpy(dst, row, w);
-        break;
-      default:
-        break;
-    }
-  }
-}
-
-// Subpixel Q8 bilinear RGB sampler + glare detector (returns true if any contributing pixel >= 246 DN)
 [[maybe_unused]] static inline bool sample_rgb_bilinear(
     const void *pixels, uint32_t pixfmt, uint32_t w, uint32_t h, size_t stride,
     double u, double v, uint8_t *out_r, uint8_t *out_g, uint8_t *out_b) noexcept {
@@ -343,12 +329,9 @@ static void convert_frame_to_luma(
   return glare;
 }
 
-// Monotone Fritsch-Carlson PCHIP 256-entry centered Q12 [-2048..+2048] inverse tone-curve builder
 static void build_pchip_gray_lut(const double dn_anchors[4], int16_t out_lut[256]) noexcept {
-  // Known centered Q12 targets for {0.08, 0.36, 0.64, 0.92} around 2048:
   const double y_anc[4] = {-1597.0, -532.0, +533.0, +1598.0};
 
-  // Validate strict monotonicity of measured gray-rail DNs; fallback to IEC sRGB inverse if degenerate
   if (!(dn_anchors[0] >= 1.0 &&
         dn_anchors[1] > dn_anchors[0] + 4.0 &&
         dn_anchors[2] > dn_anchors[1] + 4.0 &&
@@ -365,7 +348,6 @@ static void build_pchip_gray_lut(const double dn_anchors[4], int16_t out_lut[256
     return;
   }
 
-  // Build 6-knot monotone grid [0, dn0, dn1, dn2, dn3, 255]
   double xk[6] = {0.0, dn_anchors[0], dn_anchors[1], dn_anchors[2], dn_anchors[3], 255.0};
   const double s_lo = (y_anc[1] - y_anc[0]) / (dn_anchors[1] - dn_anchors[0]);
   const double s_hi = (y_anc[3] - y_anc[2]) / (dn_anchors[3] - dn_anchors[2]);
@@ -417,6 +399,7 @@ static void build_pchip_gray_lut(const double dn_anchors[4], int16_t out_lut[256
 
 static void measure_strip_gray_luts(
     const ScreenRegistration &reg,
+    const GridSpec &sp,
     const void *pixels, uint32_t pixfmt, uint32_t cam_w, uint32_t cam_h, size_t stride,
     uint32_t strip_id,
     double prev_anchors[3][4],
@@ -424,18 +407,22 @@ static void measure_strip_gray_luts(
     int16_t lut_r[256], int16_t lut_g[256], int16_t lut_b[256]) noexcept {
   double dn_c[3][4] = {};
   bool patch_ok[4] = {};
-  const uint32_t base_row = strip_id * AIRGAP_STRIP_CELL_ROWS;
+  const uint32_t base_row = strip_id * sp.strip_rows;
+  const double cell_scale = static_cast<double>(sp.cell_px) / 8.0;
+  const double step_xy = 1.5 * cell_scale;
 
   for (uint32_t g = 0u; g < kGrayPatchesPerStrip; ++g) {
-    const double cx = static_cast<double>((kActiveColStart + kGrayPatchLocalCols[g]) * 8u) + 7.5;
-    const double cy = static_cast<double>((base_row + 6u) * 8u) + 7.5;
+    const uint32_t gc = sp.active_col_start + sp.gray_patch_local_cols[g];
+    const uint32_t gr = base_row + sp.saddle_local_row;
+    const double cx = static_cast<double>(sp.x_margin + (gc + 1u) * sp.cell_px) - 0.5;
+    const double cy = static_cast<double>(sp.y_margin + (gr + 1u) * sp.cell_px) - 0.5;
     double sr = 0.0, sg = 0.0, sb = 0.0;
     uint32_t cnt = 0u;
     bool hit_glare = false;
     for (int iy = -2; iy <= 2; ++iy) {
       for (int ix = -2; ix <= 2; ++ix) {
         double u = 0.0, v = 0.0;
-        map_display_to_camera(reg, cx + ix * 1.5, cy + iy * 1.5, &u, &v);
+        map_display_to_camera(reg, cx + ix * step_xy, cy + iy * step_xy, &u, &v);
         uint8_t pr = 0u, pg = 0u, pb = 0u;
         if (sample_rgb_bilinear(pixels, pixfmt, cam_w, cam_h, stride, u, v, &pr, &pg, &pb)) {
           hit_glare = true;
@@ -473,7 +460,7 @@ static void measure_strip_gray_luts(
 
 struct StripHypothesis {
   uint32_t frame_seq;
-  uint32_t mode_epoch;
+  uint32_t mode_word5;
   uint32_t subspace;
 };
 
@@ -483,9 +470,9 @@ static bool try_decode_strip_header_subspace(
     const StripScratch &sc,
     uint32_t strip_id,
     uint32_t expected_preset,
+    uint32_t expected_grid,
     uint32_t sub,
     StripHypothesis *out_hyp) noexcept {
-  // First estimate per-mode RMS energy across the 72 header cells so blurred modes (m=3) are weighted by true MTF!
   double mode_e2[4] = {};
   uint32_t valid_cells = 0u;
   for (uint32_t h = 0u; h < kHeaderCellsPerStrip; ++h) {
@@ -507,7 +494,6 @@ static bool try_decode_strip_header_subspace(
   }
   if (!(max_rms > 24.0)) return false;
 
-  // MTF-weighted MRC across the 4 cyclic-mode copies (every bit 0..71 gets m=0, m=1, m=2, m=3!)
   double sum_obs[72] = {};
   double obs_m0[72] = {};
   double obs_m12[72] = {};
@@ -520,7 +506,7 @@ static bool try_decode_strip_header_subspace(
     for (uint32_t m = 0u; m < 4u; ++m) {
       const uint32_t bi = grp_base + ((m + copy_id) & 3u);
       const double v = static_cast<double>(w64[kCoreWalshIdx[sub][m]]);
-      const double wt = mode_rms[m] / max_rms; // Matched-filter MTF weighting!
+      const double wt = mode_rms[m] / max_rms;
       sum_obs[bi] += wt * v;
       if (m == 0u) obs_m0[bi] = v;
       else if (m == 1u || m == 2u) obs_m12[bi] += 0.5 * v;
@@ -548,7 +534,6 @@ static bool try_decode_strip_header_subspace(
   if (bobcat_verify_policy_init(&pol) != BOBCAT_OK) return false;
   pol.fa_bits = 20u;
 
-  // Blur-immune 24-sample self-consistency reference comparing ultra-low-sequency m=0 vs (m=1+m=2)/2!
   int16_t ref_agree[24] = {};
   const double ref_scale = 1800.0 / max_rms;
   for (uint32_t b = 0u; b < 24u; ++b) {
@@ -586,10 +571,11 @@ static bool try_decode_strip_header_subspace(
 
   const uint32_t dec_seq = (hdr24 >> 8u) & 0xFFFFu;
   const uint32_t dec_strip = (hdr24 >> 5u) & 0x7u;
-  const uint32_t dec_epoch = hdr24 & 0x1Fu;
-  const uint32_t dec_preset = dec_epoch & 0x3u;
+  const uint32_t dec_word5 = hdr24 & 0x1Fu;
+  const uint32_t dec_preset = dec_word5 & 0x3u;
+  const uint32_t dec_grid = ((dec_word5 >> 2u) & 0x3u) + 1u;
 
-  if (dec_strip != strip_id || dec_preset != expected_preset) {
+  if (dec_strip != strip_id || dec_preset != expected_preset || dec_grid != expected_grid) {
     return false;
   }
   if (active_subspace_for_frame(dec_preset, dec_seq) != sub) {
@@ -597,12 +583,11 @@ static bool try_decode_strip_header_subspace(
   }
 
   out_hyp->frame_seq = dec_seq;
-  out_hyp->mode_epoch = dec_epoch;
+  out_hyp->mode_word5 = dec_word5;
   out_hyp->subspace = sub;
   return true;
 }
 
-// Helper extracting the `M` mode values (4, 8, or 16) for one cell in subspace `sub`
 [[maybe_unused]] static inline void read_cell_modes(
     uint32_t preset, uint32_t sub,
     const int16_t *wy, const int16_t *wco, const int16_t *wcg,
@@ -624,7 +609,6 @@ static bool try_decode_strip_header_subspace(
     }
     return;
   }
-  // Balanced & Naive: 4 Y + 2 Co + 2 Cg = 8 modes
   for (uint32_t m = 0u; m < 4u; ++m) {
     out_modes[m] = static_cast<double>(wy[kCoreWalshIdx[s2][m]]);
   }
@@ -640,28 +624,34 @@ static bool try_decode_strip_header_subspace(
 
 static MrcRingSlot *find_committed_ring_slot(
     airgap_receiver_t *r, uint32_t strip_id, uint32_t target_frame_seq) noexcept {
-  MrcRingSlot *slot = &r->mrc_ring[(target_frame_seq % AIRGAP_MRC_RING_SLOTS) * AIRGAP_STRIP_COUNT + strip_id];
+  MrcRingSlot *slot = &r->mrc_ring[(target_frame_seq % AIRGAP_MRC_RING_SLOTS) * AIRGAP_MAX_STRIPS + strip_id];
   if (slot->occupied && slot->committed &&
-      slot->frame_seq == target_frame_seq && slot->preset == r->active_preset) {
+      slot->frame_seq == target_frame_seq &&
+      slot->preset == r->active_preset &&
+      slot->grid == r->active_grid) {
     return slot;
   }
   return nullptr;
 }
 
 static bool ensure_fountain_decoder(
-    airgap_receiver_t *r, uint32_t preset, uint32_t raw_fbytes, uint32_t seed) noexcept {
+    airgap_receiver_t *r, uint32_t preset, bool adaptive_subblocks,
+    uint32_t raw_fbytes, uint32_t seed) noexcept {
   airgap_preset_info_t pinfo{};
   if (airgap_preset_info(preset, &pinfo) != AIRGAP_OK) return false;
   if (raw_fbytes < AIRGAP_MANIFEST_WIRE_BYTES) return false;
   const uint64_t file_est = static_cast<uint64_t>(raw_fbytes) - AIRGAP_MANIFEST_WIRE_BYTES;
   if (file_est > r->cfg.max_transfer_bytes) return false;
 
-  const uint64_t min_fb = static_cast<uint64_t>(pinfo.strip_payload_bytes) * 2ULL;
+  const uint32_t blk_sz = adaptive_subblocks ? kSafePayloadBytes : pinfo.strip_payload_bytes;
+  const uint64_t min_fb = static_cast<uint64_t>(blk_sz) * 2ULL;
   const uint64_t padded_fb = (static_cast<uint64_t>(raw_fbytes) < min_fb)
       ? min_fb : static_cast<uint64_t>(raw_fbytes);
 
   if (r->fountain_initialized) {
-    return (r->active_preset == preset &&
+    return (r->block_bytes == blk_sz &&
+            r->active_adaptive_subblocks == adaptive_subblocks &&
+            (adaptive_subblocks || r->active_preset == preset) &&
             r->raw_fountain_bytes == raw_fbytes &&
             r->session_seed == seed);
   }
@@ -669,7 +659,7 @@ static bool ensure_fountain_decoder(
   WirehairV3Descriptor desc{};
   if (wirehair_v3_descriptor_init(
           &desc, WIREHAIR_V3_PROFILE_DEFAULT, padded_fb,
-          pinfo.strip_payload_bytes, seed) != WirehairV3_Success) {
+          blk_sz, seed) != WirehairV3_Success) {
     return false;
   }
   WirehairV3DecoderOptions dopt{};
@@ -688,11 +678,12 @@ static bool ensure_fountain_decoder(
   }
 
   r->fountain_initialized = true;
+  r->active_adaptive_subblocks = adaptive_subblocks;
   r->active_preset = preset;
   r->session_seed = seed;
   r->raw_fountain_bytes = raw_fbytes;
   r->padded_fountain_bytes = static_cast<uint32_t>(padded_fb);
-  r->block_bytes = pinfo.strip_payload_bytes;
+  r->block_bytes = blk_sz;
   r->total_blocks = req.block_count;
   r->final_block_bytes = req.final_block_bytes;
   r->unique_blocks = 0u;
@@ -705,6 +696,7 @@ static bool ensure_fountain_decoder(
 static bool decode_and_ingest_strip_slot(
     airgap_receiver_t *r,
     uint32_t strip_id,
+    bool adaptive_subblocks,
     MrcRingSlot *slot,
     airgap_frame_stats_t *stats) noexcept {
   airgap_preset_info_t pinfo{};
@@ -716,10 +708,10 @@ static bool decode_and_ingest_strip_slot(
   pol.fa_bits = 24u;
 
   if (r->active_preset == AIRGAP_PRESET_SAFE) {
-    // De-interleave 8192 bits into 4 x 2048-bit LDPC_C2_1024_2048 codewords
     for (uint32_t b = 0u; b < 2048u; ++b) {
       for (uint32_t cw = 0u; cw < 4u; ++cw) {
-        sc.deint_llr[cw * 2048u + b] = slot->accum_llr[b * 4u + cw];
+        const uint32_t wire_b = ((cw * 2048u + b) * 997u) & 8191u;
+        sc.deint_llr[cw * 2048u + b] = slot->accum_llr[wire_b];
       }
     }
     pol.looks = 4u;
@@ -740,7 +732,6 @@ static bool decode_and_ingest_strip_slot(
       }
     }
   } else if (r->active_preset == AIRGAP_PRESET_TURBO) {
-    // De-interleave 4080 bytes (32640 bits) + glare erasure mask into 16 x RS(255,223) codewords
     std::memset(sc.deint_erasure, 0, 4080u);
     for (uint32_t j = 0u; j < 255u; ++j) {
       for (uint32_t cw = 0u; cw < 16u; ++cw) {
@@ -782,7 +773,6 @@ static bool decode_and_ingest_strip_slot(
       std::memcpy(sc.dec_msg_buf + cw * 223u, sc.dec_wire_buf + cw * 255u, 223u);
     }
   } else {
-    // Balanced & Naive Control: de-interleave (b * 997) & 16383 -> BOBCAT_TPC_128X128_CRC32C
     for (uint32_t b = 0u; b < 16384u; ++b) {
       const uint32_t src_b = (b * 997u) & 16383u;
       sc.deint_llr[b] = slot->accum_llr[src_b];
@@ -800,12 +790,10 @@ static bool decode_and_ingest_strip_slot(
     }
   }
 
-  // Un-whiten bytes [4 .. inner_data_bytes-1] using packet_id (bytes 0..3) & expected/active seed
-  const uint32_t packet_id = read_le32(sc.dec_msg_buf + 0u);
+  const uint32_t base_packet_id = read_le32(sc.dec_msg_buf + 0u);
   const uint32_t seed_guess = r->fountain_initialized ? r->session_seed : r->cfg.session_seed;
-  whiten_strip_bytes(sc.dec_msg_buf, pinfo.inner_data_bytes, packet_id, seed_guess);
+  whiten_strip_bytes(sc.dec_msg_buf, pinfo.inner_data_bytes, base_packet_id, seed_guess);
 
-  // Mandatory outer 32-bit Castagnoli CRC-32C check (combined P_FA <= 2^-56/strip!)
   const uint32_t raw_fbytes = read_le32(sc.dec_msg_buf + 4u);
   const uint32_t wh_seed = read_le32(sc.dec_msg_buf + 8u);
   const uint32_t rx_crc = read_le32(sc.dec_msg_buf + 12u);
@@ -817,7 +805,6 @@ static bool decode_and_ingest_strip_slot(
     return false;
   }
 
-  // Re-encode & store committed interleaved symbols in ring slot for K=2 DFGC ghost cancellation!
   if (r->active_preset == AIRGAP_PRESET_TURBO) {
     for (uint32_t j = 0u; j < 255u; ++j) {
       for (uint32_t cw = 0u; cw < 16u; ++cw) {
@@ -827,7 +814,7 @@ static bool decode_and_ingest_strip_slot(
     std::memset(slot->committed_syms + 4080u, 0xA5, 16u);
   } else if (r->active_preset == AIRGAP_PRESET_BALANCED ||
              r->active_preset == AIRGAP_PRESET_NAIVE_CONTROL) {
-    whiten_strip_bytes(sc.dec_msg_buf, pinfo.inner_data_bytes, packet_id, wh_seed);
+    whiten_strip_bytes(sc.dec_msg_buf, pinfo.inner_data_bytes, base_packet_id, wh_seed);
     sc.dec_msg_buf[1592] = 0u;
     bobcat_tpc_params_t tp{BOBCAT_TPC_128X128_CRC32C, 8u, 4u, 0u};
     const bobcat_status_t est = bobcat_tpc_encode(
@@ -835,7 +822,7 @@ static bool decode_and_ingest_strip_slot(
             {sc.dec_msg_buf, 1593u},
             {r->bobcat_ws, r->bobcat_ws_bytes},
             {sc.dec_wire_buf, 2048u});
-    whiten_strip_bytes(sc.dec_msg_buf, pinfo.inner_data_bytes, packet_id, wh_seed);
+    whiten_strip_bytes(sc.dec_msg_buf, pinfo.inner_data_bytes, base_packet_id, wh_seed);
     if (est == BOBCAT_OK) {
       std::memset(slot->committed_syms, 0, 2048u);
       for (uint32_t b = 0u; b < 16384u; ++b) {
@@ -849,68 +836,159 @@ static bool decode_and_ingest_strip_slot(
 
   if (r->transfer_complete) return true;
 
-  // Initialize or verify Wirehair V3 fountain decoder
-  if (!ensure_fountain_decoder(r, r->active_preset, raw_fbytes, wh_seed)) {
+  if (!ensure_fountain_decoder(r, r->active_preset, adaptive_subblocks, raw_fbytes, wh_seed)) {
     return false;
   }
 
-  // Track unique packet_ids
-  bool is_new_pkt = true;
-  if (packet_id < 262144u) {
-    const uint64_t bit = uint64_t{1} << (packet_id & 63u);
-    if ((r->seen_packets_bits[packet_id >> 6u] & bit) != 0ULL) {
-      is_new_pkt = false;
-    } else {
-      r->seen_packets_bits[packet_id >> 6u] |= bit;
+  const uint32_t n_sub = adaptive_subblocks ? subblocks_for_preset_adaptive(r->active_preset) : 1u;
+  for (uint32_t sb = 0u; sb < n_sub && !r->transfer_complete; ++sb) {
+    const uint32_t packet_id = base_packet_id + sb;
+    bool is_new_pkt = true;
+    if (packet_id < 262144u) {
+      const uint64_t bit = uint64_t{1} << (packet_id & 63u);
+      if ((r->seen_packets_bits[packet_id >> 6u] & bit) != 0ULL) {
+        is_new_pkt = false;
+      } else {
+        r->seen_packets_bits[packet_id >> 6u] |= bit;
+      }
     }
-  }
-  if (is_new_pkt) {
-    r->unique_blocks++;
-  }
-
-  const uint32_t pkt_len = (packet_id + 1u == r->total_blocks)
-      ? r->final_block_bytes
-      : r->block_bytes;
-  const WirehairV3Result wr = wirehair_v3_decoder_push_packet(
-      r->wh_dec, packet_id, sc.dec_msg_buf + kStripFrameHdrBytes, pkt_len);
-
-  if (wr == WirehairV3_Success) {
-    const void *msg_view = nullptr;
-    uint64_t msg_bytes = 0u;
-    if (wirehair_v3_decoder_message_view(r->wh_dec, &msg_view, &msg_bytes) != WirehairV3_Success ||
-        msg_view == nullptr || msg_bytes < r->raw_fountain_bytes) {
-      return false;
-    }
-    const auto *fmsg = static_cast<const uint8_t *>(msg_view);
-    if (fmsg[0] != 'A' || fmsg[1] != 'G' || fmsg[2] != 'P' || fmsg[3] != '1') {
-      return false;
-    }
-    const uint64_t file_bytes = read_le64(fmsg + 8u);
-    if (file_bytes > r->completed_payload_cap ||
-        AIRGAP_MANIFEST_WIRE_BYTES + file_bytes != r->raw_fountain_bytes) {
-      return false;
-    }
-    uint8_t digest[32] = {};
-    if (airgap_sha256(fmsg + AIRGAP_MANIFEST_WIRE_BYTES,
-                      static_cast<size_t>(file_bytes), digest) != AIRGAP_OK ||
-        std::memcmp(digest, fmsg + 16u, 32u) != 0) {
-      return false;
+    if (is_new_pkt) {
+      r->unique_blocks++;
     }
 
-    r->manifest.file_bytes = file_bytes;
-    r->manifest.total_blocks = r->total_blocks;
-    r->manifest.block_bytes = r->block_bytes;
-    r->manifest.session_seed = r->session_seed;
-    r->manifest.preset = r->active_preset;
-    std::memcpy(r->manifest.sha256, fmsg + 16u, 32u);
-    std::memcpy(r->manifest.filename, fmsg + 48u, 16u);
-    r->manifest.filename[15] = '\0';
-    if (file_bytes > 0u) {
-      std::memcpy(r->completed_payload, fmsg + AIRGAP_MANIFEST_WIRE_BYTES, static_cast<size_t>(file_bytes));
+    const uint32_t pkt_len = (packet_id + 1u == r->total_blocks)
+        ? r->final_block_bytes
+        : r->block_bytes;
+    const WirehairV3Result wr = wirehair_v3_decoder_push_packet(
+        r->wh_dec, packet_id,
+        sc.dec_msg_buf + kStripFrameHdrBytes + sb * r->block_bytes,
+        pkt_len);
+
+    if (wr == WirehairV3_Success) {
+      const void *msg_view = nullptr;
+      uint64_t msg_bytes = 0u;
+      if (wirehair_v3_decoder_message_view(r->wh_dec, &msg_view, &msg_bytes) != WirehairV3_Success ||
+          msg_view == nullptr || msg_bytes < r->raw_fountain_bytes) {
+        return false;
+      }
+      const auto *fmsg = static_cast<const uint8_t *>(msg_view);
+      if (fmsg[0] != 'A' || fmsg[1] != 'G' || fmsg[2] != 'P' || fmsg[3] != '1') {
+        return false;
+      }
+      const uint64_t file_bytes = read_le64(fmsg + 8u);
+      if (file_bytes > r->completed_payload_cap ||
+          AIRGAP_MANIFEST_WIRE_BYTES + file_bytes != r->raw_fountain_bytes) {
+        return false;
+      }
+      uint8_t digest[32] = {};
+      if (airgap_sha256(fmsg + AIRGAP_MANIFEST_WIRE_BYTES,
+                        static_cast<size_t>(file_bytes), digest) != AIRGAP_OK ||
+          std::memcmp(digest, fmsg + 16u, 32u) != 0) {
+        return false;
+      }
+
+      r->manifest.file_bytes = file_bytes;
+      r->manifest.total_blocks = r->total_blocks;
+      r->manifest.block_bytes = r->block_bytes;
+      r->manifest.session_seed = r->session_seed;
+      r->manifest.preset = (fmsg[5]); // original sender manifest preset byte
+      if (r->manifest.preset > AIRGAP_PRESET_NAIVE_CONTROL) r->manifest.preset = r->active_preset;
+      std::memcpy(r->manifest.sha256, fmsg + 16u, 32u);
+      std::memcpy(r->manifest.filename, fmsg + 48u, 16u);
+      r->manifest.filename[15] = '\0';
+      if (file_bytes > 0u) {
+        std::memcpy(r->completed_payload, fmsg + AIRGAP_MANIFEST_WIRE_BYTES, static_cast<size_t>(file_bytes));
+      }
+      r->transfer_complete = true;
     }
-    r->transfer_complete = true;
   }
   return true;
+}
+
+static void update_receiver_recommender(
+    airgap_receiver_t *r,
+    bool locked,
+    double cam_px_per_disp_px,
+    double measured_px_per_cell,
+    bool got_snr,
+    double frame_snr_db,
+    uint32_t strips_decoded,
+    uint32_t active_strips) noexcept {
+  r->last_rx_locked = locked;
+  if (!locked) {
+    // Lost screen lock -> invite sender to use wide-angle acquisition grid
+    r->zero_decode_streak++;
+    if (r->zero_decode_streak >= 2u) {
+      r->recommended_grid = AIRGAP_GRID_WIDE_104X60;
+      r->recommended_preset = AIRGAP_PRESET_SAFE;
+    }
+    return;
+  }
+
+  r->last_cam_px_per_disp_px = cam_px_per_disp_px;
+  r->last_measured_px_per_cell = measured_px_per_cell;
+  if (got_snr) {
+    if (!r->has_snr_ema) {
+      r->ema_pilot_snr_db = frame_snr_db;
+      r->has_snr_ema = true;
+    } else {
+      r->ema_pilot_snr_db = 0.65 * r->ema_pilot_snr_db + 0.35 * frame_snr_db;
+    }
+  }
+
+  // 1. Resolution ceiling with 12% upward hysteresis over cam_px_per_disp_px
+  // Require >= ~6.2 camera pixels per cell to step UP into a grid, drop below ~5.4 cam px/cell to step DOWN.
+  uint32_t res_grid = r->recommended_grid;
+  if (res_grid < AIRGAP_GRID_COARSE_69X40 || res_grid > AIRGAP_GRID_DENSE_208X120) {
+    res_grid = AIRGAP_GRID_WIDE_104X60;
+  }
+  // Upward transitions
+  if (cam_px_per_disp_px >= 0.78) {
+    res_grid = AIRGAP_GRID_DENSE_208X120;
+  } else if (cam_px_per_disp_px >= 0.52) {
+    if (res_grid < AIRGAP_GRID_MED_138X80) res_grid = AIRGAP_GRID_MED_138X80;
+    else if (res_grid == AIRGAP_GRID_DENSE_208X120 && cam_px_per_disp_px < 0.68) res_grid = AIRGAP_GRID_MED_138X80;
+  } else if (cam_px_per_disp_px >= 0.38) {
+    if (res_grid < AIRGAP_GRID_WIDE_104X60) res_grid = AIRGAP_GRID_WIDE_104X60;
+    else if (res_grid > AIRGAP_GRID_WIDE_104X60 && cam_px_per_disp_px < 0.45) res_grid = AIRGAP_GRID_WIDE_104X60;
+  } else {
+    if (cam_px_per_disp_px < 0.33) res_grid = AIRGAP_GRID_COARSE_69X40;
+  }
+
+  // 2. Defocus/blur stall backoff & inner FEC preset selection
+  if (strips_decoded == 0u) {
+    r->zero_decode_streak++;
+    if (r->zero_decode_streak >= 2u && res_grid > AIRGAP_GRID_COARSE_69X40) {
+      res_grid = res_grid - 1u;
+    }
+    r->recommended_grid = res_grid;
+    r->recommended_preset = AIRGAP_PRESET_SAFE;
+    return;
+  }
+
+  r->zero_decode_streak = 0u;
+  r->recommended_grid = res_grid;
+
+  const double snr = r->has_snr_ema ? r->ema_pilot_snr_db : 8.0;
+  const double rate = (active_strips > 0u)
+      ? (static_cast<double>(strips_decoded) / static_cast<double>(active_strips))
+      : 0.0;
+
+  uint32_t rec_p = r->recommended_preset;
+  if (rec_p > AIRGAP_PRESET_TURBO) rec_p = AIRGAP_PRESET_BALANCED;
+
+  if (snr >= 17.5 && rate >= 0.75 && res_grid >= AIRGAP_GRID_WIDE_104X60) {
+    rec_p = AIRGAP_PRESET_TURBO;
+  } else if (rec_p == AIRGAP_PRESET_TURBO && snr >= 15.0 && rate >= 0.50) {
+    rec_p = AIRGAP_PRESET_TURBO;
+  } else if (snr >= 11.5 && rate >= 0.50) {
+    rec_p = AIRGAP_PRESET_BALANCED;
+  } else if (rec_p >= AIRGAP_PRESET_BALANCED && snr >= 9.5 && rate >= 0.25) {
+    rec_p = AIRGAP_PRESET_BALANCED;
+  } else {
+    rec_p = AIRGAP_PRESET_SAFE;
+  }
+  r->recommended_preset = rec_p;
 }
 
 } // namespace
@@ -963,6 +1041,9 @@ airgap_status_t airgap_receiver_init(
   r->active_backend = kt->backend;
   r->kt = kt;
   r->active_preset = cfg->preset;
+  r->active_grid = airgap::internal::resolve_concrete_grid(cfg->grid, cfg->preset);
+  r->recommended_grid = AIRGAP_GRID_WIDE_104X60;
+  r->recommended_preset = AIRGAP_PRESET_SAFE;
 
   r->cam_luma_buf = base + L.off_luma;
   r->cam_luma_cap = L.luma_bytes;
@@ -983,21 +1064,8 @@ airgap_status_t airgap_receiver_init(
     return AIRGAP_ERR_INTERNAL;
   }
 
-  // Precompute active_to_mod cell index lookup (72 header -> 490 pilot -> 2048 data)
-  const auto &cmap = airgap::internal::strip_cell_map();
-  std::memset(r->scratch->active_to_mod, 0xFF, sizeof(r->scratch->active_to_mod));
-  for (uint32_t h = 0u; h < airgap::internal::kHeaderCellsPerStrip; ++h) {
-    r->scratch->active_to_mod[cmap.header_cells[h]] = static_cast<uint16_t>(h);
-  }
-  for (uint32_t p = 0u; p < airgap::internal::kPilotCellsPerStrip; ++p) {
-    r->scratch->active_to_mod[cmap.pilot_cells[p]] =
-        static_cast<uint16_t>(airgap::internal::kHeaderCellsPerStrip + p);
-  }
-  for (uint32_t d = 0u; d < airgap::internal::kDataCellsPerStrip; ++d) {
-    r->scratch->active_to_mod[cmap.data_cells[d]] =
-        static_cast<uint16_t>(airgap::internal::kHeaderCellsPerStrip +
-                              airgap::internal::kPilotCellsPerStrip + d);
-  }
+  r->scratch->cached_map_grid = 0u;
+  airgap::internal::ensure_active_to_mod_map(*r->scratch, r->active_grid);
 
   std::memset(r->mrc_ring, 0, L.ring_bytes);
   r->magic = airgap::internal::kReceiverMagic;
@@ -1011,14 +1079,24 @@ airgap_status_t airgap_receiver_reset(airgap_receiver_t *receiver) {
   }
   receiver->fountain_initialized = false;
   receiver->transfer_complete = false;
+  receiver->active_adaptive_subblocks = false;
   receiver->active_preset = receiver->cfg.preset;
+  receiver->active_grid = airgap::internal::resolve_concrete_grid(receiver->cfg.grid, receiver->cfg.preset);
+  receiver->recommended_grid = AIRGAP_GRID_WIDE_104X60;
+  receiver->recommended_preset = AIRGAP_PRESET_SAFE;
+  receiver->last_rx_locked = false;
+  receiver->has_snr_ema = false;
+  receiver->zero_decode_streak = 0u;
+  receiver->last_cam_px_per_disp_px = 0.0;
+  receiver->last_measured_px_per_cell = 0.0;
+  receiver->ema_pilot_snr_db = 0.0;
   receiver->unique_blocks = 0u;
   receiver->total_blocks = 0u;
   receiver->wh_dec = nullptr;
   std::memset(&receiver->manifest, 0, sizeof(receiver->manifest));
   std::memset(receiver->seen_packets_bits, 0, sizeof(receiver->seen_packets_bits));
   std::memset(receiver->mrc_ring, 0,
-              static_cast<size_t>(AIRGAP_MRC_RING_SLOTS) * AIRGAP_STRIP_COUNT *
+              static_cast<size_t>(AIRGAP_MRC_RING_SLOTS) * AIRGAP_MAX_STRIPS *
               sizeof(airgap::internal::MrcRingSlot));
   return AIRGAP_OK;
 }
@@ -1047,36 +1125,52 @@ airgap_status_t airgap_receiver_ingest_frame(
 
   airgap_frame_stats_t stats{};
   stats.detected_preset = receiver->active_preset;
+  stats.detected_grid = receiver->active_grid;
+  stats.recommended_grid = receiver->recommended_grid;
   stats.unique_blocks_collected = receiver->unique_blocks;
   stats.blocks_needed = receiver->total_blocks;
   stats.transfer_complete = receiver->transfer_complete ? 1u : 0u;
+  stats.measured_px_per_cell = receiver->last_measured_px_per_cell;
+  stats.mean_pilot_snr_db = receiver->ema_pilot_snr_db;
 
   if (receiver->transfer_complete) {
     if (out_stats != nullptr) *out_stats = stats;
     return AIRGAP_COMPLETE;
   }
 
-  // 1. Convert camera frame to luma & run Caracal v1.0 4-corner + k1 + 100-saddle mesh registration
-  airgap::internal::convert_frame_to_luma(
+  airgap::internal::convert_pixels_to_luma(
       pixels, pixfmt, width, height, stride_bytes, receiver->cam_luma_buf);
 
   airgap::internal::ScreenRegistration reg{};
   const caracal_workspace_t cws{receiver->caracal_ws, receiver->caracal_ws_bytes};
+  const uint32_t fb_grid = receiver->fountain_initialized ? receiver->active_grid : receiver->cfg.grid;
   if (!airgap::internal::register_camera_frame(
-          receiver->cfg, receiver->active_backend,
+          receiver->cfg, fb_grid, receiver->active_preset, receiver->active_backend,
           receiver->cam_luma_buf, pixels, pixfmt, width, height, stride_bytes,
           cws, receiver->det_scratch16, &reg)) {
     stats.anchors_detected = reg.anchors_detected;
+    airgap::internal::update_receiver_recommender(receiver, false, 0.0, 0.0, false, 0.0, 0u, 0u);
+    stats.recommended_grid = receiver->recommended_grid;
     if (out_stats != nullptr) *out_stats = stats;
     return AIRGAP_NEED_MORE;
   }
 
-  // Auto-detect preset from Corner BL CARACAL_FAR ID (64..127) before fountain latch
-  if (!receiver->fountain_initialized && reg.preset_from_anchor &&
-      reg.detected_preset <= AIRGAP_PRESET_NAIVE_CONTROL) {
-    receiver->active_preset = reg.detected_preset;
+  // Update active_grid (always allowed across frames!) and active_preset (allowed pre-latch or in adaptive stream!)
+  receiver->active_grid = reg.detected_grid;
+  bool frame_adaptive = receiver->fountain_initialized
+      ? receiver->active_adaptive_subblocks
+      : reg.detected_adaptive_subblocks;
+  if (reg.mode_from_anchor && reg.detected_preset <= AIRGAP_PRESET_NAIVE_CONTROL) {
+    if (!receiver->fountain_initialized) {
+      receiver->active_preset = reg.detected_preset;
+      frame_adaptive = reg.detected_adaptive_subblocks;
+    } else if (receiver->active_adaptive_subblocks && reg.detected_adaptive_subblocks) {
+      receiver->active_preset = reg.detected_preset;
+    }
   }
 
+  const auto &sp = airgap::internal::grid_spec(receiver->active_grid);
+  const auto &cmap = airgap::internal::strip_cell_map(receiver->active_grid);
   airgap_preset_info_t pinfo{};
   if (airgap_preset_info(receiver->active_preset, &pinfo) != AIRGAP_OK) {
     return AIRGAP_ERR_INTERNAL;
@@ -1085,13 +1179,16 @@ airgap_status_t airgap_receiver_ingest_frame(
   stats.anchors_detected = reg.anchors_detected;
   stats.saddles_tracked = reg.saddles_tracked;
   stats.detected_preset = receiver->active_preset;
+  stats.detected_grid = receiver->active_grid;
   stats.estimated_radial_k1 = reg.radial_k1;
+  stats.measured_px_per_cell = reg.measured_px_per_cell;
   std::memcpy(stats.corners_xy, reg.screen_quad, sizeof(stats.corners_xy));
 
   const bool use_color = (receiver->active_preset != AIRGAP_PRESET_SAFE);
   const uint32_t n_phases = pinfo.phase_count;
   const uint32_t bits_per_cell = pinfo.bits_per_cell;
   airgap::internal::StripScratch &sc = *receiver->scratch;
+  airgap::internal::ensure_active_to_mod_map(sc, receiver->active_grid);
 
   double prev_gray_anchors[3][4] = {};
   bool has_prev_gray = false;
@@ -1100,31 +1197,33 @@ airgap_status_t airgap_receiver_ingest_frame(
   double alpha_acc = 0.0, beta_acc = 0.0, snr_db_acc = 0.0;
   uint32_t alpha_cnt = 0u, snr_cnt = 0u;
 
-  // 2. Process all 8 horizontal strips independently
-  for (uint32_t strip_id = 0u; strip_id < AIRGAP_STRIP_COUNT; ++strip_id) {
+  const double sample_step = static_cast<double>(sp.cell_px) / 8.0;
+  const double half_off = 0.5 * (sample_step - 1.0);
+  const double span7 = 7.0 * sample_step;
+
+  for (uint32_t strip_id = 0u; strip_id < sp.strip_count; ++strip_id) {
     airgap::internal::measure_strip_gray_luts(
-        reg, pixels, pixfmt, width, height, stride_bytes,
+        reg, sp, pixels, pixfmt, width, height, stride_bytes,
         strip_id, prev_gray_anchors, &has_prev_gray, lut_r, lut_g, lut_b);
 
-    // Gather & linearize all 2610 modulated cells in strip `strip_id` into YCoCg-R Q12
-    const uint32_t base_row = strip_id * AIRGAP_STRIP_CELL_ROWS;
-    for (uint32_t lr = 0u; lr < AIRGAP_STRIP_CELL_ROWS; ++lr) {
-      for (uint32_t lc = 0u; lc < airgap::internal::kActiveCols; ++lc) {
-        const uint32_t aidx = lr * airgap::internal::kActiveCols + lc;
+    const uint32_t base_row = strip_id * sp.strip_rows;
+    for (uint32_t lr = 0u; lr < sp.strip_rows; ++lr) {
+      for (uint32_t lc = 0u; lc < sp.active_cols; ++lc) {
+        const uint32_t aidx = lr * sp.active_cols + lc;
         const uint16_t midx = sc.active_to_mod[aidx];
         if (midx == 0xFFFFu) continue;
 
-        const double cell_x0 = static_cast<double>((airgap::internal::kActiveColStart + lc) * 8u);
-        const double cell_y0 = static_cast<double>((base_row + lr) * 8u);
+        const double cell_x0 = static_cast<double>(sp.x_margin + (sp.active_col_start + lc) * sp.cell_px) + half_off;
+        const double cell_y0 = static_cast<double>(sp.y_margin + (base_row + lr) * sp.cell_px) + half_off;
         int16_t *cy = sc.cells_y_q12 + static_cast<size_t>(midx) * 64u;
         int16_t *cco = sc.cells_co_q12 + static_cast<size_t>(midx) * 64u;
         int16_t *ccg = sc.cells_cg_q12 + static_cast<size_t>(midx) * 64u;
         bool glare = false;
 
         double u00 = 0.0, v00 = 0.0, u70 = 0.0, v70 = 0.0, u07 = 0.0, v07 = 0.0;
-        airgap::internal::map_display_to_camera(reg, cell_x0,       cell_y0,       &u00, &v00);
-        airgap::internal::map_display_to_camera(reg, cell_x0 + 7.0, cell_y0,       &u70, &v70);
-        airgap::internal::map_display_to_camera(reg, cell_x0,       cell_y0 + 7.0, &u07, &v07);
+        airgap::internal::map_display_to_camera(reg, cell_x0,         cell_y0,         &u00, &v00);
+        airgap::internal::map_display_to_camera(reg, cell_x0 + span7, cell_y0,         &u70, &v70);
+        airgap::internal::map_display_to_camera(reg, cell_x0,         cell_y0 + span7, &u07, &v07);
         const double dudx = (u70 - u00) * (1.0 / 7.0);
         const double dvdx = (v70 - v00) * (1.0 / 7.0);
         const double dudy = (u07 - u00) * (1.0 / 7.0);
@@ -1142,7 +1241,6 @@ airgap_status_t airgap_receiver_ingest_frame(
             const int32_t lr_q = lut_r[pr];
             const int32_t lg_q = lut_g[pg];
             const int32_t lb_q = lut_b[pb];
-            // Exact forward YCoCg-R lifting in centered Q12
             const int32_t co = lr_q - lb_q;
             const int32_t t = lb_q + (co >> 1);
             const int32_t cg = lg_q - t;
@@ -1159,29 +1257,23 @@ airgap_status_t airgap_receiver_ingest_frame(
       }
     }
 
-    // Batched SIMD 8x8 2D FWHT across all 2610 cells in the strip!
-    receiver->kt->fwht8x8_batch_q12(
-        sc.cells_y_q12, sc.walsh_y, airgap::internal::StripScratch::kModCells);
+    receiver->kt->fwht8x8_batch_q12(sc.cells_y_q12, sc.walsh_y, sp.mod_cells_per_strip);
     if (use_color) {
-      receiver->kt->fwht8x8_batch_q12(
-          sc.cells_co_q12, sc.walsh_co, airgap::internal::StripScratch::kModCells);
-      receiver->kt->fwht8x8_batch_q12(
-          sc.cells_cg_q12, sc.walsh_cg, airgap::internal::StripScratch::kModCells);
+      receiver->kt->fwht8x8_batch_q12(sc.cells_co_q12, sc.walsh_co, sp.mod_cells_per_strip);
+      receiver->kt->fwht8x8_batch_q12(sc.cells_cg_q12, sc.walsh_cg, sp.mod_cells_per_strip);
     }
 
-    // Decode up to `n_phases` simultaneous strip headers across orthogonal parity subspaces!
     airgap::internal::StripHypothesis hyps[3];
     uint32_t n_hyps = 0u;
     for (uint32_t sub = 0u; sub < n_phases; ++sub) {
       if (airgap::internal::try_decode_strip_header_subspace(
               receiver->bobcat_ctx, receiver->bobcat_ws, receiver->bobcat_ws_bytes,
-              sc, strip_id, receiver->active_preset, sub, &hyps[n_hyps])) {
+              sc, strip_id, receiver->active_preset, receiver->active_grid, sub, &hyps[n_hyps])) {
         ++n_hyps;
       }
     }
     if (n_hyps == 0u) continue;
 
-    // Sort active hypotheses chronologically (handling uint16 wrap-around) so older frames commit first
     for (uint32_t i = 0u; i + 1u < n_hyps; ++i) {
       for (uint32_t j = i + 1u; j < n_hyps; ++j) {
         const int16_t diff = static_cast<int16_t>(hyps[j].frame_seq - hyps[i].frame_seq);
@@ -1195,22 +1287,23 @@ airgap_status_t airgap_receiver_ingest_frame(
     for (uint32_t hi = 0u; hi < n_hyps; ++hi) {
       const uint32_t fseq = hyps[hi].frame_seq;
       const uint32_t sub = hyps[hi].subspace;
-      auto *slot = &receiver->mrc_ring[(fseq % AIRGAP_MRC_RING_SLOTS) * AIRGAP_STRIP_COUNT + strip_id];
+      const bool hyp_adaptive = ((hyps[hi].mode_word5 >> 4u) & 1u) != 0u;
+      auto *slot = &receiver->mrc_ring[(fseq % AIRGAP_MRC_RING_SLOTS) * AIRGAP_MAX_STRIPS + strip_id];
       if (slot->occupied && slot->committed &&
-          slot->frame_seq == fseq && slot->preset == receiver->active_preset) {
-        continue; // Already decoded & pushed to Wirehair V3!
+          slot->frame_seq == fseq &&
+          slot->preset == receiver->active_preset &&
+          slot->grid == receiver->active_grid) {
+        continue;
       }
 
-      // Check for K=2 co-subspace LCD ghost frame `t_ghost = (fseq - 2) & 0xFFFF`
       double ghost_beta[16] = {};
       const airgap::internal::MrcRingSlot *ghost_slot = nullptr;
       bool use_dfgc = false;
       if (n_phases == 2u) {
         const uint32_t ghost_seq = (fseq - 2u) & 0xFFFFu;
-        // Correlate 490 pilot cells against PRNG(ghost_seq, strip_id, p) AND PRNG(fseq, strip_id, p)
         double corr_sig[16] = {}, corr_gh[16] = {};
         uint32_t n_pil = 0u;
-        for (uint32_t p = 0u; p < airgap::internal::kPilotCellsPerStrip; ++p) {
+        for (uint32_t p = 0u; p < sp.pilot_cells_per_strip; ++p) {
           const uint32_t midx = airgap::internal::kHeaderCellsPerStrip + p;
           if (sc.cell_glare[midx] != 0u) continue;
           double modes[16];
@@ -1230,7 +1323,7 @@ airgap_status_t airgap_receiver_ingest_frame(
           }
           ++n_pil;
         }
-        if (n_pil >= 64u) {
+        if (n_pil >= 48u) {
           const double inv_p = 1.0 / static_cast<double>(n_pil);
           double g_ratio_sum = 0.0;
           for (uint32_t m = 0u; m < bits_per_cell; ++m) {
@@ -1248,8 +1341,6 @@ airgap_status_t airgap_receiver_ingest_frame(
         }
       }
 
-      // Estimate post-DFGC per-mode effective gain A_{z,m} and variance sigma_{z,m}^2 across 4 horizontal perspective zones
-      const auto &cmap = airgap::internal::strip_cell_map();
       double gain_all[16] = {};
       double var_all[16] = {};
       double gain_zm[4][16] = {};
@@ -1258,11 +1349,10 @@ airgap_status_t airgap_receiver_ingest_frame(
       uint32_t valid_pilots = 0u;
       const uint32_t sym_mask = (1u << bits_per_cell) - 1u;
 
-      for (uint32_t p = 0u; p < airgap::internal::kPilotCellsPerStrip; ++p) {
+      for (uint32_t p = 0u; p < sp.pilot_cells_per_strip; ++p) {
         const uint32_t midx = airgap::internal::kHeaderCellsPerStrip + p;
         if (sc.cell_glare[midx] != 0u) continue;
-        const uint32_t z = ((cmap.pilot_cells[p] % airgap::internal::kActiveCols) * 4u) /
-                           airgap::internal::kActiveCols;
+        const uint32_t z = ((cmap.pilot_cells[p] % sp.active_cols) * 4u) / sp.active_cols;
         double modes[16];
         airgap::internal::read_cell_modes(
             receiver->active_preset, sub,
@@ -1289,14 +1379,14 @@ airgap_status_t airgap_receiver_ingest_frame(
         ++cnt_z[z];
         ++valid_pilots;
       }
-      if (valid_pilots < 64u) continue;
+      if (valid_pilots < 48u) continue;
 
       const double inv_vp = 1.0 / static_cast<double>(valid_pilots);
       for (uint32_t m = 0u; m < bits_per_cell; ++m) {
         gain_all[m] *= inv_vp;
       }
       for (uint32_t z = 0u; z < 4u; ++z) {
-        if (cnt_z[z] >= 24u) {
+        if (cnt_z[z] >= 16u) {
           const double inv_z = 1.0 / static_cast<double>(cnt_z[z]);
           for (uint32_t m = 0u; m < bits_per_cell; ++m) gain_zm[z][m] *= inv_z;
         } else {
@@ -1304,11 +1394,10 @@ airgap_status_t airgap_receiver_ingest_frame(
         }
       }
 
-      for (uint32_t p = 0u; p < airgap::internal::kPilotCellsPerStrip; ++p) {
+      for (uint32_t p = 0u; p < sp.pilot_cells_per_strip; ++p) {
         const uint32_t midx = airgap::internal::kHeaderCellsPerStrip + p;
         if (sc.cell_glare[midx] != 0u) continue;
-        const uint32_t z = ((cmap.pilot_cells[p] % airgap::internal::kActiveCols) * 4u) /
-                           airgap::internal::kActiveCols;
+        const uint32_t z = ((cmap.pilot_cells[p] % sp.active_cols) * 4u) / sp.active_cols;
         double modes[16];
         airgap::internal::read_cell_modes(
             receiver->active_preset, sub,
@@ -1345,27 +1434,24 @@ airgap_status_t airgap_receiver_ingest_frame(
         mean_snr_lin += (A_strip * A_strip) / std::max(16.0, sig2_strip);
         for (uint32_t z = 0u; z < 4u; ++z) {
           const double A = std::max(0.0, gain_zm[z][m]);
-          const double sig2_emp = (cnt_z[z] >= 24u)
+          const double sig2_emp = (cnt_z[z] >= 16u)
               ? (var_zm[z][m] / static_cast<double>(cnt_z[z]))
               : sig2_strip;
-          // Conservative non-Gaussian ISI tail factor (1.35x) + single-look Q8 headroom floor (0.22 * A^2)
           const double sig2 = std::max({16.0, sig2_emp, 0.055 * A * A});
           llr_scale_zm[z][m] = 369.3299304675746 * (2.0 * A / sig2);
         }
       }
       mean_snr_lin /= static_cast<double>(bits_per_cell);
-      if (mean_snr_lin < 0.25) continue; // < -6.0 dB pilot SNR gate
+      if (mean_snr_lin < 0.25) continue;
 
       snr_db_acc += 10.0 * std::log10(std::max(1e-6, mean_snr_lin));
       ++snr_cnt;
 
-      // Extract Q8 soft LLRs (+LLR favors bit 0) & glare erasure mask across all 2048 data cells
       const uint32_t total_cell_bits = airgap::internal::kDataCellsPerStrip * bits_per_cell;
       const uint32_t total_cell_bytes = total_cell_bits >> 3u;
       std::memset(sc.obs_erasure, 0, total_cell_bytes);
 
-      const uint32_t data_midx0 = airgap::internal::kHeaderCellsPerStrip +
-                                  airgap::internal::kPilotCellsPerStrip;
+      const uint32_t data_midx0 = airgap::internal::kHeaderCellsPerStrip + sp.pilot_cells_per_strip;
       for (uint32_t d = 0u; d < airgap::internal::kDataCellsPerStrip; ++d) {
         const uint32_t midx = data_midx0 + d;
         const uint32_t bit_base = d * bits_per_cell;
@@ -1376,8 +1462,7 @@ airgap_status_t airgap_receiver_ingest_frame(
           }
           continue;
         }
-        const uint32_t z = ((cmap.data_cells[d] % airgap::internal::kActiveCols) * 4u) /
-                           airgap::internal::kActiveCols;
+        const uint32_t z = ((cmap.data_cells[d] % sp.active_cols) * 4u) / sp.active_cols;
         double modes[16];
         airgap::internal::read_cell_modes(
             receiver->active_preset, sub,
@@ -1404,10 +1489,12 @@ airgap_status_t airgap_receiver_ingest_frame(
         }
       }
 
-      // 16-Slot Cross-Capture Saturating-Add MRC Ring
-      if (!slot->occupied || slot->frame_seq != fseq || slot->preset != receiver->active_preset) {
+      if (!slot->occupied || slot->frame_seq != fseq ||
+          slot->preset != receiver->active_preset ||
+          slot->grid != receiver->active_grid) {
         slot->frame_seq = fseq;
         slot->preset = receiver->active_preset;
+        slot->grid = receiver->active_grid;
         slot->occupied = 1u;
         slot->committed = 0u;
         slot->obs_count = 1u;
@@ -1423,7 +1510,8 @@ airgap_status_t airgap_receiver_ingest_frame(
         stats.strips_mrc_combined_this_frame++;
       }
 
-      airgap::internal::decode_and_ingest_strip_slot(receiver, strip_id, slot, &stats);
+      airgap::internal::decode_and_ingest_strip_slot(
+          receiver, strip_id, frame_adaptive || hyp_adaptive, slot, &stats);
     }
 
     if (n_hyps >= 2u && (hyp_gain_sum[0] + hyp_gain_sum[1]) > 1e-3) {
@@ -1432,12 +1520,18 @@ airgap_status_t airgap_receiver_ingest_frame(
     }
   }
 
+  const double mean_snr_db = (snr_cnt > 0u) ? (snr_db_acc / static_cast<double>(snr_cnt)) : 0.0;
+  airgap::internal::update_receiver_recommender(
+      receiver, true, reg.cam_px_per_disp_px, reg.measured_px_per_cell,
+      snr_cnt > 0u, mean_snr_db, stats.strips_decoded_this_frame, sp.strip_count);
+
+  stats.recommended_grid = receiver->recommended_grid;
   stats.unique_blocks_collected = receiver->unique_blocks;
   stats.blocks_needed = receiver->total_blocks;
   stats.transfer_complete = receiver->transfer_complete ? 1u : 0u;
   stats.estimated_blend_alpha = (alpha_cnt > 0u) ? (alpha_acc / static_cast<double>(alpha_cnt)) : 0.0;
   stats.estimated_ghost_beta = (snr_cnt > 0u) ? (beta_acc / static_cast<double>(snr_cnt)) : 0.0;
-  stats.mean_pilot_snr_db = (snr_cnt > 0u) ? (snr_db_acc / static_cast<double>(snr_cnt)) : 0.0;
+  stats.mean_pilot_snr_db = mean_snr_db;
 
   if (out_stats != nullptr) *out_stats = stats;
   return receiver->transfer_complete ? AIRGAP_COMPLETE : AIRGAP_NEED_MORE;
@@ -1474,6 +1568,35 @@ airgap_status_t airgap_receiver_copy_payload(
   if (out_payload == nullptr) return AIRGAP_ERR_INVALID_ARG;
   if (capacity_bytes < n) return AIRGAP_ERR_BUFFER_TOO_SMALL;
   std::memcpy(out_payload, receiver->completed_payload, n);
+  return AIRGAP_OK;
+}
+
+airgap_status_t airgap_receiver_feedback(
+    const airgap_receiver_t *receiver,
+    airgap_beacon_state_t *out_beacon) {
+  if (receiver == nullptr || out_beacon == nullptr ||
+      receiver->magic != airgap::internal::kReceiverMagic) {
+    return AIRGAP_ERR_INVALID_ARG;
+  }
+  airgap_beacon_state_t b{};
+  b.recommended_grid = (receiver->recommended_grid >= AIRGAP_GRID_COARSE_69X40 &&
+                        receiver->recommended_grid <= AIRGAP_GRID_DENSE_208X120)
+      ? receiver->recommended_grid
+      : static_cast<uint32_t>(AIRGAP_GRID_WIDE_104X60);
+  b.recommended_preset = (receiver->recommended_preset <= AIRGAP_PRESET_TURBO)
+      ? receiver->recommended_preset
+      : static_cast<uint32_t>(AIRGAP_PRESET_SAFE);
+  b.rx_locked = receiver->last_rx_locked ? 1u : 0u;
+  b.ack_done = receiver->transfer_complete ? 1u : 0u;
+  b.sha256_tag = receiver->transfer_complete
+      ? airgap::internal::sha256_tag10(receiver->manifest.sha256)
+      : (receiver->fountain_initialized ? (receiver->session_seed & 0x3FFu) : 0u);
+  b.feedback_bits16 = airgap::internal::pack_beacon_feedback16(
+      b.recommended_grid, b.recommended_preset,
+      b.rx_locked != 0u, b.ack_done != 0u, b.sha256_tag);
+  b.measured_px_per_cell = receiver->last_measured_px_per_cell;
+  b.mean_pilot_snr_db = receiver->ema_pilot_snr_db;
+  *out_beacon = b;
   return AIRGAP_OK;
 }
 

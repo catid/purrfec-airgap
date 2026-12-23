@@ -1,5 +1,5 @@
 /*
- * purrfec-airgap (AIRGAP_1.0) — Constexpr EOTF/Walsh/Cell LUTs, Digests & Core API
+ * purrfec-airgap (AIRGAP_1.0) — Constexpr Multi-Grid/EOTF/Walsh LUTs, Beacon Emitter & Core API
  * Copyright (c) 2026 Christopher A. Taylor.  All rights reserved.
  * SPDX-License-Identifier: BSD-3-Clause
  */
@@ -21,7 +21,6 @@ consteval std::array<uint8_t, 4096> build_srgb_from_q12() noexcept {
     if (L <= 0.0031308) {
       s = 12.92 * L;
     } else {
-      // Exact L^(1/2.4) = L^(5/12): first cube root c = (L^5)^(1/3), then two square roots!
       const double L2 = L * L;
       const double L5 = L2 * L2 * L;
       double c = L;
@@ -48,7 +47,6 @@ consteval std::array<uint8_t, 4096> build_srgb_from_q12() noexcept {
 
 static constexpr std::array<uint8_t, 4096> kSrgbFromQ12 = build_srgb_from_q12();
 
-// Compile-time 64x64 2D Walsh-Hadamard +/-1 basis waveforms in .rodata
 struct WalshBasisTable {
   int8_t w[64][64];
 };
@@ -75,69 +73,166 @@ consteval WalshBasisTable build_walsh_basis() noexcept {
 
 static constexpr WalshBasisTable kWalshBasis = build_walsh_basis();
 
-// Compile-time deterministic strip cell map in .rodata (0 .bss!)
-consteval StripCellMap build_strip_cell_map() noexcept {
-  StripCellMap m{};
-  bool occupied[kStripActiveCells] = {};
+// Four discrete multi-resolution grid geometries on the 1664x960 canvas in .rodata (0 .bss!):
+// Every grid uses an exact multiple-of-15 CARACAL_FAR anchor size and exact 2048 data cells/strip.
+static constexpr std::array<GridSpec, kNumGrids> kGridSpecs = {{
+    // 0: AIRGAP_GRID_COARSE_69X40 (24x24 px/cell = 3x3 px per Walsh sample, 1 strip/frame, 180x180 anchors)
+    {
+        AIRGAP_GRID_COARSE_69X40,
+        24u, 69u, 40u, 4u, 0u,
+        1u, 40u,
+        0u, 8u, 0u, 69u, 2760u,
+        180u,
+        {10u, 1474u, 1474u, 10u},
+        {6u, 6u, 774u, 774u},
+        19u, 7u,
+        {10u, 18u, 26u, 34u, 42u, 50u, 58u, 0u, 0u, 0u, 0u},
+        {6u, 22u, 46u, 61u},
+        {2u, 65u},
+        true,
+        332u,
+        2452u,
+    },
+    // 1: AIRGAP_GRID_WIDE_104X60 (16x16 px/cell = 2x2 px per Walsh sample, 2 strips/frame, 150x150 anchors)
+    {
+        AIRGAP_GRID_WIDE_104X60,
+        16u, 104u, 60u, 0u, 0u,
+        2u, 30u,
+        10u, 10u, 10u, 84u, 2520u,
+        150u,
+        {5u, 1509u, 1509u, 5u},
+        {5u, 5u, 805u, 805u},
+        14u, 9u,
+        {4u, 13u, 22u, 31u, 40u, 49u, 58u, 67u, 76u, 0u, 0u},
+        {1u, 26u, 53u, 80u},
+        {4u, 98u},
+        true,
+        348u,
+        2468u,
+    },
+    // 2: AIRGAP_GRID_MED_138X80 (12x12 px/cell = 3x3 px per 4x4 dyadic Walsh chip, 4 strips/frame, 135x135 anchors)
+    {
+        AIRGAP_GRID_MED_138X80,
+        12u, 138u, 80u, 4u, 0u,
+        4u, 20u,
+        11u, 11u, 11u, 116u, 2320u,
+        135u,
+        {0u, 1529u, 1529u, 0u},
+        {0u, 0u, 825u, 825u},
+        9u, 9u,
+        {6u, 18u, 31u, 44u, 57u, 70u, 83u, 96u, 108u, 0u, 0u},
+        {1u, 37u, 76u, 112u},
+        {4u, 132u},
+        false,
+        148u,
+        2268u,
+    },
+    // 3: AIRGAP_GRID_DENSE_208X120 (8x8 px/cell = 1x1 px per Walsh sample, 8 strips/frame, 120x120 anchors — bit-exact v1.0!)
+    {
+        AIRGAP_GRID_DENSE_208X120,
+        8u, 208u, 120u, 0u, 0u,
+        8u, 15u,
+        15u, 15u, 15u, 178u, 2670u,
+        120u,
+        {0u, 1544u, 1544u, 0u},
+        {0u, 0u, 840u, 840u},
+        6u, 11u,
+        {8u, 24u, 40u, 56u, 72u, 88u, 104u, 120u, 136u, 152u, 168u},
+        {2u, 50u, 126u, 174u},
+        {6u, 200u},
+        false,
+        490u,
+        2610u,
+    },
+}};
 
-  // 1. Mark 4 gray-rail 2x2 patches at local_row in {6,7}
+consteval StripCellMap build_strip_cell_map_for_spec(const GridSpec &sp) noexcept {
+  StripCellMap m{};
+  bool occupied[kMaxStripActiveCells] = {};
+
+  // 0. If bezel_cols == 0 (COARSE 1-strip full-width layout), reserve the 4 corner boxes + 2 edge saddles inside active cells
+  if (sp.bezel_cols == 0u) {
+    const uint32_t cb = sp.corner_box_cells;
+    for (uint32_t r = 0u; r < sp.strip_rows; ++r) {
+      const bool top_or_bot = (r < cb) || (r >= sp.strip_rows - cb);
+      if (!top_or_bot) continue;
+      for (uint32_t c = 0u; c < sp.active_cols; ++c) {
+        if (c < cb || c >= sp.active_cols - cb) {
+          const uint32_t idx = r * sp.active_cols + c;
+          occupied[idx] = true;
+          m.slots[idx] = {CellRole::kCornerBox, 0u, 0u};
+        }
+      }
+    }
+    for (uint32_t e = 0u; e < 2u; ++e) {
+      const uint32_t c0 = sp.edge_saddle_global_cols[e];
+      for (uint32_t dy = 0u; dy < 2u; ++dy) {
+        for (uint32_t dx = 0u; dx < 2u; ++dx) {
+          const uint32_t idx = (sp.saddle_local_row + dy) * sp.active_cols + (c0 + dx);
+          occupied[idx] = true;
+          const uint8_t quad = static_cast<uint8_t>(dy * 2u + dx);
+          m.slots[idx] = {CellRole::kSaddle, quad, static_cast<uint16_t>(100u + e)};
+        }
+      }
+    }
+  }
+
+  // 1. Mark 4 gray-rail 2x2 patches at saddle_local_row .. saddle_local_row + 1
   for (uint32_t g = 0u; g < kGrayPatchesPerStrip; ++g) {
-    const uint32_t c0 = kGrayPatchLocalCols[g];
+    const uint32_t c0 = sp.gray_patch_local_cols[g];
     for (uint32_t dy = 0u; dy < 2u; ++dy) {
       for (uint32_t dx = 0u; dx < 2u; ++dx) {
-        const uint32_t idx = (6u + dy) * kActiveCols + (c0 + dx);
+        const uint32_t idx = (sp.saddle_local_row + dy) * sp.active_cols + (c0 + dx);
         occupied[idx] = true;
         m.slots[idx] = {CellRole::kGrayPatch, static_cast<uint8_t>(g), static_cast<uint16_t>(g)};
       }
     }
   }
 
-  // 2. Mark 11 interior 2x2 X-saddle fiducials at local_row in {6,7}
-  for (uint32_t s = 0u; s < kInnerSaddlesPerStrip; ++s) {
-    const uint32_t c0 = kInnerSaddleLocalCols[s];
+  // 2. Mark interior 2x2 X-saddle fiducials
+  for (uint32_t s = 0u; s < sp.inner_saddle_count; ++s) {
+    const uint32_t c0 = sp.inner_saddle_local_cols[s];
     for (uint32_t dy = 0u; dy < 2u; ++dy) {
       for (uint32_t dx = 0u; dx < 2u; ++dx) {
-        const uint32_t idx = (6u + dy) * kActiveCols + (c0 + dx);
+        const uint32_t idx = (sp.saddle_local_row + dy) * sp.active_cols + (c0 + dx);
         occupied[idx] = true;
-        const uint8_t quad = static_cast<uint8_t>(dy * 2u + dx); // 0=TL, 1=TR, 2=BL, 3=BR
+        const uint8_t quad = static_cast<uint8_t>(dy * 2u + dx);
         m.slots[idx] = {CellRole::kSaddle, quad, static_cast<uint16_t>(s)};
       }
     }
   }
 
-  // Remaining free cells: 2670 - 16 - 44 = 2610 exact
-  uint16_t free_list[2610] = {};
+  uint16_t free_list[kMaxModCellsPerStrip] = {};
   uint32_t free_cnt = 0u;
-  for (uint32_t idx = 0u; idx < kStripActiveCells; ++idx) {
+  for (uint32_t idx = 0u; idx < sp.strip_active_cells; ++idx) {
     if (!occupied[idx]) {
       free_list[free_cnt++] = static_cast<uint16_t>(idx);
     }
   }
 
-  // 3. Select 72 evenly spaced header cells across the 2610 free cells
-  bool used_free[2610] = {};
+  // 3. Select 72 evenly spaced header cells across free_cnt (2610 on DENSE -> exact v1.0 indices!)
+  bool used_free[kMaxModCellsPerStrip] = {};
   for (uint32_t h = 0u; h < kHeaderCellsPerStrip; ++h) {
-    uint32_t pos = (h * 2610u + 18u) / kHeaderCellsPerStrip;
-    while (pos < 2610u && used_free[pos]) ++pos;
+    uint32_t pos = (h * free_cnt + 18u) / kHeaderCellsPerStrip;
+    while (pos < free_cnt && used_free[pos]) ++pos;
     used_free[pos] = true;
     const uint16_t cell_idx = free_list[pos];
     m.header_cells[h] = cell_idx;
     m.slots[cell_idx] = {CellRole::kHeader, 0u, static_cast<uint16_t>(h)};
   }
 
-  // Collect remaining 2538 cells for pilots (490) + data (2048)
-  uint16_t rem_list[2538] = {};
+  uint16_t rem_list[kMaxModCellsPerStrip] = {};
   uint32_t rem_cnt = 0u;
-  for (uint32_t i = 0u; i < 2610u; ++i) {
+  for (uint32_t i = 0u; i < free_cnt; ++i) {
     if (!used_free[i]) {
       rem_list[rem_cnt++] = free_list[i];
     }
   }
 
-  bool is_pilot[2538] = {};
-  for (uint32_t p = 0u; p < kPilotCellsPerStrip; ++p) {
-    uint32_t pos = (p * 2538u + 2u) / kPilotCellsPerStrip;
-    while (pos < 2538u && is_pilot[pos]) ++pos;
+  bool is_pilot[kMaxModCellsPerStrip] = {};
+  for (uint32_t p = 0u; p < sp.pilot_cells_per_strip; ++p) {
+    uint32_t pos = (p * rem_cnt + 2u) / sp.pilot_cells_per_strip;
+    while (pos < rem_cnt && is_pilot[pos]) ++pos;
     is_pilot[pos] = true;
     const uint16_t cell_idx = rem_list[pos];
     m.pilot_cells[p] = cell_idx;
@@ -145,7 +240,7 @@ consteval StripCellMap build_strip_cell_map() noexcept {
   }
 
   uint32_t d_ord = 0u;
-  for (uint32_t i = 0u; i < 2538u; ++i) {
+  for (uint32_t i = 0u; i < rem_cnt; ++i) {
     if (!is_pilot[i]) {
       const uint16_t cell_idx = rem_list[i];
       m.data_cells[d_ord] = cell_idx;
@@ -156,10 +251,22 @@ consteval StripCellMap build_strip_cell_map() noexcept {
   return m;
 }
 
-static constexpr StripCellMap kStripCellMap = build_strip_cell_map();
-static_assert(kStripCellMap.data_cells[2047] < kStripActiveCells, "Exact 2048 data cells verified");
+consteval std::array<StripCellMap, kNumGrids> build_all_strip_cell_maps() noexcept {
+  return {{
+      build_strip_cell_map_for_spec(kGridSpecs[0]),
+      build_strip_cell_map_for_spec(kGridSpecs[1]),
+      build_strip_cell_map_for_spec(kGridSpecs[2]),
+      build_strip_cell_map_for_spec(kGridSpecs[3]),
+  }};
+}
 
-// Castagnoli CRC-32C (poly 0x82F63B78) .rodata table
+static constexpr std::array<StripCellMap, kNumGrids> kStripCellMaps = build_all_strip_cell_maps();
+
+static_assert(kStripCellMaps[0].data_cells[2047] < kGridSpecs[0].strip_active_cells, "COARSE 2048 data cells verified");
+static_assert(kStripCellMaps[1].data_cells[2047] < kGridSpecs[1].strip_active_cells, "WIDE 2048 data cells verified");
+static_assert(kStripCellMaps[2].data_cells[2047] < kGridSpecs[2].strip_active_cells, "MED 2048 data cells verified");
+static_assert(kStripCellMaps[3].data_cells[2047] < kGridSpecs[3].strip_active_cells, "DENSE 2048 data cells verified");
+
 consteval std::array<uint32_t, 256> build_crc32c_table() noexcept {
   std::array<uint32_t, 256> t{};
   for (uint32_t i = 0u; i < 256u; ++i) {
@@ -174,7 +281,6 @@ consteval std::array<uint32_t, 256> build_crc32c_table() noexcept {
 
 static constexpr std::array<uint32_t, 256> kCrc32cTable = build_crc32c_table();
 
-// FIPS 180-4 SHA-256 .rodata round constants
 static constexpr uint32_t kSha256K[64] = {
     0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
     0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
@@ -225,8 +331,12 @@ const uint8_t *srgb_lut_q12() noexcept {
   return kSrgbFromQ12.data();
 }
 
-const StripCellMap &strip_cell_map() noexcept {
-  return kStripCellMap;
+const GridSpec &grid_spec(uint32_t concrete_grid) noexcept {
+  return kGridSpecs[grid_enum_to_index(concrete_grid)];
+}
+
+const StripCellMap &strip_cell_map(uint32_t concrete_grid) noexcept {
+  return kStripCellMaps[grid_enum_to_index(concrete_grid)];
 }
 
 const int8_t (&walsh_basis_8x8() noexcept)[64][64] {
@@ -271,6 +381,11 @@ bool validate_config(const airgap_config_t *cfg) noexcept {
     return false;
   }
   if (cfg->preset > AIRGAP_PRESET_NAIVE_CONTROL) return false;
+  if (cfg->grid > AIRGAP_GRID_DENSE_208X120) return false;
+  if ((cfg->flags & ~(static_cast<uint32_t>(AIRGAP_FLAG_ENABLE_BEACON_RX) |
+                      static_cast<uint32_t>(AIRGAP_FLAG_ADAPTIVE_STREAM))) != 0u) {
+    return false;
+  }
   if (cfg->backend > AIRGAP_BACKEND_WASM_SIMD128) return false;
   if (cfg->canvas_width != AIRGAP_DEFAULT_WIDTH || cfg->canvas_height != AIRGAP_DEFAULT_HEIGHT) {
     return false;
@@ -301,9 +416,6 @@ void synthesize_cell_rgb_delta_q12(
   const int32_t scale_q10 = static_cast<int32_t>(depth_scale * 1024.0 + 0.5);
 
   if (preset == AIRGAP_PRESET_SAFE) {
-    // Monochrome Y-only (4 core modes in subspace `sub in {0,1,2}`):
-    // Max sum of weights = (655+988+988+1290)/1024 = 3.8291
-    // Base amplitude at depth=0.40: 4096 * 0.40 / 3.8291 = 428 Q12 units per 1.0 weight
     const int32_t amp_y = (468 * scale_q10) >> 10;
     for (uint32_t px = 0u; px < 64u; ++px) {
       int32_t dy = 0;
@@ -321,9 +433,6 @@ void synthesize_cell_rgb_delta_q12(
   }
 
   if (preset == AIRGAP_PRESET_TURBO) {
-    // Turbo K=2 YCoCg-R (16 bits/cell, zero 1-px Nyquist modes):
-    // 6 Y modes (bits 15..10) + 5 Co modes (bits 9..5) + 5 Cg modes (bits 4..0)
-    // Peak |dY| <= 998 Q12, Peak |dCo,dCg| <= 732 Q12 -> |dR,dG,dB| <= 1730 Q12 (0% clip, sRGB <= 241 < 245!)
     const uint32_t s2 = sub & 1u;
     const int32_t amp_y = (180 * scale_q10) >> 10;
     const int32_t amp_c = (172 * scale_q10) >> 10;
@@ -341,7 +450,6 @@ void synthesize_cell_rgb_delta_q12(
         dco += sco * ((amp_c * kPreEmphTurbo6Q10[m]) >> 10) * static_cast<int32_t>(W[wc_idx][px]);
         dcg += scg * ((amp_c * kPreEmphTurbo6Q10[m]) >> 10) * static_cast<int32_t>(W[wc_idx][px]);
       }
-      // Exact inverse YCoCg-R around mid-gray
       const int32_t t = dy - (dcg >> 1);
       const int32_t dg = dcg + t;
       const int32_t db = t - (dco >> 1);
@@ -353,9 +461,6 @@ void synthesize_cell_rgb_delta_q12(
     return;
   }
 
-  // Balanced (K=2) & Naive Control (K=1): 8 bits/cell YCoCg-R
-  // 4 core Y modes (bits 7..4) + 2 ultra-low-sequency 4-px Co modes (bits 3..2) + 2 4-px Cg modes (bits 1..0)
-  // Peak Y = 0.28 (amp_y_base = 299), Peak Co = Peak Cg = 0.16 (amp_c_base = 334) -> |dR,dG,dB| <= 0.44 (0% clip!)
   const uint32_t s2 = sub & 1u;
   const int32_t amp_y = (262 * scale_q10) >> 10;
   const int32_t amp_c = (294 * scale_q10) >> 10;
@@ -392,7 +497,7 @@ uint32_t airgap_abi_version(void) {
 }
 
 const char *airgap_version_string(void) {
-  return "1.0.0";
+  return "1.1.0";
 }
 
 const char *airgap_status_string(airgap_status_t status) {
@@ -452,23 +557,27 @@ void airgap_config_init(airgap_config_t *cfg) {
   cfg->canvas_height = AIRGAP_DEFAULT_HEIGHT;
   cfg->max_camera_width = 1920u;
   cfg->max_camera_height = 1080u;
-  cfg->max_transfer_bytes = 1048576u; // 1 MiB default arena
-  cfg->session_seed = 0x50555252u;    // "PURR"
+  cfg->max_transfer_bytes = 1048576u;
+  cfg->session_seed = 0x50555252u;
   cfg->session_epoch = 0u;
+  cfg->grid = AIRGAP_GRID_AUTO;
+  cfg->flags = AIRGAP_FLAG_NONE;
   cfg->modulation_depth = 0.40;
 }
 
 airgap_status_t airgap_preset_info(uint32_t preset, airgap_preset_info_t *out) {
   if (out == nullptr) return AIRGAP_ERR_INVALID_ARG;
+  const uint32_t default_grid = airgap::internal::resolve_concrete_grid(AIRGAP_GRID_AUTO, preset);
+  const auto &gsp = airgap::internal::grid_spec(default_grid);
   airgap_preset_info_t info{};
   info.preset = preset;
-  info.strip_count = AIRGAP_STRIP_COUNT;
+  info.strip_count = gsp.strip_count;
   switch (preset) {
     case AIRGAP_PRESET_SAFE:
       info.phase_count = 3u;
       info.bits_per_cell = 4u;
       info.strip_payload_bytes = airgap::internal::kSafePayloadBytes;
-      info.frame_payload_bytes = airgap::internal::kSafePayloadBytes * AIRGAP_STRIP_COUNT;
+      info.frame_payload_bytes = airgap::internal::kSafePayloadBytes * info.strip_count;
       info.inner_wire_bits = 8192u;
       info.inner_data_bytes = 512u;
       break;
@@ -476,7 +585,7 @@ airgap_status_t airgap_preset_info(uint32_t preset, airgap_preset_info_t *out) {
       info.phase_count = 2u;
       info.bits_per_cell = 8u;
       info.strip_payload_bytes = airgap::internal::kBalancedPayloadBytes;
-      info.frame_payload_bytes = airgap::internal::kBalancedPayloadBytes * AIRGAP_STRIP_COUNT;
+      info.frame_payload_bytes = airgap::internal::kBalancedPayloadBytes * info.strip_count;
       info.inner_wire_bits = 16384u;
       info.inner_data_bytes = 1592u;
       break;
@@ -484,7 +593,7 @@ airgap_status_t airgap_preset_info(uint32_t preset, airgap_preset_info_t *out) {
       info.phase_count = 2u;
       info.bits_per_cell = 16u;
       info.strip_payload_bytes = airgap::internal::kTurboPayloadBytes;
-      info.frame_payload_bytes = airgap::internal::kTurboPayloadBytes * AIRGAP_STRIP_COUNT;
+      info.frame_payload_bytes = airgap::internal::kTurboPayloadBytes * info.strip_count;
       info.inner_wire_bits = 32640u;
       info.inner_data_bytes = 3568u;
       break;
@@ -492,13 +601,31 @@ airgap_status_t airgap_preset_info(uint32_t preset, airgap_preset_info_t *out) {
       info.phase_count = 1u;
       info.bits_per_cell = 8u;
       info.strip_payload_bytes = airgap::internal::kBalancedPayloadBytes;
-      info.frame_payload_bytes = airgap::internal::kBalancedPayloadBytes * AIRGAP_STRIP_COUNT;
+      info.frame_payload_bytes = airgap::internal::kBalancedPayloadBytes * info.strip_count;
       info.inner_wire_bits = 16384u;
       info.inner_data_bytes = 1592u;
       break;
     default:
       return AIRGAP_ERR_INVALID_ARG;
   }
+  *out = info;
+  return AIRGAP_OK;
+}
+
+airgap_status_t airgap_grid_info(uint32_t grid, airgap_grid_info_t *out) {
+  if (out == nullptr || grid < AIRGAP_GRID_COARSE_69X40 || grid > AIRGAP_GRID_DENSE_208X120) {
+    return AIRGAP_ERR_INVALID_ARG;
+  }
+  const auto &sp = airgap::internal::grid_spec(grid);
+  airgap_grid_info_t info{};
+  info.grid = sp.grid_enum;
+  info.cell_pixels = sp.cell_px;
+  info.grid_cols = sp.grid_cols;
+  info.grid_rows = sp.grid_rows;
+  info.strip_count = sp.strip_count;
+  info.strip_cell_rows = sp.strip_rows;
+  info.anchor_pixels = sp.anchor_px;
+  info.data_cells_per_strip = airgap::internal::kDataCellsPerStrip;
   *out = info;
   return AIRGAP_OK;
 }
@@ -577,6 +704,94 @@ airgap_status_t airgap_mrc_accumulate_i16(
   if (kt == nullptr) return AIRGAP_ERR_UNSUPPORTED_BACKEND;
   if (count > 0u) {
     kt->mrc_accumulate_i16(accum, obs, glare_erasure_mask, count);
+  }
+  return AIRGAP_OK;
+}
+
+// Zero-allocation high-contrast 2-tag CARACAL_FAR return beacon renderer (< 8 KiB stack!)
+airgap_status_t airgap_beacon_render(
+    const airgap_beacon_state_t *beacon,
+    uint32_t pixfmt,
+    uint32_t width,
+    uint32_t height,
+    void *pixels_out,
+    size_t stride_bytes,
+    size_t buffer_bytes) {
+  if (beacon == nullptr || pixels_out == nullptr) return AIRGAP_ERR_INVALID_ARG;
+  if (beacon->recommended_grid < AIRGAP_GRID_COARSE_69X40 ||
+      beacon->recommended_grid > AIRGAP_GRID_DENSE_208X120 ||
+      beacon->recommended_preset > AIRGAP_PRESET_TURBO) {
+    return AIRGAP_ERR_INVALID_ARG;
+  }
+  const uint32_t bpp = airgap::internal::bytes_per_pixel(pixfmt);
+  if (bpp == 0u || width < 180u || height < 96u) return AIRGAP_ERR_INVALID_ARG;
+  const size_t min_row = static_cast<size_t>(width) * bpp;
+  if (stride_bytes < min_row) return AIRGAP_ERR_INVALID_ARG;
+  const size_t req = stride_bytes * static_cast<size_t>(height - 1u) + min_row;
+  if (buffer_bytes < req) return AIRGAP_ERR_BUFFER_TOO_SMALL;
+
+  const uint16_t fb16 = airgap::internal::pack_beacon_feedback16(
+      beacon->recommended_grid,
+      beacon->recommended_preset,
+      beacon->rx_locked != 0u,
+      beacon->ack_done != 0u,
+      beacon->sha256_tag);
+  const uint32_t crc4 = airgap::internal::crc4_itu16(fb16);
+  const uint32_t pkt20 = (crc4 << 16u) | static_cast<uint32_t>(fb16);
+  const int32_t tag_ids[2] = {
+      airgap::internal::kBeaconLoBaseId + static_cast<int32_t>(pkt20 & 0x3FFu),
+      airgap::internal::kBeaconHiBaseId + static_cast<int32_t>((pkt20 >> 10u) & 0x3FFu),
+  };
+
+  // Canonical 60x60 (= 30 half-modules * 2 px) exact binary CARACAL_FAR bitmaps: 2 * 3600 = 7200 B stack!
+  uint8_t tag60[2][60u * 60u];
+  for (int t = 0; t < 2; ++t) {
+    caracal_render_options_t ro{};
+    caracal_render_options_init(&ro);
+    ro.profile = CARACAL_FAR;
+    ro.id = tag_ids[t];
+    ro.pixels = 60;
+    ro.black = 10u;
+    ro.white = 242u;
+    ro.quiet = 0.125;
+    if (caracal_render_gray(&ro, tag60[t], 60, sizeof(tag60[t])) != CARACAL_OK) {
+      return AIRGAP_ERR_INTERNAL;
+    }
+  }
+
+  // Fill background (crisp light-neutral 242 white quiet surround; subtle emerald border tint when ack_done)
+  auto *fb = static_cast<uint8_t *>(pixels_out);
+  const ptrdiff_t st = static_cast<ptrdiff_t>(stride_bytes);
+  const uint8_t bg_r = (beacon->ack_done != 0u) ? 228u : 242u;
+  const uint8_t bg_g = 242u;
+  const uint8_t bg_b = (beacon->ack_done != 0u) ? 234u : 242u;
+  for (uint32_t y = 0u; y < height; ++y) {
+    uint8_t *row = fb + static_cast<ptrdiff_t>(y) * st;
+    for (uint32_t x = 0u; x < width; ++x) {
+      airgap::internal::write_pixel_any(row, x, pixfmt, bg_r, bg_g, bg_b);
+    }
+  }
+
+  // Place two large side-by-side square CARACAL_FAR markers with generous separation
+  const uint32_t max_side_w = (width * 42u) / 100u;
+  const uint32_t max_side_h = (height * 86u) / 100u;
+  uint32_t side = (max_side_w < max_side_h) ? max_side_w : max_side_h;
+  if (side < 60u) side = 60u;
+
+  const uint32_t gap = (width - 2u * side) / 3u;
+  const uint32_t x0[2] = {gap, width - gap - side};
+  const uint32_t y0 = (height - side) / 2u;
+
+  for (int t = 0; t < 2; ++t) {
+    for (uint32_t dy = 0u; dy < side; ++dy) {
+      const uint32_t sy = (dy * 60u) / side;
+      uint8_t *row = fb + static_cast<ptrdiff_t>(y0 + dy) * st;
+      for (uint32_t dx = 0u; dx < side; ++dx) {
+        const uint32_t sx = (dx * 60u) / side;
+        const uint8_t v = tag60[t][sy * 60u + sx];
+        airgap::internal::write_pixel_any(row, x0[t] + dx, pixfmt, v, v, v);
+      }
+    }
   }
   return AIRGAP_OK;
 }

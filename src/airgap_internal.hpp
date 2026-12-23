@@ -1,5 +1,5 @@
 /*
- * purrfec-airgap (AIRGAP_1.0) — Internal Shared Geometry, LUTs & Arena Structures
+ * purrfec-airgap (AIRGAP_1.0) — Internal Shared Multi-Grid Geometry, LUTs & Arena Structures
  * Copyright (c) 2026 Christopher A. Taylor.  All rights reserved.
  * SPDX-License-Identifier: BSD-3-Clause
  */
@@ -20,40 +20,67 @@
 
 namespace airgap::internal {
 
-static constexpr uint32_t kAnchorCells = 15u;          // 15x15 cells = 120x120 px per corner FAR anchor
-static constexpr uint32_t kAnchorPixels = 120u;        // 12 print modules * 8 px * (1 + 2*0.125) = 120 px
-static constexpr uint32_t kActiveColStart = 15u;       // Cols 15..192 (178 cols) uniform across all 8 strips
-static constexpr uint32_t kActiveCols = 178u;          // 178 * 15 = 2670 cells per strip
-static constexpr uint32_t kStripActiveCells = kActiveCols * AIRGAP_STRIP_CELL_ROWS; // 2670
+static constexpr uint32_t kNumGrids = 4u;
+static constexpr uint32_t kMaxAnchorPixels = 180u;      // COARSE=180, WIDE=150, MED=135, DENSE=120
+static constexpr uint32_t kMaxStripActiveCells = 2760u; // COARSE=2760, WIDE=2520, MED=2320, DENSE=2670
+static constexpr uint32_t kMaxModCellsPerStrip = 2610u; // 72 + 490 + 2048 (DENSE max)
+static constexpr uint32_t kMaxPilotCellsPerStrip = 490u;
+static constexpr uint32_t kMaxMeshCols = 13u;           // 11 inner + 2 edge saddles
 
-static constexpr uint32_t kGrayPatchesPerStrip = 4u;   // 4 x (2x2) = 16 cells
-static constexpr uint32_t kInnerSaddlesPerStrip = 11u; // 11 x (2x2) = 44 cells
-static constexpr uint32_t kHeaderCellsPerStrip = 72u;  // 72 cells * 4 Y-modes = 288 bits (4x 72-bit 3*M17)
-static constexpr uint32_t kPilotCellsPerStrip = 490u;  // 490 multi-subspace BPSK pilot cells
-static constexpr uint32_t kDataCellsPerStrip = 2048u;  // 2670 - 16 - 44 - 72 - 490 = 2048 exact
+static constexpr uint32_t kGrayPatchesPerStrip = 4u;    // 4 x (2x2) = 16 cells
+static constexpr uint32_t kHeaderCellsPerStrip = 72u;   // 72 cells * 4 Y-modes = 288 bits (4x 72-bit 3*M17)
+static constexpr uint32_t kDataCellsPerStrip = 2048u;   // Exact 2048 data cells per strip across ALL 4 grids!
 
-static constexpr uint32_t kHeaderGolayWords = 3u;      // 3 x M17(24,12) = 36 data bits -> 72 wire bits
+static constexpr uint32_t kHeaderGolayWords = 3u;       // 3 x M17(24,12) = 36 data bits -> 72 wire bits
 static constexpr uint32_t kHeaderWireBits = 72u;
-static constexpr uint32_t kHeaderCopies = 4u;          // 4x spatial diversity across strip
+static constexpr uint32_t kHeaderCopies = 4u;           // 4x spatial diversity across strip
 
-static constexpr uint32_t kStripFrameHdrBytes = 16u;   // packet_id(4) + total_msg_bytes(4) + seed(4) + crc32c(4)
-static constexpr uint32_t kSafePayloadBytes = 496u;    // 4*128 - 16 = 496 B/strip
-static constexpr uint32_t kBalancedPayloadBytes = 1576u; // 1592 - 16 = 1576 B/strip
-static constexpr uint32_t kTurboPayloadBytes = 3552u;  // 16*223 - 16 = 3552 B/strip
+static constexpr uint32_t kStripFrameHdrBytes = 16u;    // packet_id(4) + total_msg_bytes(4) + seed(4) + crc32c(4)
+static constexpr uint32_t kSafePayloadBytes = 496u;     // 4*128 - 16 = 496 B/strip (also canonical adaptive block!)
+static constexpr uint32_t kBalancedPayloadBytes = 1576u;// 1592 - 16 = 1576 B/strip (3 * 496 = 1488 B in adaptive)
+static constexpr uint32_t kTurboPayloadBytes = 3552u;   // 16*223 - 16 = 3552 B/strip (7 * 496 = 3472 B in adaptive)
 
-static constexpr uint32_t kMaxWireBitsPerStrip = 32768u; // 2048 cells * 16 bits/cell (Turbo)
+static constexpr uint32_t kMaxWireBitsPerStrip = 32768u;// 2048 cells * 16 bits/cell (Turbo)
 static constexpr uint32_t kMaxWireBytesPerStrip = 4096u;
 static constexpr uint32_t kMaxInnerDataBytes = 3568u;
 static constexpr int32_t kMidLinearQ12 = 1884;
-static constexpr uint32_t kGlareThresholdDn = 250u;    // DN >= 246 -> specular glare erasure
+static constexpr uint32_t kGlareThresholdDn = 250u;
+
+// Beacon CARACAL_FAR ID ranges (strictly disjoint from sender corner anchors {0, 1, 2, 64..191}!)
+static constexpr int32_t kCornerBlBaseId = 64;
+static constexpr int32_t kCornerBlMaxId  = 191;         // 64 + 7-bit mode_word (0..127)
+static constexpr int32_t kBeaconLoBaseId = 512;         // 512 .. 1535 (10 bits: feedback_bits16[0..9])
+static constexpr int32_t kBeaconHiBaseId = 1536;        // 1536 .. 2559 (10 bits: crc4 << 6 | feedback_bits16[10..15])
 
 // Known linear Q12 radiances [0..4096] for the 4 gray-rail patches: {0.08, 0.36, 0.64, 0.92}
 static constexpr int16_t kGrayPatchLinearQ12[4] = {287, 1352, 2417, 3482};
-static constexpr uint16_t kGrayPatchLocalCols[4] = {2u, 50u, 126u, 174u};
-static constexpr uint16_t kInnerSaddleLocalCols[kInnerSaddlesPerStrip] = {
-    8u, 24u, 40u, 56u, 72u, 88u, 104u, 120u, 136u, 152u, 168u};
-// Extra edge saddles in strips 1..6 (global cols {6,7} and {200,201}, local_row {6,7})
-static constexpr uint16_t kEdgeSaddleGlobalCols[2] = {6u, 200u};
+
+struct GridSpec {
+  uint32_t grid_enum;
+  uint32_t cell_px;
+  uint32_t grid_cols;
+  uint32_t grid_rows;
+  uint32_t x_margin;
+  uint32_t y_margin;
+  uint32_t strip_count;
+  uint32_t strip_rows;
+  uint32_t bezel_cols;
+  uint32_t corner_box_cells;
+  uint32_t active_col_start;
+  uint32_t active_cols;
+  uint32_t strip_active_cells;
+  uint32_t anchor_px;
+  uint32_t anchor_ax0[4];
+  uint32_t anchor_ay0[4];
+  uint32_t saddle_local_row;
+  uint32_t inner_saddle_count;
+  uint16_t inner_saddle_local_cols[11];
+  uint16_t gray_patch_local_cols[4];
+  uint16_t edge_saddle_global_cols[2];
+  bool edge_saddles_in_outer_strips;
+  uint32_t pilot_cells_per_strip;
+  uint32_t mod_cells_per_strip;
+};
 
 enum class CellRole : uint8_t {
   kGrayPatch = 0,
@@ -61,38 +88,34 @@ enum class CellRole : uint8_t {
   kHeader    = 2,
   kPilot     = 3,
   kData      = 4,
+  kCornerBox = 5,
 };
 
 struct CellSlot {
   CellRole role;
-  uint8_t sub_idx;   // quadrant/patch id
-  uint16_t role_ord; // 0..71 for header, 0..489 for pilot, 0..2047 for data
+  uint8_t sub_idx;
+  uint16_t role_ord;
 };
 
 struct StripCellMap {
-  CellSlot slots[kStripActiveCells];
+  CellSlot slots[kMaxStripActiveCells];
   uint16_t header_cells[kHeaderCellsPerStrip];
-  uint16_t pilot_cells[kPilotCellsPerStrip];
+  uint16_t pilot_cells[kMaxPilotCellsPerStrip];
   uint16_t data_cells[kDataCellsPerStrip];
 };
 
 // Low-sequency 8x8 Walsh linear indices (v * 8 + u):
-// Subspace 0 = V_{1,0} (odd_x, even_y)
-// Subspace 1 = V_{0,1} (even_x, odd_y)
-// Subspace 2 = V_{1,1} (odd_x, odd_y)
 static constexpr uint8_t kCoreWalshIdx[3][4] = {
     {4u, 52u, 2u, 50u},   // B_{1,0}: (4,0), (4,6), (2,0), (2,6)
     {32u, 38u, 16u, 22u}, // B_{0,1}: (0,4), (6,4), (0,2), (6,2)
     {36u, 20u, 34u, 18u}, // B_{1,1}: (4,4), (4,2), (2,4), (2,2)
 };
 
-// 6 lowest-sequency >=2-px-bar Walsh modes strictly inside V_{1,0} and V_{0,1} for Turbo (6 Y + 5 Co + 5 Cg = 16 bits/cell)
 static constexpr uint8_t kTurbo6WalshIdx[2][6] = {
-    {4u, 52u, 2u, 50u, 28u, 26u},   // V_{1,0}: (4,0), (4,6), (2,0), (2,6), (4,3), (2,3)
-    {32u, 38u, 16u, 22u, 35u, 19u}, // V_{0,1}: (0,4), (6,4), (0,2), (6,2), (3,4), (3,2)
+    {4u, 52u, 2u, 50u, 28u, 26u},   // V_{1,0}
+    {32u, 38u, 16u, 22u, 35u, 19u}, // V_{0,1}
 };
 
-// MTF pre-emphasis weights in Q10 (1.0 == 1024)
 static constexpr int32_t kPreEmphCoreQ10[4] = {573, 942, 942, 1454};
 static constexpr int32_t kPreEmphChromaQ10[2] = {819, 1188};
 static constexpr int32_t kPreEmphTurbo6Q10[6] = {560, 820, 820, 1080, 1080, 1320};
@@ -103,6 +126,84 @@ static constexpr int32_t kPreEmphTurbo6Q10[6] = {560, 820, 820, 1080, 1080, 1320
 
 [[maybe_unused]] static inline bool is_aligned_64(const void *p) noexcept {
   return (reinterpret_cast<uintptr_t>(p) & 63u) == 0u;
+}
+
+[[maybe_unused]] static inline uint32_t resolve_concrete_grid(uint32_t grid, uint32_t preset) noexcept {
+  if (grid >= AIRGAP_GRID_COARSE_69X40 && grid <= AIRGAP_GRID_DENSE_208X120) {
+    return grid;
+  }
+  // AIRGAP_GRID_AUTO: Safe defaults to WIDE_104X60 (16x16 px, 2x range / 720p friendly);
+  // Balanced & Turbo default to DENSE_208X120 (8x8 px max goodput).
+  if (preset == AIRGAP_PRESET_SAFE) {
+    return AIRGAP_GRID_WIDE_104X60;
+  }
+  return AIRGAP_GRID_DENSE_208X120;
+}
+
+[[maybe_unused]] static inline uint32_t grid_enum_to_index(uint32_t concrete_grid) noexcept {
+  if (concrete_grid >= AIRGAP_GRID_COARSE_69X40 && concrete_grid <= AIRGAP_GRID_DENSE_208X120) {
+    return concrete_grid - 1u;
+  }
+  return 3u; // DENSE_208X120
+}
+
+[[maybe_unused]] static inline uint32_t subblocks_for_preset_adaptive(uint32_t preset) noexcept {
+  if (preset == AIRGAP_PRESET_SAFE) return 1u;     // 1 * 496 = 496 B <= 496 B
+  if (preset == AIRGAP_PRESET_TURBO) return 7u;    // 7 * 496 = 3472 B <= 3552 B
+  return 3u;                                       // 3 * 496 = 1488 B <= 1576 B
+}
+
+// Mode word encoding:
+// bits 0..1 = preset (0..3)
+// bits 2..3 = grid_idx (0=COARSE, 1=WIDE, 2=MED, 3=DENSE)
+// bit  4    = adaptive_subblocks (0=native 1-block/strip, 1=canonical 496B sub-blocks)
+// bits 5..6 = session_epoch (0..3, carried in BL anchor ID 64..191; low 5 bits carried in strip Golay hdr24)
+[[maybe_unused]] static inline uint32_t pack_mode_word7(
+    uint32_t preset, uint32_t concrete_grid, bool adaptive_subblocks, uint32_t epoch) noexcept {
+  const uint32_t g_idx = grid_enum_to_index(concrete_grid) & 0x3u;
+  return (preset & 0x3u) |
+         (g_idx << 2u) |
+         ((adaptive_subblocks ? 1u : 0u) << 4u) |
+         ((epoch & 0x3u) << 5u);
+}
+
+[[maybe_unused]] static inline uint32_t sha256_tag10(const uint8_t sha256[32]) noexcept {
+  return ((static_cast<uint32_t>(sha256[0]) << 2u) |
+          (static_cast<uint32_t>(sha256[1]) >> 6u)) & 0x3FFu;
+}
+
+[[maybe_unused]] static inline uint16_t pack_beacon_feedback16(
+    uint32_t rec_grid, uint32_t rec_preset, bool rx_locked, bool ack_done, uint32_t tag10) noexcept {
+  const uint32_t g_idx = grid_enum_to_index(rec_grid) & 0x3u;
+  const uint32_t p_idx = (rec_preset <= AIRGAP_PRESET_TURBO) ? rec_preset : static_cast<uint32_t>(AIRGAP_PRESET_BALANCED);
+  const uint32_t w = g_idx |
+                     (p_idx << 2u) |
+                     ((rx_locked ? 1u : 0u) << 4u) |
+                     ((ack_done ? 1u : 0u) << 5u) |
+                     ((tag10 & 0x3FFu) << 6u);
+  return static_cast<uint16_t>(w & 0xFFFFu);
+}
+
+[[maybe_unused]] static inline void unpack_beacon_feedback16(
+    uint16_t w, uint32_t *out_grid, uint32_t *out_preset,
+    bool *out_locked, bool *out_done, uint32_t *out_tag10) noexcept {
+  *out_grid = (w & 0x3u) + 1u; // 1..4
+  *out_preset = (w >> 2u) & 0x3u;
+  if (*out_preset > AIRGAP_PRESET_TURBO) *out_preset = AIRGAP_PRESET_BALANCED;
+  *out_locked = ((w >> 4u) & 1u) != 0u;
+  *out_done = ((w >> 5u) & 1u) != 0u;
+  *out_tag10 = (w >> 6u) & 0x3FFu;
+}
+
+[[maybe_unused]] static inline uint32_t crc4_itu16(uint16_t data16) noexcept {
+  // Polynomial x^4 + x + 1 (0x3) over 16 bits, non-zero seed 0x9 to reject all-zero
+  uint32_t crc = 0x9u;
+  for (int b = 15; b >= 0; --b) {
+    const uint32_t bit = (static_cast<uint32_t>(data16) >> static_cast<uint32_t>(b)) & 1u;
+    const uint32_t msb = (crc >> 3u) & 1u;
+    crc = ((crc << 1u) & 0xFu) ^ ((bit ^ msb) ? 0x3u : 0u);
+  }
+  return crc & 0xFu;
 }
 
 [[maybe_unused]] static inline uint32_t phase_count_for_preset(uint32_t preset) noexcept {
@@ -128,6 +229,77 @@ static constexpr int32_t kPreEmphTurbo6Q10[6] = {560, 820, 820, 1080, 1080, 1320
       return 1u;
     default:
       return 0u;
+  }
+}
+
+[[maybe_unused]] static inline void write_pixel_any(
+    uint8_t *row_ptr, uint32_t x, uint32_t pixfmt, uint8_t r, uint8_t g, uint8_t b) noexcept {
+  switch (pixfmt) {
+    case AIRGAP_PIXFMT_RGBA8: {
+      uint8_t *p = row_ptr + static_cast<size_t>(x) * 4u;
+      p[0] = r; p[1] = g; p[2] = b; p[3] = 255u;
+      break;
+    }
+    case AIRGAP_PIXFMT_BGRA8: {
+      uint8_t *p = row_ptr + static_cast<size_t>(x) * 4u;
+      p[0] = b; p[1] = g; p[2] = r; p[3] = 255u;
+      break;
+    }
+    case AIRGAP_PIXFMT_RGB8: {
+      uint8_t *p = row_ptr + static_cast<size_t>(x) * 3u;
+      p[0] = r; p[1] = g; p[2] = b;
+      break;
+    }
+    case AIRGAP_PIXFMT_GRAY8: {
+      row_ptr[x] = static_cast<uint8_t>((static_cast<uint32_t>(r) +
+                                         static_cast<uint32_t>(g) * 2u +
+                                         static_cast<uint32_t>(b) + 2u) >> 2u);
+      break;
+    }
+    default:
+      break;
+  }
+}
+
+[[maybe_unused]] static inline void convert_pixels_to_luma(
+    const void *pixels, uint32_t pixfmt, uint32_t w, uint32_t h, size_t stride,
+    uint8_t *out_luma) noexcept {
+  const auto *base = static_cast<const uint8_t *>(pixels);
+  const ptrdiff_t st = static_cast<ptrdiff_t>(stride);
+  for (uint32_t y = 0u; y < h; ++y) {
+    const uint8_t *row = base + static_cast<ptrdiff_t>(y) * st;
+    uint8_t *dst = out_luma + static_cast<size_t>(y) * w;
+    switch (pixfmt) {
+      case AIRGAP_PIXFMT_RGBA8:
+        for (uint32_t x = 0u; x < w; ++x) {
+          const uint8_t *p = row + static_cast<size_t>(x) * 4u;
+          dst[x] = static_cast<uint8_t>((static_cast<uint32_t>(p[0]) +
+                                         static_cast<uint32_t>(p[1]) * 2u +
+                                         static_cast<uint32_t>(p[2]) + 2u) >> 2u);
+        }
+        break;
+      case AIRGAP_PIXFMT_BGRA8:
+        for (uint32_t x = 0u; x < w; ++x) {
+          const uint8_t *p = row + static_cast<size_t>(x) * 4u;
+          dst[x] = static_cast<uint8_t>((static_cast<uint32_t>(p[2]) +
+                                         static_cast<uint32_t>(p[1]) * 2u +
+                                         static_cast<uint32_t>(p[0]) + 2u) >> 2u);
+        }
+        break;
+      case AIRGAP_PIXFMT_RGB8:
+        for (uint32_t x = 0u; x < w; ++x) {
+          const uint8_t *p = row + static_cast<size_t>(x) * 3u;
+          dst[x] = static_cast<uint8_t>((static_cast<uint32_t>(p[0]) +
+                                         static_cast<uint32_t>(p[1]) * 2u +
+                                         static_cast<uint32_t>(p[2]) + 2u) >> 2u);
+        }
+        break;
+      case AIRGAP_PIXFMT_GRAY8:
+        std::memcpy(dst, row, w);
+        break;
+      default:
+        break;
+    }
   }
 }
 
@@ -175,7 +347,6 @@ static constexpr int32_t kPreEmphTurbo6Q10[6] = {560, 820, 820, 1080, 1080, 1320
   return x ^ (x >> 31u);
 }
 
-// Deterministic pilot BPSK sign (+1 for bit 0, -1 for bit 1) keyed by (frame_seq, strip_id, pilot_ord)
 [[maybe_unused]] static inline uint64_t pilot_bits_for_cell(
     uint32_t frame_seq, uint32_t strip_id, uint32_t pilot_ord) noexcept {
   const uint64_t key = (static_cast<uint64_t>(frame_seq) << 32u) |
@@ -184,8 +355,6 @@ static constexpr int32_t kPreEmphTurbo6Q10[6] = {560, 820, 820, 1080, 1080, 1320
   return splitmix64(key ^ 0x4149524741505049ULL);
 }
 
-
-// Deterministic stream whitening over [4 .. len-1] keyed by packet_id (bytes 0..3) & session_seed
 [[maybe_unused]] static inline void whiten_strip_bytes(
     uint8_t *buf, size_t len, uint32_t packet_id, uint32_t session_seed) noexcept {
   uint64_t st = (static_cast<uint64_t>(session_seed) << 32u) ^
@@ -201,14 +370,14 @@ static constexpr int32_t kPreEmphTurbo6Q10[6] = {560, 820, 820, 1080, 1080, 1320
 }
 
 const uint8_t *srgb_lut_q12() noexcept;
-const StripCellMap &strip_cell_map() noexcept;
+const GridSpec &grid_spec(uint32_t concrete_grid) noexcept;
+const StripCellMap &strip_cell_map(uint32_t concrete_grid) noexcept;
 const int8_t (&walsh_basis_8x8() noexcept)[64][64];
 uint16_t crc12_koopman24(uint32_t data24) noexcept;
 bobcat_isa_t map_backend_to_bobcat(airgap_backend_t backend) noexcept;
 caracal_backend_t map_backend_to_caracal(airgap_backend_t backend) noexcept;
 bool validate_config(const airgap_config_t *cfg) noexcept;
 
-// Synthesizes centered Q12 linear (dR, dG, dB) for one 8x8 data/pilot cell in subspace `sub`
 void synthesize_cell_rgb_delta_q12(
     uint32_t preset,
     uint32_t sub,
@@ -218,29 +387,35 @@ void synthesize_cell_rgb_delta_q12(
     int16_t out_dg[64],
     int16_t out_db[64]) noexcept;
 
-// Geometric registration model mapping display pixels (0..1664, 0..960) -> camera pixels (u, v)
 struct ScreenRegistration {
   bool valid;
   uint32_t anchors_detected;
   uint32_t saddles_tracked;
-  uint32_t detected_mode_epoch;
+  uint32_t detected_mode_word7;
   uint32_t detected_preset;
-  bool preset_from_anchor;
+  uint32_t detected_grid;
+  bool detected_adaptive_subblocks;
+  bool mode_from_anchor;
   double radial_k1;
   double cam_cx;
   double cam_cy;
   double cam_f;
-  double H[9];           // Display pixel (X, Y, 1) -> normalized pinhole (x_n, y_n)
-  double screen_quad[8]; // 4 outer screen corners in camera pixels
-  // Piecewise residual mesh: 8 strips (rows) x 13 control columns across X in [0..1664]
-  double mesh_x[13];
-  double mesh_y[AIRGAP_STRIP_COUNT];
-  double mesh_du[AIRGAP_STRIP_COUNT][13];
-  double mesh_dv[AIRGAP_STRIP_COUNT][13];
+  double cam_px_per_disp_px;
+  double measured_px_per_cell;
+  double H[9];
+  double screen_quad[8];
+  uint32_t mesh_rows;
+  uint32_t mesh_cols;
+  double mesh_x[kMaxMeshCols];
+  double mesh_y[AIRGAP_MAX_STRIPS];
+  double mesh_du[AIRGAP_MAX_STRIPS][kMaxMeshCols];
+  double mesh_dv[AIRGAP_MAX_STRIPS][kMaxMeshCols];
 };
 
 bool register_camera_frame(
     const airgap_config_t &cfg,
+    uint32_t fallback_grid,
+    uint32_t fallback_preset,
     airgap_backend_t active_backend,
     const uint8_t *cam_luma,
     const void *cam_pixels,

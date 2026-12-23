@@ -16,11 +16,13 @@ namespace airgap {
 
 inline airgap_config_t default_config(
     airgap_preset_t preset = AIRGAP_PRESET_BALANCED,
-    airgap_backend_t backend = AIRGAP_BACKEND_AUTO) noexcept {
+    airgap_backend_t backend = AIRGAP_BACKEND_AUTO,
+    airgap_grid_t grid = AIRGAP_GRID_AUTO) noexcept {
   airgap_config_t cfg{};
   airgap_config_init(&cfg);
   cfg.preset = static_cast<uint32_t>(preset);
   cfg.backend = static_cast<uint32_t>(backend);
+  cfg.grid = static_cast<uint32_t>(grid);
   return cfg;
 }
 
@@ -51,6 +53,18 @@ public:
     return airgap_sender_render_frame(
         handle_, frame_seq, static_cast<uint32_t>(fmt),
         framebuffer.data(), stride_bytes, framebuffer.size());
+  }
+
+  [[nodiscard]] airgap_status_t ingest_beacon(
+      airgap_pixel_format_t fmt,
+      const void *pixels,
+      uint32_t width,
+      uint32_t height,
+      size_t stride_bytes,
+      airgap_sender_feedback_result_t *out_result = nullptr) noexcept {
+    return airgap_sender_ingest_beacon(
+        handle_, static_cast<uint32_t>(fmt), pixels,
+        width, height, stride_bytes, out_result);
   }
 
   [[nodiscard]] airgap_sender_t *raw() noexcept { return handle_; }
@@ -96,6 +110,10 @@ public:
       std::span<uint8_t> out_buf, size_t &out_bytes) const noexcept {
     return airgap_receiver_copy_payload(
         handle_, out_buf.data(), out_buf.size(), &out_bytes);
+  }
+
+  [[nodiscard]] airgap_status_t feedback(airgap_beacon_state_t &out) const noexcept {
+    return airgap_receiver_feedback(handle_, &out);
   }
 
   [[nodiscard]] airgap_receiver_t *raw() noexcept { return handle_; }

@@ -207,7 +207,7 @@ static void test_hostile_abi_contracts() {
   airgap_config_t cfg{};
   airgap_config_init(&cfg);
   CHECK(airgap_abi_version() == AIRGAP_ABI_VERSION);
-  CHECK(std::strcmp(airgap_version_string(), "1.0.0") == 0);
+  CHECK(std::strcmp(airgap_version_string(), "1.1.0") == 0);
 
   size_t ws_bytes = 0u;
   CHECK(airgap_sender_workspace_size(nullptr, 100u, &ws_bytes) == AIRGAP_ERR_INVALID_ARG);
@@ -330,6 +330,188 @@ static void test_zero_alloc_end_to_end_presets() {
   }
 }
 
+
+static void test_multi_grid_and_zero_alloc_beacon_handshake() {
+  // 1. Verify airgap_grid_info across all 4 concrete grids + hostile bounds
+  airgap_grid_info_t ginfo{};
+  CHECK(airgap_grid_info(0u, &ginfo) == AIRGAP_ERR_INVALID_ARG);
+  CHECK(airgap_grid_info(5u, &ginfo) == AIRGAP_ERR_INVALID_ARG);
+  CHECK(airgap_grid_info(AIRGAP_GRID_DENSE_208X120, nullptr) == AIRGAP_ERR_INVALID_ARG);
+
+  const uint32_t exp_cpx[4]    = {24u, 16u, 12u, 8u};
+  const uint32_t exp_strips[4] = {1u,  2u,  4u,  8u};
+  const uint32_t exp_apx[4]    = {180u, 150u, 135u, 120u};
+  for (uint32_t g = 1u; g <= 4u; ++g) {
+    CHECK(airgap_grid_info(g, &ginfo) == AIRGAP_OK);
+    CHECK(ginfo.grid == g);
+    CHECK(ginfo.cell_pixels == exp_cpx[g - 1u]);
+    CHECK(ginfo.strip_count == exp_strips[g - 1u]);
+    CHECK(ginfo.anchor_pixels == exp_apx[g - 1u]);
+    CHECK(ginfo.data_cells_per_strip == AIRGAP_DATA_CELLS_PER_STRIP);
+  }
+
+  // 2. Round-trip every concrete grid (COARSE, WIDE, MED, DENSE) with auto-detection & zero hot-path allocs
+  uint64_t rng = 0x4752494432303236ULL;
+  std::vector<uint8_t> payload(6000u);
+  for (auto &b : payload) b = static_cast<uint8_t>(next_rng(rng) & 0xFFu);
+
+  for (uint32_t g = AIRGAP_GRID_COARSE_69X40; g <= AIRGAP_GRID_DENSE_208X120; ++g) {
+    const airgap_preset_t tx_p = (g == AIRGAP_GRID_COARSE_69X40) ? AIRGAP_PRESET_SAFE : AIRGAP_PRESET_BALANCED;
+    airgap_config_t scfg = airgap::default_config(tx_p, AIRGAP_BACKEND_AUTO, static_cast<airgap_grid_t>(g));
+    scfg.max_transfer_bytes = 65536u;
+    // Receiver starts with wrong preset & AUTO grid to verify BL CARACAL_FAR auto-detection!
+    airgap_config_t rcfg = airgap::default_config(AIRGAP_PRESET_TURBO, AIRGAP_BACKEND_AUTO, AIRGAP_GRID_AUTO);
+    rcfg.max_transfer_bytes = 65536u;
+
+    size_t sws_n = 0u, rws_n = 0u;
+    CHECK(airgap_sender_workspace_size(&scfg, payload.size(), &sws_n) == AIRGAP_OK);
+    CHECK(airgap_receiver_workspace_size(&rcfg, &rws_n) == AIRGAP_OK);
+    AlignedBuf sws(sws_n), rws(rws_n);
+    std::vector<uint8_t> frame(static_cast<size_t>(AIRGAP_DEFAULT_WIDTH) * AIRGAP_DEFAULT_HEIGHT * 4u);
+    std::vector<uint8_t> out(payload.size());
+
+#if defined(AIRGAP_ENABLE_MALLOC_WRAP)
+    g_hot_alloc_count.store(0u);
+    g_forbid_alloc.store(true);
+#endif
+
+    airgap::SenderView tx;
+    airgap::ReceiverView rx;
+    CHECK(tx.init(scfg, payload, "grid.bin", sws.span()) == AIRGAP_OK);
+    CHECK(rx.init(rcfg, rws.span()) == AIRGAP_OK);
+
+    airgap_status_t st = AIRGAP_NEED_MORE;
+    airgap_frame_stats_t fstats{};
+    for (uint32_t f = 0u; f < 32u && st != AIRGAP_COMPLETE; ++f) {
+      CHECK(tx.render_frame(f, AIRGAP_PIXFMT_RGBA8, frame, AIRGAP_DEFAULT_WIDTH * 4u) == AIRGAP_OK);
+      st = rx.ingest_frame(AIRGAP_PIXFMT_RGBA8, frame.data(),
+                           AIRGAP_DEFAULT_WIDTH, AIRGAP_DEFAULT_HEIGHT,
+                           AIRGAP_DEFAULT_WIDTH * 4u, &fstats);
+      CHECK(fstats.detected_grid == g);
+      CHECK(fstats.detected_preset == static_cast<uint32_t>(tx_p));
+      CHECK(fstats.measured_px_per_cell > 0.0);
+    }
+    CHECK(st == AIRGAP_COMPLETE);
+    size_t out_n = 0u;
+    CHECK(rx.copy_payload(out, out_n) == AIRGAP_OK && out_n == payload.size());
+
+#if defined(AIRGAP_ENABLE_MALLOC_WRAP)
+    g_forbid_alloc.store(false);
+    CHECK(g_hot_alloc_count.load() == 0u);
+#endif
+    CHECK(std::memcmp(out.data(), payload.data(), out_n) == 0);
+  }
+
+  // 3. Zero-alloc Adaptive 2-Laptop Beacon Handshake (step UP with 2-beacon hysteresis, step DOWN immediately, auto-stop on ACK!)
+  {
+    std::vector<uint8_t> ada_payload(18000u);
+    for (auto &b : ada_payload) b = static_cast<uint8_t>(next_rng(rng) & 0xFFu);
+
+    airgap_config_t scfg = airgap::default_config(AIRGAP_PRESET_SAFE, AIRGAP_BACKEND_AUTO, AIRGAP_GRID_WIDE_104X60);
+    scfg.flags = AIRGAP_FLAG_ADAPTIVE_STREAM;
+    scfg.max_camera_width = 640u;
+    scfg.max_camera_height = 360u;
+    scfg.max_transfer_bytes = 65536u;
+
+    airgap_config_t rcfg = airgap::default_config(AIRGAP_PRESET_BALANCED, AIRGAP_BACKEND_AUTO, AIRGAP_GRID_AUTO);
+    rcfg.max_transfer_bytes = 65536u;
+
+    size_t sws_n = 0u, rws_n = 0u;
+    CHECK(airgap_sender_workspace_size(&scfg, ada_payload.size(), &sws_n) == AIRGAP_OK);
+    CHECK(airgap_receiver_workspace_size(&rcfg, &rws_n) == AIRGAP_OK);
+    AlignedBuf sws(sws_n), rws(rws_n);
+
+    std::vector<uint8_t> disp_rgba(static_cast<size_t>(AIRGAP_DEFAULT_WIDTH) * AIRGAP_DEFAULT_HEIGHT * 4u);
+    std::vector<uint8_t> beacon_rgba(640u * 360u * 4u);
+    std::vector<uint8_t> out(ada_payload.size());
+
+#if defined(AIRGAP_ENABLE_MALLOC_WRAP)
+    g_hot_alloc_count.store(0u);
+    g_forbid_alloc.store(true);
+#endif
+
+    airgap::SenderView tx;
+    airgap::ReceiverView rx;
+    CHECK(tx.init(scfg, ada_payload, "adapt.bin", sws.span()) == AIRGAP_OK);
+    CHECK(rx.init(rcfg, rws.span()) == AIRGAP_OK);
+
+    // Frame 0: emit in WIDE+Safe, receiver locks at 1:1 resolution & recommends DENSE+Turbo
+    CHECK(tx.render_frame(0u, AIRGAP_PIXFMT_RGBA8, disp_rgba, AIRGAP_DEFAULT_WIDTH * 4u) == AIRGAP_OK);
+    airgap_frame_stats_t st0{};
+    CHECK(rx.ingest_frame(AIRGAP_PIXFMT_RGBA8, disp_rgba.data(),
+                          AIRGAP_DEFAULT_WIDTH, AIRGAP_DEFAULT_HEIGHT,
+                          AIRGAP_DEFAULT_WIDTH * 4u, &st0) == AIRGAP_NEED_MORE);
+    CHECK(st0.detected_grid == AIRGAP_GRID_WIDE_104X60);
+
+    airgap_beacon_state_t bstate{};
+    CHECK(rx.feedback(bstate) == AIRGAP_OK);
+    CHECK(bstate.rx_locked == 1u && bstate.ack_done == 0u);
+    CHECK(bstate.recommended_grid == AIRGAP_GRID_DENSE_208X120);
+    CHECK(airgap_beacon_render(&bstate, AIRGAP_PIXFMT_RGBA8, 640u, 360u,
+                               beacon_rgba.data(), 640u * 4u, beacon_rgba.size()) == AIRGAP_OK);
+
+    // Beacon #1: upward hysteresis records pending candidate without stepping yet
+    airgap_sender_feedback_result_t sres{};
+    CHECK(tx.ingest_beacon(AIRGAP_PIXFMT_RGBA8, beacon_rgba.data(), 640u, 360u, 640u * 4u, &sres) == AIRGAP_OK);
+    CHECK(sres.beacon_detected == 1u && sres.grid_or_preset_changed == 0u);
+    // Beacon #2: confirms upward step -> jumps to DENSE + recommended_preset!
+    CHECK(tx.ingest_beacon(AIRGAP_PIXFMT_RGBA8, beacon_rgba.data(), 640u, 360u, 640u * 4u, &sres) == AIRGAP_OK);
+    CHECK(sres.beacon_detected == 1u && sres.grid_or_preset_changed == 1u);
+    CHECK(sres.active_grid == AIRGAP_GRID_DENSE_208X120);
+
+    // Inject synthetic downward beacon (COARSE + SAFE): MUST step down immediately in 1 beacon!
+    airgap_beacon_state_t down_b = bstate;
+    down_b.recommended_grid = AIRGAP_GRID_COARSE_69X40;
+    down_b.recommended_preset = AIRGAP_PRESET_SAFE;
+    CHECK(airgap_beacon_render(&down_b, AIRGAP_PIXFMT_RGBA8, 640u, 360u,
+                               beacon_rgba.data(), 640u * 4u, beacon_rgba.size()) == AIRGAP_OK);
+    CHECK(tx.ingest_beacon(AIRGAP_PIXFMT_RGBA8, beacon_rgba.data(), 640u, 360u, 640u * 4u, &sres) == AIRGAP_OK);
+    CHECK(sres.grid_or_preset_changed == 1u && sres.active_grid == AIRGAP_GRID_COARSE_69X40 &&
+          sres.active_preset == AIRGAP_PRESET_SAFE);
+
+    // Step back up to DENSE and complete the unified Wirehair V3 stream across mixed grids/presets!
+    CHECK(airgap_beacon_render(&bstate, AIRGAP_PIXFMT_RGBA8, 640u, 360u,
+                               beacon_rgba.data(), 640u * 4u, beacon_rgba.size()) == AIRGAP_OK);
+    CHECK(tx.ingest_beacon(AIRGAP_PIXFMT_RGBA8, beacon_rgba.data(), 640u, 360u, 640u * 4u, &sres) == AIRGAP_OK);
+    CHECK(tx.ingest_beacon(AIRGAP_PIXFMT_RGBA8, beacon_rgba.data(), 640u, 360u, 640u * 4u, &sres) == AIRGAP_OK);
+    CHECK(sres.active_grid == AIRGAP_GRID_DENSE_208X120);
+
+    airgap_status_t rx_st = AIRGAP_NEED_MORE;
+    for (uint32_t f = 1u; f < 24u && rx_st != AIRGAP_COMPLETE; ++f) {
+      CHECK(tx.render_frame(f, AIRGAP_PIXFMT_RGBA8, disp_rgba, AIRGAP_DEFAULT_WIDTH * 4u) == AIRGAP_OK);
+      rx_st = rx.ingest_frame(AIRGAP_PIXFMT_RGBA8, disp_rgba.data(),
+                              AIRGAP_DEFAULT_WIDTH, AIRGAP_DEFAULT_HEIGHT,
+                              AIRGAP_DEFAULT_WIDTH * 4u, &st0);
+    }
+    CHECK(rx_st == AIRGAP_COMPLETE);
+
+    // Wrong SHA-256 tag on ACK beacon MUST NOT trigger sender auto-stop!
+    CHECK(rx.feedback(bstate) == AIRGAP_OK);
+    CHECK(bstate.ack_done == 1u);
+    airgap_beacon_state_t forged = bstate;
+    forged.sha256_tag = (bstate.sha256_tag ^ 0x155u) & 0x3FFu;
+    CHECK(airgap_beacon_render(&forged, AIRGAP_PIXFMT_RGBA8, 640u, 360u,
+                               beacon_rgba.data(), 640u * 4u, beacon_rgba.size()) == AIRGAP_OK);
+    CHECK(tx.ingest_beacon(AIRGAP_PIXFMT_RGBA8, beacon_rgba.data(), 640u, 360u, 640u * 4u, &sres) == AIRGAP_OK);
+    CHECK(sres.transfer_complete == 0u);
+
+    // Genuine SHA-256 tag on ACK beacon MUST immediately return AIRGAP_COMPLETE!
+    CHECK(airgap_beacon_render(&bstate, AIRGAP_PIXFMT_RGBA8, 640u, 360u,
+                               beacon_rgba.data(), 640u * 4u, beacon_rgba.size()) == AIRGAP_OK);
+    CHECK(tx.ingest_beacon(AIRGAP_PIXFMT_RGBA8, beacon_rgba.data(), 640u, 360u, 640u * 4u, &sres) == AIRGAP_COMPLETE);
+    CHECK(sres.transfer_complete == 1u);
+
+    size_t out_n = 0u;
+    CHECK(rx.copy_payload(out, out_n) == AIRGAP_OK && out_n == ada_payload.size());
+
+#if defined(AIRGAP_ENABLE_MALLOC_WRAP)
+    g_forbid_alloc.store(false);
+    CHECK(g_hot_alloc_count.load() == 0u);
+#endif
+    CHECK(std::memcmp(out.data(), ada_payload.data(), out_n) == 0);
+  }
+}
+
 } // namespace
 
 int main() {
@@ -337,6 +519,7 @@ int main() {
   test_cross_isa_dsp_and_theorems();
   test_hostile_abi_contracts();
   test_zero_alloc_end_to_end_presets();
+  test_multi_grid_and_zero_alloc_beacon_handshake();
   std::printf("airgap_tests: ALL UNIT, CROSS-ISA, ABI & ZERO-ALLOC GATES PASSED (active=%s)\n",
               airgap_backend_name(airgap_active_backend(AIRGAP_BACKEND_AUTO)));
   return 0;

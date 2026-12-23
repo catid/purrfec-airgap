@@ -11,7 +11,7 @@
 #include <stdint.h>
 
 #define AIRGAP_VERSION_MAJOR        1
-#define AIRGAP_VERSION_MINOR        0
+#define AIRGAP_VERSION_MINOR        1
 #define AIRGAP_VERSION_PATCH        0
 #define AIRGAP_ABI_VERSION          1u
 #define AIRGAP_WORKSPACE_ALIGN      64u
@@ -22,6 +22,7 @@
 #define AIRGAP_GRID_COLS            208u
 #define AIRGAP_GRID_ROWS            120u
 #define AIRGAP_STRIP_COUNT          8u
+#define AIRGAP_MAX_STRIPS           8u
 #define AIRGAP_STRIP_CELL_ROWS      15u
 #define AIRGAP_DATA_CELLS_PER_STRIP 2048u
 #define AIRGAP_MRC_RING_SLOTS       16u
@@ -67,6 +68,20 @@ typedef enum airgap_preset_t {
   AIRGAP_PRESET_NAIVE_CONTROL = 3
 } airgap_preset_t;
 
+typedef enum airgap_grid_t {
+  AIRGAP_GRID_AUTO          = 0, /* Safe -> WIDE_104X60; Balanced/Turbo -> DENSE_208X120 */
+  AIRGAP_GRID_COARSE_69X40  = 1, /* 24x24 px cells, 1 strip/frame  (3.0x distance / 480p-720p) */
+  AIRGAP_GRID_WIDE_104X60   = 2, /* 16x16 px cells, 2 strips/frame (2.0x distance, Safe default) */
+  AIRGAP_GRID_MED_138X80    = 3, /* 12x12 px cells, 4 strips/frame (1.5x distance) */
+  AIRGAP_GRID_DENSE_208X120 = 4  /*  8x8  px cells, 8 strips/frame (1.0x distance, max goodput) */
+} airgap_grid_t;
+
+typedef enum airgap_config_flags_t {
+  AIRGAP_FLAG_NONE             = 0u,
+  AIRGAP_FLAG_ENABLE_BEACON_RX = 1u << 0, /* Reserve sender camera workspace for airgap_sender_ingest_beacon */
+  AIRGAP_FLAG_ADAPTIVE_STREAM  = 1u << 1  /* Canonical 496 B sub-blocks so live grid+preset steps share 1 fountain */
+} airgap_config_flags_t;
+
 typedef enum airgap_backend_t {
   AIRGAP_BACKEND_AUTO         = 0,
   AIRGAP_BACKEND_SCALAR       = 1,
@@ -95,6 +110,8 @@ typedef struct airgap_config_t {
   uint64_t max_transfer_bytes;
   uint32_t session_seed;
   uint32_t session_epoch;
+  uint32_t grid;
+  uint32_t flags;
   double modulation_depth;
 } airgap_config_t;
 
@@ -108,6 +125,17 @@ typedef struct airgap_preset_info_t {
   uint32_t inner_wire_bits;
   uint32_t inner_data_bytes;
 } airgap_preset_info_t;
+
+typedef struct airgap_grid_info_t {
+  uint32_t grid;
+  uint32_t cell_pixels;
+  uint32_t grid_cols;
+  uint32_t grid_rows;
+  uint32_t strip_count;
+  uint32_t strip_cell_rows;
+  uint32_t anchor_pixels;
+  uint32_t data_cells_per_strip;
+} airgap_grid_info_t;
 
 typedef struct airgap_manifest_t {
   uint64_t file_bytes;
@@ -129,13 +157,38 @@ typedef struct airgap_frame_stats_t {
   uint32_t unique_blocks_collected;
   uint32_t blocks_needed;
   uint32_t detected_preset;
+  uint32_t detected_grid;
   uint32_t transfer_complete;
+  uint32_t recommended_grid;
   double estimated_blend_alpha;
   double estimated_ghost_beta;
   double estimated_radial_k1;
   double mean_pilot_snr_db;
+  double measured_px_per_cell;
   double corners_xy[8];
 } airgap_frame_stats_t;
+
+typedef struct airgap_beacon_state_t {
+  uint32_t recommended_grid;
+  uint32_t recommended_preset;
+  uint32_t rx_locked;
+  uint32_t ack_done;
+  uint32_t sha256_tag;
+  uint32_t feedback_bits16;
+  double measured_px_per_cell;
+  double mean_pilot_snr_db;
+} airgap_beacon_state_t;
+
+typedef struct airgap_sender_feedback_result_t {
+  uint32_t beacon_detected;
+  uint32_t active_grid;
+  uint32_t active_preset;
+  uint32_t grid_or_preset_changed;
+  uint32_t peer_rx_locked;
+  uint32_t transfer_complete;
+  uint32_t peer_sha256_tag;
+  uint32_t reserved;
+} airgap_sender_feedback_result_t;
 
 typedef struct airgap_sender_t airgap_sender_t;
 typedef struct airgap_receiver_t airgap_receiver_t;
@@ -143,18 +196,26 @@ typedef struct airgap_receiver_t airgap_receiver_t;
 /* Strict LP64 & ILP32 C99 compile-time ABI layout verification */
 typedef char airgap_abi_check_status_[(sizeof(airgap_status_t) == 4u) ? 1 : -1];
 typedef char airgap_abi_check_preset_[(sizeof(airgap_preset_t) == 4u) ? 1 : -1];
+typedef char airgap_abi_check_grid_[(sizeof(airgap_grid_t) == 4u) ? 1 : -1];
 typedef char airgap_abi_check_backend_[(sizeof(airgap_backend_t) == 4u) ? 1 : -1];
 typedef char airgap_abi_check_pixfmt_[(sizeof(airgap_pixel_format_t) == 4u) ? 1 : -1];
-typedef char airgap_abi_check_cfg_[(sizeof(airgap_config_t) == 56u &&
+typedef char airgap_abi_check_cfg_[(sizeof(airgap_config_t) == 64u &&
     offsetof(airgap_config_t, max_transfer_bytes) == 32u &&
-    offsetof(airgap_config_t, modulation_depth) == 48u) ? 1 : -1];
+    offsetof(airgap_config_t, grid) == 48u &&
+    offsetof(airgap_config_t, flags) == 52u &&
+    offsetof(airgap_config_t, modulation_depth) == 56u) ? 1 : -1];
 typedef char airgap_abi_check_pinfo_[(sizeof(airgap_preset_info_t) == 32u) ? 1 : -1];
+typedef char airgap_abi_check_ginfo_[(sizeof(airgap_grid_info_t) == 32u) ? 1 : -1];
 typedef char airgap_abi_check_man_[(sizeof(airgap_manifest_t) == 72u &&
     offsetof(airgap_manifest_t, sha256) == 24u &&
     offsetof(airgap_manifest_t, filename) == 56u) ? 1 : -1];
-typedef char airgap_abi_check_stats_[(sizeof(airgap_frame_stats_t) == 136u &&
-    offsetof(airgap_frame_stats_t, estimated_blend_alpha) == 40u &&
-    offsetof(airgap_frame_stats_t, corners_xy) == 72u) ? 1 : -1];
+typedef char airgap_abi_check_stats_[(sizeof(airgap_frame_stats_t) == 152u &&
+    offsetof(airgap_frame_stats_t, estimated_blend_alpha) == 48u &&
+    offsetof(airgap_frame_stats_t, measured_px_per_cell) == 80u &&
+    offsetof(airgap_frame_stats_t, corners_xy) == 88u) ? 1 : -1];
+typedef char airgap_abi_check_beacon_[(sizeof(airgap_beacon_state_t) == 40u &&
+    offsetof(airgap_beacon_state_t, measured_px_per_cell) == 24u) ? 1 : -1];
+typedef char airgap_abi_check_sfb_[(sizeof(airgap_sender_feedback_result_t) == 32u) ? 1 : -1];
 
 /* 01-07. Version & runtime SIMD backend introspection */
 AIRGAP_API uint32_t airgap_abi_version(void);
@@ -165,11 +226,12 @@ AIRGAP_API airgap_backend_t airgap_active_backend(int requested);
 AIRGAP_API const char *airgap_backend_name(int backend);
 AIRGAP_API int airgap_backend_available(int backend);
 
-/* 08-09. Configuration & preset geometry */
+/* 08-10. Configuration, preset & multi-resolution grid geometry */
 AIRGAP_API void airgap_config_init(airgap_config_t *cfg);
 AIRGAP_API airgap_status_t airgap_preset_info(uint32_t preset, airgap_preset_info_t *out);
+AIRGAP_API airgap_status_t airgap_grid_info(uint32_t grid, airgap_grid_info_t *out);
 
-/* 10-14. Deterministic digests, IEC 61966-2-1 EOTF LUT & SIMD DSP primitives */
+/* 11-15. Deterministic digests, IEC 61966-2-1 EOTF LUT & SIMD DSP primitives */
 AIRGAP_API airgap_status_t airgap_sha256(const void *data, size_t bytes, uint8_t out_digest[32]);
 AIRGAP_API uint32_t airgap_crc32c(uint32_t seed, const void *data, size_t bytes);
 AIRGAP_API uint8_t airgap_srgb_encode_q12(int32_t linear_q12);
@@ -179,7 +241,7 @@ AIRGAP_API airgap_status_t airgap_mrc_accumulate_i16(
     int backend, int16_t *accum, const int16_t *obs,
     const uint8_t *glare_erasure_mask, size_t count);
 
-/* 15-18. Zero-allocation caller-arena optical sender */
+/* 16-20. Zero-allocation caller-arena optical sender + optional return-beacon ingestion */
 AIRGAP_API airgap_status_t airgap_sender_workspace_size(
     const airgap_config_t *cfg, size_t payload_bytes, size_t *out_bytes);
 AIRGAP_API airgap_status_t airgap_sender_init(
@@ -199,8 +261,16 @@ AIRGAP_API airgap_status_t airgap_sender_render_frame(
     void *pixels_out,
     size_t stride_bytes,
     size_t buffer_bytes);
+AIRGAP_API airgap_status_t airgap_sender_ingest_beacon(
+    airgap_sender_t *sender,
+    uint32_t pixfmt,
+    const void *pixels,
+    uint32_t width,
+    uint32_t height,
+    size_t stride_bytes,
+    airgap_sender_feedback_result_t *out_result);
 
-/* 19-24. Zero-allocation caller-arena camera receiver */
+/* 21-28. Zero-allocation caller-arena camera receiver + return-beacon emitter */
 AIRGAP_API airgap_status_t airgap_receiver_workspace_size(
     const airgap_config_t *cfg, size_t *out_bytes);
 AIRGAP_API airgap_status_t airgap_receiver_init(
@@ -224,6 +294,17 @@ AIRGAP_API airgap_status_t airgap_receiver_copy_payload(
     void *out_payload,
     size_t capacity_bytes,
     size_t *out_bytes);
+AIRGAP_API airgap_status_t airgap_receiver_feedback(
+    const airgap_receiver_t *receiver,
+    airgap_beacon_state_t *out_beacon);
+AIRGAP_API airgap_status_t airgap_beacon_render(
+    const airgap_beacon_state_t *beacon,
+    uint32_t pixfmt,
+    uint32_t width,
+    uint32_t height,
+    void *pixels_out,
+    size_t stride_bytes,
+    size_t buffer_bytes);
 
 #ifdef __cplusplus
 }
