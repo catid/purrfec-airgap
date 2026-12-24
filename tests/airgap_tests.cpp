@@ -6,6 +6,7 @@
 
 #include "airgap/airgap.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstdio>
@@ -24,8 +25,13 @@ void *__real_calloc(size_t n, size_t s);
 void *__real_realloc(void *p, size_t n);
 void *__real_aligned_alloc(size_t a, size_t n);
 int __real_posix_memalign(void **m, size_t a, size_t n);
+#if UINTPTR_MAX > 0xFFFFFFFFu
 void *__real__Znwm(size_t n);
 void *__real__Znam(size_t n);
+#else
+void *__real__Znwj(size_t n);
+void *__real__Znaj(size_t n);
+#endif
 
 void *__wrap_malloc(size_t n) {
   if (g_forbid_alloc.load(std::memory_order_relaxed)) g_hot_alloc_count.fetch_add(1);
@@ -47,6 +53,7 @@ int __wrap_posix_memalign(void **m, size_t a, size_t n) {
   if (g_forbid_alloc.load(std::memory_order_relaxed)) g_hot_alloc_count.fetch_add(1);
   return __real_posix_memalign(m, a, n);
 }
+#if UINTPTR_MAX > 0xFFFFFFFFu
 void *__wrap__Znwm(size_t n) {
   if (g_forbid_alloc.load(std::memory_order_relaxed)) g_hot_alloc_count.fetch_add(1);
   return __real__Znwm(n);
@@ -55,6 +62,16 @@ void *__wrap__Znam(size_t n) {
   if (g_forbid_alloc.load(std::memory_order_relaxed)) g_hot_alloc_count.fetch_add(1);
   return __real__Znam(n);
 }
+#else
+void *__wrap__Znwj(size_t n) {
+  if (g_forbid_alloc.load(std::memory_order_relaxed)) g_hot_alloc_count.fetch_add(1);
+  return __real__Znwj(n);
+}
+void *__wrap__Znaj(size_t n) {
+  if (g_forbid_alloc.load(std::memory_order_relaxed)) g_hot_alloc_count.fetch_add(1);
+  return __real__Znaj(n);
+}
+#endif
 }
 #endif
 
@@ -631,6 +648,857 @@ static void test_continuous_dpwtree_cross_isa_and_beacon() {
   }
 }
 
+
+// Helper: sRGB -> linear Q12 -> gain/offset -> sRGB LUT for bright laptop auto-exposure simulation
+static void build_bright_autoexp_lut(double gain, double lift_q12, uint8_t out_lut[256]) noexcept {
+  for (int i = 0; i < 256; ++i) {
+    const double s = static_cast<double>(i) / 255.0;
+    const double L = (s <= 0.04045) ? (s / 12.92) : std::pow((s + 0.055) / 1.055, 2.4);
+    const int32_t q12 = static_cast<int32_t>(std::lround(L * 4096.0 * gain + lift_q12));
+    out_lut[i] = airgap_srgb_encode_q12(q12);
+  }
+}
+
+// Helper: Project 1664x960 RGBA display into an arbitrary portrait/landscape camera buffer with area/bilinear sampling
+static void project_display_into_camera(
+    const uint8_t *disp_rgba,
+    uint32_t disp_w,
+    uint32_t disp_h,
+    uint8_t *cam_rgba,
+    uint32_t cam_w,
+    uint32_t cam_h,
+    uint32_t dst_x0,
+    uint32_t dst_y0,
+    uint32_t dst_w,
+    uint32_t dst_h,
+    bool rotate90_cw,
+    const uint8_t *autoexp_lut,
+    uint8_t bg_dn = 18u) noexcept {
+  const size_t cam_px = static_cast<size_t>(cam_w) * static_cast<size_t>(cam_h);
+  for (size_t i = 0u; i < cam_px; ++i) {
+    cam_rgba[i * 4u + 0u] = bg_dn;
+    cam_rgba[i * 4u + 1u] = bg_dn;
+    cam_rgba[i * 4u + 2u] = bg_dn;
+    cam_rgba[i * 4u + 3u] = 255u;
+  }
+
+  for (uint32_t dy = 0u; dy < dst_h; ++dy) {
+    const uint32_t cy = dst_y0 + dy;
+    if (cy >= cam_h) continue;
+    for (uint32_t dx = 0u; dx < dst_w; ++dx) {
+      const uint32_t cx = dst_x0 + dx;
+      if (cx >= cam_w) continue;
+
+      double sx0 = 0.0, sx1 = 0.0, sy0 = 0.0, sy1 = 0.0;
+      if (!rotate90_cw) {
+        sx0 = (static_cast<double>(dx) * static_cast<double>(disp_w)) / static_cast<double>(dst_w);
+        sx1 = (static_cast<double>(dx + 1u) * static_cast<double>(disp_w)) / static_cast<double>(dst_w);
+        sy0 = (static_cast<double>(dy) * static_cast<double>(disp_h)) / static_cast<double>(dst_h);
+        sy1 = (static_cast<double>(dy + 1u) * static_cast<double>(disp_h)) / static_cast<double>(dst_h);
+      } else {
+        // 90 deg CW: display x maps along camera +y (dy), display y maps along camera -x (dst_w - 1 - dx)
+        sx0 = (static_cast<double>(dy) * static_cast<double>(disp_w)) / static_cast<double>(dst_h);
+        sx1 = (static_cast<double>(dy + 1u) * static_cast<double>(disp_w)) / static_cast<double>(dst_h);
+        sy0 = (static_cast<double>(dst_w - 1u - dx) * static_cast<double>(disp_h)) / static_cast<double>(dst_w);
+        sy1 = (static_cast<double>(dst_w - dx) * static_cast<double>(disp_h)) / static_cast<double>(dst_w);
+      }
+
+      const uint32_t ix0 = static_cast<uint32_t>(std::max(0.0, std::floor(sx0)));
+      const uint32_t ix1 = std::min(disp_w, static_cast<uint32_t>(std::ceil(sx1)));
+      const uint32_t iy0 = static_cast<uint32_t>(std::max(0.0, std::floor(sy0)));
+      const uint32_t iy1 = std::min(disp_h, static_cast<uint32_t>(std::ceil(sy1)));
+
+      double r_acc = 0.0, g_acc = 0.0, b_acc = 0.0, w_acc = 0.0;
+      for (uint32_t sy = iy0; sy < iy1; ++sy) {
+        const double wy = std::min(sy1, static_cast<double>(sy + 1u)) - std::max(sy0, static_cast<double>(sy));
+        if (wy <= 0.0) continue;
+        for (uint32_t sx = ix0; sx < ix1; ++sx) {
+          const double wx = std::min(sx1, static_cast<double>(sx + 1u)) - std::max(sx0, static_cast<double>(sx));
+          if (wx <= 0.0) continue;
+          const double w = wx * wy;
+          const uint8_t *sp = disp_rgba + (static_cast<size_t>(sy) * disp_w + sx) * 4u;
+          r_acc += w * static_cast<double>(sp[0]);
+          g_acc += w * static_cast<double>(sp[1]);
+          b_acc += w * static_cast<double>(sp[2]);
+          w_acc += w;
+        }
+      }
+      uint8_t r8 = (w_acc > 0.0) ? static_cast<uint8_t>(std::clamp(std::lround(r_acc / w_acc), 0L, 255L)) : bg_dn;
+      uint8_t g8 = (w_acc > 0.0) ? static_cast<uint8_t>(std::clamp(std::lround(g_acc / w_acc), 0L, 255L)) : bg_dn;
+      uint8_t b8 = (w_acc > 0.0) ? static_cast<uint8_t>(std::clamp(std::lround(b_acc / w_acc), 0L, 255L)) : bg_dn;
+      if (autoexp_lut != nullptr) {
+        r8 = autoexp_lut[r8];
+        g8 = autoexp_lut[g8];
+        b8 = autoexp_lut[b8];
+      }
+      uint8_t *dp = cam_rgba + (static_cast<size_t>(cy) * cam_w + cx) * 4u;
+      dp[0] = r8;
+      dp[1] = g8;
+      dp[2] = b8;
+      dp[3] = 255u;
+    }
+  }
+}
+
+static void blend_frames_srgb(
+    const uint8_t *f0, const uint8_t *f1, size_t nbytes, int w0_q8, uint8_t *out) noexcept {
+  // Physical CMOS shutter exposure blends linear photon luminance across the shutter interval!
+  int32_t srgb_to_q12[256];
+  for (int i = 0; i < 256; ++i) {
+    const double s = static_cast<double>(i) / 255.0;
+    const double L = (s <= 0.04045) ? (s / 12.92) : std::pow((s + 0.055) / 1.055, 2.4);
+    srgb_to_q12[i] = static_cast<int32_t>(std::lround(L * 4096.0));
+  }
+  const int w1_q8 = 256 - w0_q8;
+  for (size_t i = 0u; i < nbytes; ++i) {
+    if ((i & 3u) == 3u) {
+      out[i] = 255u;
+    } else {
+      const int32_t q_mix = (w0_q8 * srgb_to_q12[f0[i]] + w1_q8 * srgb_to_q12[f1[i]] + 128) >> 8;
+      out[i] = airgap_srgb_encode_q12(q_mix);
+    }
+  }
+}
+
+static void test_r3_live_iphone_portrait_coldjoin_30fps_bright_autoexp() {
+  uint64_t rng = 0x4950484F4E453236ULL;
+  std::vector<uint8_t> payload(8192u);
+  for (auto &b : payload) b = static_cast<uint8_t>(next_rng(rng) & 0xFFu);
+
+  // Use legal high-contrast modulation_depth = 0.46 ([R4-AIR-P1-01]) + Continuous DPW-Tree
+  airgap_config_t scfg = airgap::default_config(AIRGAP_PRESET_CONTINUOUS, AIRGAP_BACKEND_AUTO);
+  scfg.max_transfer_bytes = 65536u;
+  scfg.modulation_depth = 0.46;
+
+  size_t sws_n = 0u;
+  CHECK(airgap_sender_workspace_size(&scfg, payload.size(), &sws_n) == AIRGAP_OK);
+  AlignedBuf sws(sws_n);
+  airgap::SenderView tx;
+  CHECK(tx.init(scfg, payload, "iphone.bin", sws.span()) == AIRGAP_OK);
+
+  // Portrait iPhone receiver: 1080x1920 camera frame inside 1920x1920 max_camera cap (#4835 item 1)
+  constexpr uint32_t kCamW = 1080u;
+  constexpr uint32_t kCamH = 1920u;
+  airgap_config_t rcfg = airgap::default_config(AIRGAP_PRESET_BALANCED, AIRGAP_BACKEND_AUTO, AIRGAP_GRID_AUTO);
+  rcfg.max_camera_width = 1920u;
+  rcfg.max_camera_height = 1920u;
+  rcfg.max_transfer_bytes = 65536u;
+
+  size_t rws_n = 0u;
+  CHECK(airgap_receiver_workspace_size(&rcfg, &rws_n) == AIRGAP_OK);
+  AlignedBuf rws(rws_n);
+  airgap::ReceiverView rx;
+  CHECK(rx.init(rcfg, rws.span()) == AIRGAP_OK);
+
+  uint8_t bright_lut[256];
+  // +15% bright laptop auto-exposure + ambient lift: pushes bright staircase & peaks into 252..255 DN!
+  build_bright_autoexp_lut(1.15, 72.0, bright_lut);
+  CHECK(bright_lut[245] >= 252u && bright_lut[255] == 255u);
+
+  const size_t disp_bytes = static_cast<size_t>(AIRGAP_DEFAULT_WIDTH) * AIRGAP_DEFAULT_HEIGHT * 4u;
+  std::vector<uint8_t> f_a(disp_bytes), f_b(disp_bytes), f_mix(disp_bytes);
+  std::vector<uint8_t> cam_portrait(static_cast<size_t>(kCamW) * kCamH * 4u);
+
+  // Verify [R4-AIR-P1-01]: inside super-cell payload tiles (e.g. y in [224..736], x in [224..1440]),
+  // modulated Continuous pixels at depth=0.46 stay strictly below kGlareThresholdDn (254)!
+  CHECK(tx.render_frame(600u, AIRGAP_PIXFMT_RGBA8, f_a, AIRGAP_DEFAULT_WIDTH * 4u) == AIRGAP_OK);
+  for (uint32_t y = 256u; y < 704u; ++y) {
+    for (uint32_t x = 256u; x < 1408u; ++x) {
+      const uint8_t v = f_a[(static_cast<size_t>(y) * AIRGAP_DEFAULT_WIDTH + x) * 4u];
+      CHECK(v <= 253u);
+    }
+  }
+
+  // Sub-case 1: Portrait 1080x1920 viewing letterboxed 998x576 laptop screen, cold-join at frame_seq = 600 (> 8.53 s!),
+  // 30 FPS 50/50 exposure blend, +15% bright auto-exposure, PLUS 300-frame (>32-pair) mid-transfer dropout jump to 920!
+  {
+    airgap_status_t st = AIRGAP_NEED_MORE;
+    for (uint32_t step = 0u; step < 32u && st != AIRGAP_COMPLETE; ++step) {
+      // After 2 pairs (partial MRC/fountain progress), jump +320 frames to 920+ to verify >32-pair dropout MRC flush!
+      const uint32_t base_f = (step < 2u) ? (600u + step * 2u) : (920u + (step - 2u) * 2u);
+      CHECK(tx.render_frame(base_f, AIRGAP_PIXFMT_RGBA8, f_a, AIRGAP_DEFAULT_WIDTH * 4u) == AIRGAP_OK);
+      CHECK(tx.render_frame(base_f + 1u, AIRGAP_PIXFMT_RGBA8, f_b, AIRGAP_DEFAULT_WIDTH * 4u) == AIRGAP_OK);
+      blend_frames_srgb(f_a.data(), f_b.data(), disp_bytes, 128, f_mix.data());
+      project_display_into_camera(
+          f_mix.data(), AIRGAP_DEFAULT_WIDTH, AIRGAP_DEFAULT_HEIGHT,
+          cam_portrait.data(), kCamW, kCamH,
+          41u, 672u, 998u, 576u, /*rotate90_cw=*/false, bright_lut);
+
+      airgap_frame_stats_t fst{};
+      st = rx.ingest_frame(AIRGAP_PIXFMT_RGBA8, cam_portrait.data(), kCamW, kCamH, kCamW * 4u, &fst);
+      CHECK(st == AIRGAP_NEED_MORE || st == AIRGAP_COMPLETE);
+      CHECK(fst.detected_preset == AIRGAP_PRESET_CONTINUOUS);
+    }
+    CHECK(st == AIRGAP_COMPLETE);
+    std::vector<uint8_t> out(payload.size());
+    size_t out_n = 0u;
+    CHECK(rx.copy_payload(out, out_n) == AIRGAP_OK && out_n == payload.size());
+    CHECK(out == payload);
+  }
+
+  // Sub-case 2: 30 FPS asymmetric 75/25 exposure blend with ZERO LCD lag ([R4-AIR-P2-01]) + cold-join at frame_seq = 1200
+  {
+    CHECK(rx.reset() == AIRGAP_OK);
+    airgap_status_t st = AIRGAP_NEED_MORE;
+    for (uint32_t step = 0u; step < 32u && st != AIRGAP_COMPLETE; ++step) {
+      const uint32_t base_f = 1200u + step * 2u;
+      CHECK(tx.render_frame(base_f, AIRGAP_PIXFMT_RGBA8, f_a, AIRGAP_DEFAULT_WIDTH * 4u) == AIRGAP_OK);
+      CHECK(tx.render_frame(base_f + 1u, AIRGAP_PIXFMT_RGBA8, f_b, AIRGAP_DEFAULT_WIDTH * 4u) == AIRGAP_OK);
+      blend_frames_srgb(f_a.data(), f_b.data(), disp_bytes, 192 /* 75% */, f_mix.data());
+      project_display_into_camera(
+          f_mix.data(), AIRGAP_DEFAULT_WIDTH, AIRGAP_DEFAULT_HEIGHT,
+          cam_portrait.data(), kCamW, kCamH,
+          41u, 672u, 998u, 576u, /*rotate90_cw=*/false, bright_lut);
+
+      airgap_frame_stats_t fst{};
+      st = rx.ingest_frame(AIRGAP_PIXFMT_RGBA8, cam_portrait.data(), kCamW, kCamH, kCamW * 4u, &fst);
+      CHECK(st == AIRGAP_NEED_MORE || st == AIRGAP_COMPLETE);
+      CHECK(fst.estimated_ghost_beta < 0.05);
+    }
+    CHECK(st == AIRGAP_COMPLETE);
+    std::vector<uint8_t> out(payload.size());
+    size_t out_n = 0u;
+    CHECK(rx.copy_payload(out, out_n) == AIRGAP_OK && out_n == payload.size());
+    CHECK(out == payload);
+  }
+
+  // Sub-case 3: 30 FPS short-shutter phase=0-only subsampling (every odd frame skipped!) + 90-deg rotated portrait camera
+  {
+    CHECK(rx.reset() == AIRGAP_OK);
+    airgap_status_t st = AIRGAP_NEED_MORE;
+    for (uint32_t step = 0u; step < 32u && st != AIRGAP_COMPLETE; ++step) {
+      const uint32_t even_f = 2048u + step * 2u; // strictly even phase=0 frames (> 34 seconds cold-join!)
+      CHECK(tx.render_frame(even_f, AIRGAP_PIXFMT_RGBA8, f_a, AIRGAP_DEFAULT_WIDTH * 4u) == AIRGAP_OK);
+      uint8_t rot_bright_lut[256];
+      build_bright_autoexp_lut(1.15, 72.0, rot_bright_lut);
+      CHECK(rot_bright_lut[245] >= 252u && rot_bright_lut[255] == 255u);
+      project_display_into_camera(
+          f_a.data(), AIRGAP_DEFAULT_WIDTH, AIRGAP_DEFAULT_HEIGHT,
+          cam_portrait.data(), kCamW, kCamH,
+          108u, 211u, 864u, 1498u, /*rotate90_cw=*/true, rot_bright_lut);
+
+      airgap_frame_stats_t fst{};
+      st = rx.ingest_frame(AIRGAP_PIXFMT_RGBA8, cam_portrait.data(), kCamW, kCamH, kCamW * 4u, &fst);
+      CHECK(st == AIRGAP_NEED_MORE || st == AIRGAP_COMPLETE);
+      CHECK(fst.detected_preset == AIRGAP_PRESET_CONTINUOUS);
+    }
+    CHECK(st == AIRGAP_COMPLETE);
+    std::vector<uint8_t> out(payload.size());
+    size_t out_n = 0u;
+    CHECK(rx.copy_payload(out, out_n) == AIRGAP_OK && out_n == payload.size());
+    CHECK(out == payload);
+  }
+}
+
+static void mask_rect_rgba(
+    uint8_t *rgba, uint32_t w, uint32_t h, uint32_t x0, uint32_t y0, uint32_t rw, uint32_t rh, uint8_t dn) noexcept {
+  for (uint32_t y = y0; y < std::min(h, y0 + rh); ++y) {
+    for (uint32_t x = x0; x < std::min(w, x0 + rw); ++x) {
+      uint8_t *p = rgba + (static_cast<size_t>(y) * w + x) * 4u;
+      p[0] = p[1] = p[2] = dn;
+      p[3] = 255u;
+    }
+  }
+}
+
+static void test_r3_continuous_dirty_arena_large_payload_and_occluded_anchors() {
+  uint64_t rng = 0x4449525459353132ULL;
+
+  // 1. B-BUG-P1-07: 0x80-poisoned sender arena + back-to-back file_A -> file_B same-arena reuse
+  {
+    std::vector<uint8_t> file_a(4096u), file_b(5000u);
+    for (auto &b : file_a) b = static_cast<uint8_t>(next_rng(rng) & 0xFFu);
+    for (auto &b : file_b) b = static_cast<uint8_t>(next_rng(rng) & 0xFFu);
+
+    airgap_config_t scfg = airgap::default_config(AIRGAP_PRESET_CONTINUOUS, AIRGAP_BACKEND_SCALAR);
+    scfg.max_transfer_bytes = 32768u;
+    size_t sws_n = 0u;
+    CHECK(airgap_sender_workspace_size(&scfg, file_b.size(), &sws_n) == AIRGAP_OK);
+
+    AlignedBuf ws_clean(sws_n), ws_dirty(sws_n);
+    std::memset(ws_dirty.ptr, 0x80, sws_n);
+
+    const size_t fb_bytes = static_cast<size_t>(AIRGAP_DEFAULT_WIDTH) * AIRGAP_DEFAULT_HEIGHT * 4u;
+    std::vector<uint8_t> fb_clean(fb_bytes), fb_dirty(fb_bytes);
+
+    airgap::SenderView tx_clean, tx_dirty;
+    CHECK(tx_clean.init(scfg, file_a, "a.bin", ws_clean.span()) == AIRGAP_OK);
+    CHECK(tx_dirty.init(scfg, file_a, "a.bin", ws_dirty.span()) == AIRGAP_OK);
+    CHECK(tx_clean.render_frame(0u, AIRGAP_PIXFMT_RGBA8, fb_clean, AIRGAP_DEFAULT_WIDTH * 4u) == AIRGAP_OK);
+    CHECK(tx_dirty.render_frame(0u, AIRGAP_PIXFMT_RGBA8, fb_dirty, AIRGAP_DEFAULT_WIDTH * 4u) == AIRGAP_OK);
+    CHECK(fb_clean == fb_dirty);
+
+    // Advance tx_dirty through several frames so prev_odd_q12 / have_prev are live, then re-init for file_b in-place!
+    CHECK(tx_dirty.render_frame(1u, AIRGAP_PIXFMT_RGBA8, fb_dirty, AIRGAP_DEFAULT_WIDTH * 4u) == AIRGAP_OK);
+    CHECK(tx_dirty.render_frame(2u, AIRGAP_PIXFMT_RGBA8, fb_dirty, AIRGAP_DEFAULT_WIDTH * 4u) == AIRGAP_OK);
+
+    std::memset(ws_clean.ptr, 0x00, sws_n);
+    CHECK(tx_clean.init(scfg, file_b, "b.bin", ws_clean.span()) == AIRGAP_OK);
+    CHECK(tx_dirty.init(scfg, file_b, "b.bin", ws_dirty.span()) == AIRGAP_OK);
+    CHECK(tx_clean.render_frame(0u, AIRGAP_PIXFMT_RGBA8, fb_clean, AIRGAP_DEFAULT_WIDTH * 4u) == AIRGAP_OK);
+    CHECK(tx_dirty.render_frame(0u, AIRGAP_PIXFMT_RGBA8, fb_dirty, AIRGAP_DEFAULT_WIDTH * 4u) == AIRGAP_OK);
+    CHECK(fb_clean == fb_dirty);
+  }
+
+  // 2. B-BUG-P1-08 + #4835: > 512 KiB (540,000 B -> 496 B blocks, large_blk = 1) Continuous transfer
+  //    into a default BALANCED/AUTO receiver with (a) BL anchor occluded (3 anchors) and (b) ALL 4 anchors occluded!
+  {
+    std::vector<uint8_t> big_payload(540000u);
+    for (auto &b : big_payload) b = static_cast<uint8_t>(next_rng(rng) & 0xFFu);
+
+    airgap_config_t scfg = airgap::default_config(AIRGAP_PRESET_CONTINUOUS, AIRGAP_BACKEND_AUTO);
+    scfg.max_transfer_bytes = 1048576u;
+    size_t sws_n = 0u;
+    CHECK(airgap_sender_workspace_size(&scfg, big_payload.size(), &sws_n) == AIRGAP_OK);
+    AlignedBuf sws(sws_n);
+    airgap::SenderView tx;
+    CHECK(tx.init(scfg, big_payload, "big540k.bin", sws.span()) == AIRGAP_OK);
+    airgap_manifest_t sman{};
+    CHECK(tx.manifest(sman) == AIRGAP_OK && sman.block_bytes == 496u);
+
+    airgap_config_t rcfg = airgap::default_config(AIRGAP_PRESET_BALANCED, AIRGAP_BACKEND_AUTO, AIRGAP_GRID_AUTO);
+    rcfg.max_camera_width = 1920u;
+    rcfg.max_camera_height = 1080u;
+    rcfg.max_transfer_bytes = 1048576u;
+    size_t rws_n = 0u;
+    CHECK(airgap_receiver_workspace_size(&rcfg, &rws_n) == AIRGAP_OK);
+    AlignedBuf rws(rws_n);
+    airgap::ReceiverView rx;
+    CHECK(rx.init(rcfg, rws.span()) == AIRGAP_OK);
+
+    std::vector<uint8_t> frame(static_cast<size_t>(AIRGAP_DEFAULT_WIDTH) * AIRGAP_DEFAULT_HEIGHT * 4u);
+    std::vector<uint8_t> cam1080(1920u * 1080u * 4u);
+    for (int occlude_mode = 0; occlude_mode < 2; ++occlude_mode) {
+      CHECK(rx.reset() == AIRGAP_OK);
+      airgap_status_t st = AIRGAP_NEED_MORE;
+      for (uint32_t f = 0u; f < 40u && st != AIRGAP_COMPLETE; ++f) {
+        CHECK(tx.render_frame(512u + f, AIRGAP_PIXFMT_RGBA8, frame, AIRGAP_DEFAULT_WIDTH * 4u) == AIRGAP_OK);
+        if (occlude_mode == 0) {
+          // Occlude ONLY Bottom-Left Caracal anchor (3 anchors TL, TR, BR visible; BL gone!)
+          mask_rect_rgba(frame.data(), AIRGAP_DEFAULT_WIDTH, AIRGAP_DEFAULT_HEIGHT, 12u, 768u, 180u, 180u, 128u);
+        } else {
+          // Occlude ALL 4 corner Caracal anchors (leaving outer 12px Continuous border plateau intact!)
+          mask_rect_rgba(frame.data(), AIRGAP_DEFAULT_WIDTH, AIRGAP_DEFAULT_HEIGHT, 12u,   12u,  180u, 180u, 128u);
+          mask_rect_rgba(frame.data(), AIRGAP_DEFAULT_WIDTH, AIRGAP_DEFAULT_HEIGHT, 1472u, 12u,  180u, 180u, 128u);
+          mask_rect_rgba(frame.data(), AIRGAP_DEFAULT_WIDTH, AIRGAP_DEFAULT_HEIGHT, 1472u, 768u, 180u, 180u, 128u);
+          mask_rect_rgba(frame.data(), AIRGAP_DEFAULT_WIDTH, AIRGAP_DEFAULT_HEIGHT, 12u,   768u, 180u, 180u, 128u);
+        }
+        project_display_into_camera(
+            frame.data(), AIRGAP_DEFAULT_WIDTH, AIRGAP_DEFAULT_HEIGHT,
+            cam1080.data(), 1920u, 1080u,
+            128u, 60u, AIRGAP_DEFAULT_WIDTH, AIRGAP_DEFAULT_HEIGHT, /*rotate90_cw=*/false, nullptr, /*bg_dn=*/16u);
+        airgap_frame_stats_t fst{};
+        st = rx.ingest_frame(
+            AIRGAP_PIXFMT_RGBA8, cam1080.data(),
+            1920u, 1080u, 1920u * 4u, &fst);
+        CHECK(st == AIRGAP_NEED_MORE || st == AIRGAP_COMPLETE);
+        CHECK(fst.detected_preset == AIRGAP_PRESET_CONTINUOUS);
+      }
+      CHECK(st == AIRGAP_COMPLETE);
+      std::vector<uint8_t> out(big_payload.size());
+      size_t out_n = 0u;
+      CHECK(rx.copy_payload(out, out_n) == AIRGAP_OK && out_n == big_payload.size());
+      CHECK(out == big_payload);
+    }
+  }
+
+  // 3. [R4-AIR-P1-06]: Small distant Continuous screen (332x192 = 3.07% of 1920x1080 frame, 0 Caracal anchors!)
+  {
+    std::vector<uint8_t> tiny_payload(512u);
+    for (auto &b : tiny_payload) b = static_cast<uint8_t>(next_rng(rng) & 0xFFu);
+
+    airgap_config_t scfg = airgap::default_config(AIRGAP_PRESET_CONTINUOUS, AIRGAP_BACKEND_AUTO);
+    scfg.flags = AIRGAP_FLAG_CONTINUOUS_FAR;
+    scfg.max_transfer_bytes = 16384u;
+    size_t sws_n = 0u;
+    CHECK(airgap_sender_workspace_size(&scfg, tiny_payload.size(), &sws_n) == AIRGAP_OK);
+    AlignedBuf sws(sws_n);
+    airgap::SenderView tx;
+    CHECK(tx.init(scfg, tiny_payload, "far.bin", sws.span()) == AIRGAP_OK);
+
+    airgap_config_t rcfg = airgap::default_config(AIRGAP_PRESET_BALANCED, AIRGAP_BACKEND_AUTO, AIRGAP_GRID_AUTO);
+    rcfg.max_camera_width = 1920u;
+    rcfg.max_camera_height = 1080u;
+    rcfg.max_transfer_bytes = 16384u;
+    airgap_config_t rcfg_sc = rcfg;
+    rcfg_sc.backend = AIRGAP_BACKEND_SCALAR;
+    size_t rws_n = 0u;
+    CHECK(airgap_receiver_workspace_size(&rcfg, &rws_n) == AIRGAP_OK);
+    AlignedBuf rws(rws_n), rws_sc(rws_n);
+    airgap::ReceiverView rx, rx_sc;
+    CHECK(rx.init(rcfg, rws.span()) == AIRGAP_OK);
+    CHECK(rx_sc.init(rcfg_sc, rws_sc.span()) == AIRGAP_OK);
+
+    std::vector<uint8_t> disp(static_cast<size_t>(AIRGAP_DEFAULT_WIDTH) * AIRGAP_DEFAULT_HEIGHT * 4u);
+    std::vector<uint8_t> cam_far(1920u * 1080u * 4u);
+    airgap_status_t st = AIRGAP_NEED_MORE;
+    for (uint32_t f = 0u; f < 24u && st != AIRGAP_COMPLETE; ++f) {
+      CHECK(tx.render_frame(f * 2u, AIRGAP_PIXFMT_RGBA8, disp, AIRGAP_DEFAULT_WIDTH * 4u) == AIRGAP_OK);
+      // Mask all 4 Caracal tags so ONLY 4-edge 99.7th-percentile border acquisition can find the 332x192 screen!
+      mask_rect_rgba(disp.data(), AIRGAP_DEFAULT_WIDTH, AIRGAP_DEFAULT_HEIGHT, 12u,   12u,  180u, 180u, 128u);
+      mask_rect_rgba(disp.data(), AIRGAP_DEFAULT_WIDTH, AIRGAP_DEFAULT_HEIGHT, 1472u, 12u,  180u, 180u, 128u);
+      mask_rect_rgba(disp.data(), AIRGAP_DEFAULT_WIDTH, AIRGAP_DEFAULT_HEIGHT, 1472u, 768u, 180u, 180u, 128u);
+      mask_rect_rgba(disp.data(), AIRGAP_DEFAULT_WIDTH, AIRGAP_DEFAULT_HEIGHT, 12u,   768u, 180u, 180u, 128u);
+      project_display_into_camera(
+          disp.data(), AIRGAP_DEFAULT_WIDTH, AIRGAP_DEFAULT_HEIGHT,
+          cam_far.data(), 1920u, 1080u,
+          794u, 444u, 332u, 192u, /*rotate90_cw=*/false, nullptr, /*bg_dn=*/16u);
+      airgap_frame_stats_t fst{}, fst_sc{};
+      st = rx.ingest_frame(AIRGAP_PIXFMT_RGBA8, cam_far.data(), 1920u, 1080u, 1920u * 4u, &fst);
+      const airgap_status_t st_sc = rx_sc.ingest_frame(AIRGAP_PIXFMT_RGBA8, cam_far.data(), 1920u, 1080u, 1920u * 4u, &fst_sc);
+      CHECK(st == st_sc && fst.strips_decoded_this_frame == fst_sc.strips_decoded_this_frame);
+      CHECK(st == AIRGAP_NEED_MORE || st == AIRGAP_COMPLETE);
+      CHECK(fst.measured_px_per_cell > 6.0);
+    }
+    CHECK(st == AIRGAP_COMPLETE);
+    std::vector<uint8_t> out(tiny_payload.size());
+    size_t out_n = 0u;
+    CHECK(rx.copy_payload(out, out_n) == AIRGAP_OK && out_n == tiny_payload.size());
+    CHECK(out == tiny_payload);
+  }
+}
+
+static void box_blur_rgba(const uint8_t *src, uint8_t *dst, uint32_t w, uint32_t h, int radius) {
+  std::vector<uint8_t> tmp(static_cast<size_t>(w) * h * 4u, 255u);
+  const int denom = 2 * radius + 1;
+  for (uint32_t y = 0u; y < h; ++y) {
+    for (uint32_t x = 0u; x < w; ++x) {
+      int sr = 0, sg = 0, sb = 0;
+      for (int dx = -radius; dx <= radius; ++dx) {
+        const uint32_t sx = static_cast<uint32_t>(std::clamp<int>(static_cast<int>(x) + dx, 0, static_cast<int>(w) - 1));
+        const uint8_t *p = src + (static_cast<size_t>(y) * w + sx) * 4u;
+        sr += p[0]; sg += p[1]; sb += p[2];
+      }
+      uint8_t *q = tmp.data() + (static_cast<size_t>(y) * w + x) * 4u;
+      q[0] = static_cast<uint8_t>(sr / denom);
+      q[1] = static_cast<uint8_t>(sg / denom);
+      q[2] = static_cast<uint8_t>(sb / denom);
+    }
+  }
+  for (uint32_t y = 0u; y < h; ++y) {
+    for (uint32_t x = 0u; x < w; ++x) {
+      int sr = 0, sg = 0, sb = 0;
+      for (int dy = -radius; dy <= radius; ++dy) {
+        const uint32_t sy = static_cast<uint32_t>(std::clamp<int>(static_cast<int>(y) + dy, 0, static_cast<int>(h) - 1));
+        const uint8_t *p = tmp.data() + (static_cast<size_t>(sy) * w + x) * 4u;
+        sr += p[0]; sg += p[1]; sb += p[2];
+      }
+      uint8_t *q = dst + (static_cast<size_t>(y) * w + x) * 4u;
+      q[0] = static_cast<uint8_t>(sr / denom);
+      q[1] = static_cast<uint8_t>(sg / denom);
+      q[2] = static_cast<uint8_t>(sb / denom);
+      q[3] = 255u;
+    }
+  }
+}
+
+static void test_r3_non_latch_epoch_corrupt_payload_and_wh_monotonic() {
+  uint64_t rng = 0x4E4F4E4C41544348ULL;
+
+  // 1. [R4-AIR-P0-01]: Monotonic airgap_receiver_workspace_size across Wirehair V3 K-regime boundaries
+  //    (K = 512 -> 513, K = 4096 -> 4097) + 512-block transfer under 513-block cap!
+  {
+    const uint64_t probes[] = {
+        1024ULL,
+        512ULL * 112ULL - 64ULL,  513ULL * 112ULL - 64ULL,
+        512ULL * 496ULL - 64ULL,  513ULL * 496ULL - 64ULL,
+        524224ULL,                524288ULL,
+        512ULL * 1576ULL - 64ULL, 513ULL * 1576ULL - 64ULL,
+        512ULL * 3552ULL - 64ULL, 513ULL * 3552ULL - 64ULL,
+        4096ULL * 496ULL - 64ULL, 4097ULL * 496ULL - 64ULL,
+        4096ULL * 1576ULL - 64ULL, 4097ULL * 1576ULL - 64ULL,
+        4096ULL * 3552ULL - 64ULL, 4097ULL * 3552ULL - 64ULL,
+        AIRGAP_MAX_TRANSFER_BYTES,
+    };
+    size_t prev_ws = 0u;
+    uint64_t prev_cap = 0u;
+    for (uint64_t cap : probes) {
+      CHECK(cap >= prev_cap);
+      airgap_config_t rcfg = airgap::default_config(AIRGAP_PRESET_BALANCED, AIRGAP_BACKEND_AUTO);
+      rcfg.max_transfer_bytes = cap;
+      size_t ws = 0u;
+      CHECK(airgap_receiver_workspace_size(&rcfg, &ws) == AIRGAP_OK);
+      CHECK(ws >= prev_ws);
+      prev_ws = ws;
+      prev_cap = cap;
+    }
+
+    // Decode a K=512 (806,848 B payload + 64 B manifest = 512 * 1,576 B) Balanced transfer
+    // inside a receiver configured with max_transfer_bytes = 513 * 1,576 - 64 (K_max = 513)!
+    std::vector<uint8_t> k512_payload(512u * 1576u - AIRGAP_MANIFEST_WIRE_BYTES);
+    for (auto &b : k512_payload) b = static_cast<uint8_t>(next_rng(rng) & 0xFFu);
+    airgap_config_t scfg = airgap::default_config(AIRGAP_PRESET_BALANCED, AIRGAP_BACKEND_AUTO);
+    scfg.max_transfer_bytes = 513u * 1576u;
+    airgap_config_t rcfg = airgap::default_config(AIRGAP_PRESET_BALANCED, AIRGAP_BACKEND_AUTO);
+    rcfg.max_transfer_bytes = 513u * 1576u - AIRGAP_MANIFEST_WIRE_BYTES;
+
+    size_t sws_n = 0u, rws_n = 0u;
+    CHECK(airgap_sender_workspace_size(&scfg, k512_payload.size(), &sws_n) == AIRGAP_OK);
+    CHECK(airgap_receiver_workspace_size(&rcfg, &rws_n) == AIRGAP_OK);
+    AlignedBuf sws(sws_n), rws(rws_n);
+    airgap::SenderView tx;
+    airgap::ReceiverView rx;
+    CHECK(tx.init(scfg, k512_payload, "k512.bin", sws.span()) == AIRGAP_OK);
+    CHECK(rx.init(rcfg, rws.span()) == AIRGAP_OK);
+
+    std::vector<uint8_t> fb(static_cast<size_t>(AIRGAP_DEFAULT_WIDTH) * AIRGAP_DEFAULT_HEIGHT * 4u);
+    airgap_status_t st = AIRGAP_NEED_MORE;
+    for (uint32_t f = 0u; f < 80u && st != AIRGAP_COMPLETE; ++f) {
+      CHECK(tx.render_frame(f, AIRGAP_PIXFMT_RGBA8, fb, AIRGAP_DEFAULT_WIDTH * 4u) == AIRGAP_OK);
+      st = rx.ingest_frame(AIRGAP_PIXFMT_RGBA8, fb.data(), AIRGAP_DEFAULT_WIDTH, AIRGAP_DEFAULT_HEIGHT, AIRGAP_DEFAULT_WIDTH * 4u);
+      CHECK(st == AIRGAP_NEED_MORE || st == AIRGAP_COMPLETE);
+    }
+    CHECK(st == AIRGAP_COMPLETE);
+  }
+
+  // 2. B-BUG-P1-09: False bright Continuous rectangle on frame 0 MUST NOT permanently latch receiver away from Discrete Safe!
+  {
+    airgap_config_t rcfg = airgap::default_config(AIRGAP_PRESET_BALANCED, AIRGAP_BACKEND_AUTO, AIRGAP_GRID_AUTO);
+    rcfg.max_transfer_bytes = 32768u;
+    size_t rws_n = 0u;
+    CHECK(airgap_receiver_workspace_size(&rcfg, &rws_n) == AIRGAP_OK);
+    AlignedBuf rws(rws_n);
+    airgap::ReceiverView rx;
+    CHECK(rx.init(rcfg, rws.span()) == AIRGAP_OK);
+
+    // Construct a synthetic bright white screen rectangle in a dark room (triggers 4-edge trapezoid fallback, 0 Golay)
+    std::vector<uint8_t> fake_rect(static_cast<size_t>(AIRGAP_DEFAULT_WIDTH) * AIRGAP_DEFAULT_HEIGHT * 4u, 12u);
+    for (size_t i = 3u; i < fake_rect.size(); i += 4u) fake_rect[i] = 255u;
+    mask_rect_rgba(fake_rect.data(), AIRGAP_DEFAULT_WIDTH, AIRGAP_DEFAULT_HEIGHT, 200u, 120u, 1264u, 720u, 235u);
+    CHECK(rx.ingest_frame(AIRGAP_PIXFMT_RGBA8, fake_rect.data(),
+                          AIRGAP_DEFAULT_WIDTH, AIRGAP_DEFAULT_HEIGHT, AIRGAP_DEFAULT_WIDTH * 4u) == AIRGAP_NEED_MORE);
+
+    // Now feed genuine Discrete SAFE frames WITHOUT calling rx.reset() -> MUST decode to AIRGAP_COMPLETE!
+    std::vector<uint8_t> safe_msg(1800u, 0x5Au);
+    airgap_config_t scfg = airgap::default_config(AIRGAP_PRESET_SAFE, AIRGAP_BACKEND_AUTO);
+    scfg.max_transfer_bytes = 32768u;
+    size_t sws_n = 0u;
+    CHECK(airgap_sender_workspace_size(&scfg, safe_msg.size(), &sws_n) == AIRGAP_OK);
+    AlignedBuf sws(sws_n);
+    airgap::SenderView tx;
+    CHECK(tx.init(scfg, safe_msg, "safe.bin", sws.span()) == AIRGAP_OK);
+
+    std::vector<uint8_t> fb(fake_rect.size());
+    airgap_status_t st = AIRGAP_NEED_MORE;
+    for (uint32_t f = 0u; f < 16u && st != AIRGAP_COMPLETE; ++f) {
+      CHECK(tx.render_frame(f, AIRGAP_PIXFMT_RGBA8, fb, AIRGAP_DEFAULT_WIDTH * 4u) == AIRGAP_OK);
+      st = rx.ingest_frame(AIRGAP_PIXFMT_RGBA8, fb.data(), AIRGAP_DEFAULT_WIDTH, AIRGAP_DEFAULT_HEIGHT, AIRGAP_DEFAULT_WIDTH * 4u);
+    }
+    CHECK(st == AIRGAP_COMPLETE);
+  }
+
+  // 3. B-BUG-P2-30 (session_epoch isolation) & B-BUG-P2-29 (AIRGAP_ERR_CORRUPT_PAYLOAD reachability)
+  {
+    std::vector<uint8_t> msg1(20000u), msg2(20000u);
+    for (auto &b : msg1) b = static_cast<uint8_t>(next_rng(rng) & 0xFFu);
+    for (auto &b : msg2) b = static_cast<uint8_t>(next_rng(rng) & 0xFFu);
+
+    airgap_config_t c1 = airgap::default_config(AIRGAP_PRESET_BALANCED, AIRGAP_BACKEND_AUTO);
+    c1.max_transfer_bytes = 32768u;
+    c1.session_seed = 0x13572468u;
+    c1.session_epoch = 1u;
+
+    airgap_config_t c2 = c1;
+    c2.session_epoch = 2u; // Different session_epoch, identical seed & length!
+
+    size_t sws_n = 0u, rws_n = 0u;
+    CHECK(airgap_sender_workspace_size(&c1, msg1.size(), &sws_n) == AIRGAP_OK);
+    airgap_config_t rcfg = airgap::default_config(AIRGAP_PRESET_BALANCED, AIRGAP_BACKEND_AUTO);
+    rcfg.max_transfer_bytes = 32768u;
+    CHECK(airgap_receiver_workspace_size(&rcfg, &rws_n) == AIRGAP_OK);
+
+    AlignedBuf sws1(sws_n), sws2(sws_n), rws(rws_n);
+    airgap::SenderView tx1, tx2;
+    airgap::ReceiverView rx;
+    CHECK(tx1.init(c1, msg1, "ep1.bin", sws1.span()) == AIRGAP_OK);
+    CHECK(tx2.init(c2, msg2, "ep2.bin", sws2.span()) == AIRGAP_OK);
+    CHECK(rx.init(rcfg, rws.span()) == AIRGAP_OK);
+
+    std::vector<uint8_t> fb(static_cast<size_t>(AIRGAP_DEFAULT_WIDTH) * AIRGAP_DEFAULT_HEIGHT * 4u);
+    airgap_frame_stats_t st_ep{};
+    // Latch epoch 1 on frame 0
+    CHECK(tx1.render_frame(0u, AIRGAP_PIXFMT_RGBA8, fb, AIRGAP_DEFAULT_WIDTH * 4u) == AIRGAP_OK);
+    CHECK(rx.ingest_frame(AIRGAP_PIXFMT_RGBA8, fb.data(), AIRGAP_DEFAULT_WIDTH, AIRGAP_DEFAULT_HEIGHT, AIRGAP_DEFAULT_WIDTH * 4u, &st_ep) == AIRGAP_NEED_MORE);
+    const uint32_t blks_after_ep1 = st_ep.unique_blocks_collected;
+    CHECK(blks_after_ep1 > 0u);
+
+    // Frame from epoch 2 MUST be rejected without corrupting epoch 1's fountain!
+    CHECK(tx2.render_frame(1u, AIRGAP_PIXFMT_RGBA8, fb, AIRGAP_DEFAULT_WIDTH * 4u) == AIRGAP_OK);
+    CHECK(rx.ingest_frame(AIRGAP_PIXFMT_RGBA8, fb.data(), AIRGAP_DEFAULT_WIDTH, AIRGAP_DEFAULT_HEIGHT, AIRGAP_DEFAULT_WIDTH * 4u, &st_ep) == AIRGAP_NEED_MORE);
+    CHECK(st_ep.unique_blocks_collected == blks_after_ep1);
+
+    // Epoch 1 finishes cleanly!
+    airgap_status_t ep1_st = AIRGAP_NEED_MORE;
+    for (uint32_t f = 1u; f < 5u && ep1_st != AIRGAP_COMPLETE; ++f) {
+      CHECK(tx1.render_frame(f, AIRGAP_PIXFMT_RGBA8, fb, AIRGAP_DEFAULT_WIDTH * 4u) == AIRGAP_OK);
+      ep1_st = rx.ingest_frame(AIRGAP_PIXFMT_RGBA8, fb.data(), AIRGAP_DEFAULT_WIDTH, AIRGAP_DEFAULT_HEIGHT, AIRGAP_DEFAULT_WIDTH * 4u, &st_ep);
+    }
+    CHECK(ep1_st == AIRGAP_COMPLETE);
+
+    // Now force genuine inconsistent fountain equations (same seed AND same epoch=1, different payload) -> AIRGAP_ERR_CORRUPT_PAYLOAD!
+    CHECK(rx.reset() == AIRGAP_OK);
+    c2.session_epoch = 1u;
+    CHECK(tx2.init(c2, msg2, "ep1_bad.bin", sws2.span()) == AIRGAP_OK);
+    CHECK(tx1.render_frame(0u, AIRGAP_PIXFMT_RGBA8, fb, AIRGAP_DEFAULT_WIDTH * 4u) == AIRGAP_OK);
+    CHECK(rx.ingest_frame(AIRGAP_PIXFMT_RGBA8, fb.data(), AIRGAP_DEFAULT_WIDTH, AIRGAP_DEFAULT_HEIGHT, AIRGAP_DEFAULT_WIDTH * 4u) == AIRGAP_NEED_MORE);
+    airgap_status_t bad_st = AIRGAP_NEED_MORE;
+    for (uint32_t f = 1u; f < 8u && bad_st == AIRGAP_NEED_MORE; ++f) {
+      CHECK(tx2.render_frame(f, AIRGAP_PIXFMT_RGBA8, fb, AIRGAP_DEFAULT_WIDTH * 4u) == AIRGAP_OK);
+      bad_st = rx.ingest_frame(AIRGAP_PIXFMT_RGBA8, fb.data(), AIRGAP_DEFAULT_WIDTH, AIRGAP_DEFAULT_HEIGHT, AIRGAP_DEFAULT_WIDTH * 4u);
+    }
+    CHECK(bad_st == AIRGAP_ERR_CORRUPT_PAYLOAD);
+    // Sticky until reset(), cleared by reset()
+    CHECK(rx.ingest_frame(AIRGAP_PIXFMT_RGBA8, fb.data(), AIRGAP_DEFAULT_WIDTH, AIRGAP_DEFAULT_HEIGHT, AIRGAP_DEFAULT_WIDTH * 4u) == AIRGAP_ERR_CORRUPT_PAYLOAD);
+    CHECK(rx.reset() == AIRGAP_OK);
+  }
+
+  // 4. [R4-AIR-P1-05]: Cumulative defocus blur backoff steps recommender all the way DENSE -> MED -> WIDE -> COARSE
+  {
+    std::vector<uint8_t> msg(8192u, 0x33u);
+    airgap_config_t scfg = airgap::default_config(AIRGAP_PRESET_BALANCED, AIRGAP_BACKEND_AUTO, AIRGAP_GRID_DENSE_208X120);
+    scfg.max_transfer_bytes = 32768u;
+    airgap_config_t rcfg = airgap::default_config(AIRGAP_PRESET_BALANCED, AIRGAP_BACKEND_AUTO, AIRGAP_GRID_AUTO);
+    rcfg.max_transfer_bytes = 32768u;
+
+    size_t sws_n = 0u, rws_n = 0u;
+    CHECK(airgap_sender_workspace_size(&scfg, msg.size(), &sws_n) == AIRGAP_OK);
+    CHECK(airgap_receiver_workspace_size(&rcfg, &rws_n) == AIRGAP_OK);
+    AlignedBuf sws(sws_n), rws(rws_n);
+    airgap::SenderView tx;
+    airgap::ReceiverView rx;
+    CHECK(tx.init(scfg, msg, "blur.bin", sws.span()) == AIRGAP_OK);
+    CHECK(rx.init(rcfg, rws.span()) == AIRGAP_OK);
+
+    const size_t nbytes = static_cast<size_t>(AIRGAP_DEFAULT_WIDTH) * AIRGAP_DEFAULT_HEIGHT * 4u;
+    std::vector<uint8_t> sharp(nbytes), blurred(nbytes);
+    CHECK(tx.render_frame(0u, AIRGAP_PIXFMT_RGBA8, sharp, AIRGAP_DEFAULT_WIDTH * 4u) == AIRGAP_OK);
+    // Radius-5 box blur (11x11): 120px Caracal corner anchors still resolve at 1:1 scale, while 8px Walsh cells blur out
+    box_blur_rgba(sharp.data(), blurred.data(), AIRGAP_DEFAULT_WIDTH, AIRGAP_DEFAULT_HEIGHT, 5);
+
+    airgap_frame_stats_t fst{};
+    for (uint32_t k = 0u; k < 7u; ++k) {
+      CHECK(rx.ingest_frame(AIRGAP_PIXFMT_RGBA8, blurred.data(),
+                            AIRGAP_DEFAULT_WIDTH, AIRGAP_DEFAULT_HEIGHT,
+                            AIRGAP_DEFAULT_WIDTH * 4u, &fst) == AIRGAP_NEED_MORE);
+      CHECK(fst.anchors_detected == 4u && fst.strips_decoded_this_frame == 0u);
+    }
+    CHECK(fst.recommended_grid == AIRGAP_GRID_COARSE_69X40);
+    airgap_beacon_state_t bst{};
+    CHECK(rx.feedback(bst) == AIRGAP_OK);
+    CHECK(bst.recommended_grid == AIRGAP_GRID_COARSE_69X40 && bst.recommended_preset == AIRGAP_PRESET_SAFE);
+  }
+}
+
+static void test_r3_session_seed_and_frame_65536_rollover() {
+  uint64_t rng = 0x524F4C4C36353533ULL;
+  std::vector<uint8_t> payload(3600u);
+  for (auto &b : payload) b = static_cast<uint8_t>(next_rng(rng) & 0xFFu);
+
+  // 1. B-BUG-P1-10: session_seed = 0 auto-derives payload-dependent seed, AND custom 0xCAFEBABEu works on blind receiver!
+  for (uint32_t tx_seed : {0u, 0xCAFEBABEu}) {
+    airgap_config_t scfg = airgap::default_config(AIRGAP_PRESET_SAFE, AIRGAP_BACKEND_AUTO);
+    scfg.max_transfer_bytes = 32768u;
+    scfg.session_seed = tx_seed;
+
+    // Default blind receiver (session_seed == 0x50555252u)
+    airgap_config_t rcfg_blind = airgap::default_config(AIRGAP_PRESET_BALANCED, AIRGAP_BACKEND_AUTO);
+    rcfg_blind.max_transfer_bytes = 32768u;
+
+    // Explicitly pinned receiver with wrong seed -> MUST reject!
+    airgap_config_t rcfg_pinned = rcfg_blind;
+    rcfg_pinned.session_seed = 0xDEADBEEFu;
+
+    size_t sws_n = 0u, rws_n = 0u;
+    CHECK(airgap_sender_workspace_size(&scfg, payload.size(), &sws_n) == AIRGAP_OK);
+    CHECK(airgap_receiver_workspace_size(&rcfg_blind, &rws_n) == AIRGAP_OK);
+    AlignedBuf sws(sws_n), rws_blind(rws_n), rws_pin(rws_n);
+    airgap::SenderView tx;
+    airgap::ReceiverView rx_blind, rx_pin;
+    CHECK(tx.init(scfg, payload, "seed.bin", sws.span()) == AIRGAP_OK);
+    CHECK(rx_blind.init(rcfg_blind, rws_blind.span()) == AIRGAP_OK);
+    CHECK(rx_pin.init(rcfg_pinned, rws_pin.span()) == AIRGAP_OK);
+
+    airgap_manifest_t sman{};
+    CHECK(tx.manifest(sman) == AIRGAP_OK);
+    if (tx_seed == 0u) {
+      CHECK(sman.session_seed != 0u && sman.session_seed != 0x50555252u);
+    } else {
+      CHECK(sman.session_seed == tx_seed);
+    }
+
+    std::vector<uint8_t> fb(static_cast<size_t>(AIRGAP_DEFAULT_WIDTH) * AIRGAP_DEFAULT_HEIGHT * 4u);
+    airgap_status_t st = AIRGAP_NEED_MORE;
+    // Start right across the 16-bit rollover boundary (frame_seq = 65535, 65536, 65537, ...)
+    // to verify B-BUG-P1-11 + [R4-AIR-P0-02] simultaneously!
+    for (uint32_t f = 65535u; f < 65550u && st != AIRGAP_COMPLETE; ++f) {
+      CHECK(tx.render_frame(f, AIRGAP_PIXFMT_RGBA8, fb, AIRGAP_DEFAULT_WIDTH * 4u) == AIRGAP_OK);
+      airgap_frame_stats_t fst_b{}, fst_p{};
+      st = rx_blind.ingest_frame(AIRGAP_PIXFMT_RGBA8, fb.data(), AIRGAP_DEFAULT_WIDTH, AIRGAP_DEFAULT_HEIGHT, AIRGAP_DEFAULT_WIDTH * 4u, &fst_b);
+      CHECK(fst_b.strips_vtc_rejected == 0u && fst_b.strips_decoded_this_frame == 2u);
+      CHECK(rx_pin.ingest_frame(AIRGAP_PIXFMT_RGBA8, fb.data(), AIRGAP_DEFAULT_WIDTH, AIRGAP_DEFAULT_HEIGHT, AIRGAP_DEFAULT_WIDTH * 4u, &fst_p) == AIRGAP_NEED_MORE);
+      CHECK(fst_p.unique_blocks_collected == 0u);
+    }
+    CHECK(st == AIRGAP_COMPLETE);
+    std::vector<uint8_t> out(payload.size());
+    size_t out_n = 0u;
+    CHECK(rx_blind.copy_payload(out, out_n) == AIRGAP_OK && out_n == payload.size() && out == payload);
+  }
+
+  // 2. Verify frame_seq = 0 and frame_seq = 65536 carry distinct 24-bit fountain packet IDs
+  //    AND B-BUG-P2-33 high packet_id >= 262,144 deduplication on duplicate Continuous frames!
+  {
+    std::vector<uint8_t> big(96000u, 0x77u);
+    airgap_config_t scfg = airgap::default_config(AIRGAP_PRESET_CONTINUOUS, AIRGAP_BACKEND_AUTO);
+    scfg.max_transfer_bytes = 131072u;
+    airgap_config_t rcfg = airgap::default_config(AIRGAP_PRESET_BALANCED, AIRGAP_BACKEND_AUTO);
+    rcfg.max_transfer_bytes = 131072u;
+
+    size_t sws_n = 0u, rws_n = 0u;
+    CHECK(airgap_sender_workspace_size(&scfg, big.size(), &sws_n) == AIRGAP_OK);
+    CHECK(airgap_receiver_workspace_size(&rcfg, &rws_n) == AIRGAP_OK);
+    AlignedBuf sws(sws_n), rws(rws_n);
+    airgap::SenderView tx;
+    airgap::ReceiverView rx;
+    CHECK(tx.init(scfg, big, "hi_pid.bin", sws.span()) == AIRGAP_OK);
+    CHECK(rx.init(rcfg, rws.span()) == AIRGAP_OK);
+
+    // pair_idx = 300 (frame_seq = 600) -> base_packet_id = 307,200 >= 262,144!
+    std::vector<uint8_t> fb(static_cast<size_t>(AIRGAP_DEFAULT_WIDTH) * AIRGAP_DEFAULT_HEIGHT * 4u);
+    CHECK(tx.render_frame(600u, AIRGAP_PIXFMT_RGBA8, fb, AIRGAP_DEFAULT_WIDTH * 4u) == AIRGAP_OK);
+    airgap_frame_stats_t st1{}, st2{};
+    CHECK(rx.ingest_frame(AIRGAP_PIXFMT_RGBA8, fb.data(), AIRGAP_DEFAULT_WIDTH, AIRGAP_DEFAULT_HEIGHT, AIRGAP_DEFAULT_WIDTH * 4u, &st1) == AIRGAP_NEED_MORE);
+    CHECK(st1.unique_blocks_collected > 0u);
+    // Re-ingesting the identical frame MUST deduplicate every packet_id >= 262,144!
+    CHECK(rx.ingest_frame(AIRGAP_PIXFMT_RGBA8, fb.data(), AIRGAP_DEFAULT_WIDTH, AIRGAP_DEFAULT_HEIGHT, AIRGAP_DEFAULT_WIDTH * 4u, &st2) == AIRGAP_NEED_MORE);
+    CHECK(st2.unique_blocks_collected == st1.unique_blocks_collected);
+  }
+}
+
+static void test_r3_p2_bounds_overlap_glare_and_beacon_freshness() {
+  // 1. B-BUG-P2-28: airgap.hpp Result<size_t>, flag orthogonalization, and inner_wire_bits == 521,472
+  CHECK(AIRGAP_FLAG_CONTINUOUS_FAR == 4u);
+  CHECK((AIRGAP_FLAG_ADAPTIVE_STREAM & AIRGAP_FLAG_CONTINUOUS_FAR) == 0u);
+
+  airgap_preset_info_t pi{};
+  CHECK(airgap_preset_info(AIRGAP_PRESET_CONTINUOUS, &pi) == AIRGAP_OK);
+  CHECK(pi.inner_wire_bits == 521472u);
+
+  airgap_config_t bad_cfg = airgap::default_config();
+  bad_cfg.abi_version = 999u;
+  const auto bad_s_res = airgap::sender_workspace_bytes(bad_cfg, 128u);
+  const auto bad_r_res = airgap::receiver_workspace_bytes(bad_cfg);
+  CHECK(!bad_s_res.ok() && bad_s_res.status == AIRGAP_ERR_ABI_MISMATCH && bad_s_res.value == 0u);
+  CHECK(!bad_r_res.ok() && bad_r_res.status == AIRGAP_ERR_ABI_MISMATCH && bad_r_res.value == 0u);
+
+  const airgap_config_t ok_cfg = airgap::default_config(AIRGAP_PRESET_SAFE);
+  const auto ok_s_res = airgap::sender_workspace_bytes(ok_cfg, 128u);
+  const auto ok_r_res = airgap::receiver_workspace_bytes(ok_cfg);
+  CHECK(ok_s_res.ok() && ok_s_res.value > 0u);
+  CHECK(ok_r_res.ok() && ok_r_res.value > 0u);
+
+  // 2. P2-49: airgap_mrc_accumulate_i16 partial buffer overlap rejection
+  {
+    int16_t buf[32] = {};
+    uint8_t mask[4] = {};
+    CHECK(airgap_mrc_accumulate_i16(AIRGAP_BACKEND_SCALAR, buf, buf + 1, mask, 16u) == AIRGAP_ERR_INVALID_ARG);
+    CHECK(airgap_mrc_accumulate_i16(AIRGAP_BACKEND_SCALAR, buf + 1, buf, mask, 16u) == AIRGAP_ERR_INVALID_ARG);
+    CHECK(airgap_mrc_accumulate_i16(AIRGAP_BACKEND_SCALAR, buf, buf + 16, reinterpret_cast<const uint8_t *>(buf), 16u) ==
+          AIRGAP_ERR_INVALID_ARG);
+    CHECK(airgap_mrc_accumulate_i16(AIRGAP_BACKEND_SCALAR, buf, buf + 16, mask, 16u) == AIRGAP_OK);
+  }
+
+  // 3. P2-50 & B-BUG-P1-27: workspace aliasing rejection + PTRDIFF_MAX / SIZE_MAX stride overflow rejection
+  {
+    airgap_config_t scfg = airgap::default_config(AIRGAP_PRESET_SAFE, AIRGAP_BACKEND_SCALAR);
+    scfg.flags = AIRGAP_FLAG_ENABLE_BEACON_RX;
+    scfg.max_camera_width = 640u;
+    scfg.max_camera_height = 360u;
+    scfg.max_transfer_bytes = 32768u;
+    size_t sws_n = 0u, rws_n = 0u;
+    CHECK(airgap_sender_workspace_size(&scfg, 128u, &sws_n) == AIRGAP_OK);
+    CHECK(airgap_receiver_workspace_size(&scfg, &rws_n) == AIRGAP_OK);
+    AlignedBuf sws(sws_n), rws(rws_n);
+
+    // Payload, cfg, or filename aliasing sender/receiver workspace MUST fail closed with AIRGAP_ERR_INVALID_ARG
+    airgap_sender_t *raw_s = nullptr;
+    CHECK(airgap_sender_init(&scfg, sws.ptr + 64, 128u, "ok.bin", sws.ptr, sws_n, &raw_s) == AIRGAP_ERR_INVALID_ARG);
+    std::memcpy(sws.ptr + 128, "alias.bin", 10u);
+    uint8_t ext_payload[128] = {1, 2, 3};
+    CHECK(airgap_sender_init(&scfg, ext_payload, 128u, reinterpret_cast<const char *>(sws.ptr + 128),
+                             sws.ptr, sws_n, &raw_s) == AIRGAP_ERR_INVALID_ARG);
+    std::memcpy(sws.ptr, &scfg, sizeof(scfg));
+    CHECK(airgap_sender_init(reinterpret_cast<const airgap_config_t *>(sws.ptr),
+                             ext_payload, 128u, "ok.bin", sws.ptr, sws_n, &raw_s) == AIRGAP_ERR_INVALID_ARG);
+
+    airgap_receiver_t *raw_r = nullptr;
+    std::memcpy(rws.ptr, &scfg, sizeof(scfg));
+    CHECK(airgap_receiver_init(reinterpret_cast<const airgap_config_t *>(rws.ptr),
+                               rws.ptr, rws_n, &raw_r) == AIRGAP_ERR_INVALID_ARG);
+
+    // Valid init, then test huge overflowing stride_bytes > PTRDIFF_MAX across all 4 image entry points
+    CHECK(airgap_sender_init(&scfg, ext_payload, 128u, "ok.bin", sws.ptr, sws_n, &raw_s) == AIRGAP_OK);
+    CHECK(airgap_receiver_init(&scfg, rws.ptr, rws_n, &raw_r) == AIRGAP_OK);
+    uint8_t dummy_px[1024] = {};
+    const size_t huge_stride = static_cast<size_t>(std::numeric_limits<ptrdiff_t>::max()) + 64u;
+    CHECK(airgap_sender_render_frame(raw_s, 0u, AIRGAP_PIXFMT_RGBA8, dummy_px, huge_stride, std::numeric_limits<size_t>::max()) ==
+          AIRGAP_ERR_INVALID_ARG);
+    CHECK(airgap_sender_ingest_beacon(raw_s, AIRGAP_PIXFMT_RGBA8, dummy_px, 640u, 360u, huge_stride, nullptr) ==
+          AIRGAP_ERR_INVALID_ARG);
+    CHECK(airgap_receiver_ingest_frame(raw_r, AIRGAP_PIXFMT_RGBA8, dummy_px, 640u, 360u, huge_stride, nullptr) ==
+          AIRGAP_ERR_INVALID_ARG);
+    airgap_beacon_state_t bst{};
+    bst.recommended_grid = AIRGAP_GRID_WIDE_104X60;
+    bst.recommended_preset = AIRGAP_PRESET_SAFE;
+    CHECK(airgap_beacon_render(&bst, AIRGAP_PIXFMT_RGBA8, 640u, 360u, dummy_px, huge_stride, std::numeric_limits<size_t>::max()) ==
+          AIRGAP_ERR_INVALID_ARG);
+  }
+
+  // 4. B-BUG-P1-28: Stale frame-0 DONE beacon freshness guard (must NOT complete before emitting >= file_bytes!)
+  {
+    std::vector<uint8_t> payload(4096u, 0xA5u); // Safe Wide emits 992 B/frame -> requires >= 5 frames (4,960 B >= 4,096 B)
+    airgap_config_t scfg = airgap::default_config(AIRGAP_PRESET_SAFE, AIRGAP_BACKEND_AUTO, AIRGAP_GRID_WIDE_104X60);
+    scfg.flags = AIRGAP_FLAG_ADAPTIVE_STREAM;
+    scfg.max_camera_width = 640u;
+    scfg.max_camera_height = 360u;
+    scfg.max_transfer_bytes = 32768u;
+
+    size_t sws_n = 0u;
+    CHECK(airgap_sender_workspace_size(&scfg, payload.size(), &sws_n) == AIRGAP_OK);
+    AlignedBuf sws(sws_n);
+    airgap::SenderView tx;
+    CHECK(tx.init(scfg, payload, "fresh.bin", sws.span()) == AIRGAP_OK);
+    airgap_manifest_t man{};
+    CHECK(tx.manifest(man) == AIRGAP_OK);
+    const uint32_t tag10 = ((static_cast<uint32_t>(man.sha256[0]) << 2u) | (static_cast<uint32_t>(man.sha256[1]) >> 6u)) & 0x3FFu;
+
+    airgap_beacon_state_t stale_done{};
+    stale_done.recommended_grid = AIRGAP_GRID_WIDE_104X60;
+    stale_done.recommended_preset = AIRGAP_PRESET_SAFE;
+    stale_done.rx_locked = 1u;
+    stale_done.ack_done = 1u;
+    stale_done.sha256_tag = tag10;
+    std::vector<uint8_t> bcn(640u * 360u * 4u);
+    CHECK(airgap_beacon_render(&stale_done, AIRGAP_PIXFMT_RGBA8, 640u, 360u, bcn.data(), 640u * 4u, bcn.size()) == AIRGAP_OK);
+
+    // Before rendering any frames (0 B emitted) AND after 1 frame (992 B < 4,096 B), stale DONE beacon MUST NOT stop sender!
+    airgap_sender_feedback_result_t sfb{};
+    CHECK(tx.ingest_beacon(AIRGAP_PIXFMT_RGBA8, bcn.data(), 640u, 360u, 640u * 4u, &sfb) == AIRGAP_OK);
+    CHECK(sfb.beacon_detected == 1u && sfb.transfer_complete == 0u);
+
+    std::vector<uint8_t> disp(static_cast<size_t>(AIRGAP_DEFAULT_WIDTH) * AIRGAP_DEFAULT_HEIGHT * 4u);
+    CHECK(tx.render_frame(0u, AIRGAP_PIXFMT_RGBA8, disp, AIRGAP_DEFAULT_WIDTH * 4u) == AIRGAP_OK);
+    CHECK(tx.ingest_beacon(AIRGAP_PIXFMT_RGBA8, bcn.data(), 640u, 360u, 640u * 4u, &sfb) == AIRGAP_OK);
+    CHECK(sfb.transfer_complete == 0u);
+
+    // Emit frames 1..4 (total 5 * 992 = 4,960 B >= 4,096 B), then DONE beacon completes cleanly!
+    for (uint32_t f = 1u; f <= 4u; ++f) {
+      CHECK(tx.render_frame(f, AIRGAP_PIXFMT_RGBA8, disp, AIRGAP_DEFAULT_WIDTH * 4u) == AIRGAP_OK);
+    }
+    CHECK(tx.ingest_beacon(AIRGAP_PIXFMT_RGBA8, bcn.data(), 640u, 360u, 640u * 4u, &sfb) == AIRGAP_COMPLETE);
+    CHECK(sfb.transfer_complete == 1u);
+  }
+}
+
 } // namespace
 
 int main() {
@@ -640,6 +1508,11 @@ int main() {
   test_zero_alloc_end_to_end_presets();
   test_multi_grid_and_zero_alloc_beacon_handshake();
   test_continuous_dpwtree_cross_isa_and_beacon();
+  test_r3_live_iphone_portrait_coldjoin_30fps_bright_autoexp();
+  test_r3_continuous_dirty_arena_large_payload_and_occluded_anchors();
+  test_r3_non_latch_epoch_corrupt_payload_and_wh_monotonic();
+  test_r3_session_seed_and_frame_65536_rollover();
+  test_r3_p2_bounds_overlap_glare_and_beacon_freshness();
   std::printf("airgap_tests: ALL UNIT, CROSS-ISA, ABI & ZERO-ALLOC GATES PASSED (active=%s)\n",
               airgap_backend_name(airgap_active_backend(AIRGAP_BACKEND_AUTO)));
   return 0;

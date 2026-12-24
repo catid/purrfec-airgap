@@ -6,9 +6,30 @@
 
 #include "airgap_internal.hpp"
 #include <algorithm>
+#include <array>
 
 namespace airgap::internal {
 namespace {
+
+// Compile-time exact (d/255)^2.2 LUT in .rodata (0 .bss!), eliminating runtime std::pow in border scans
+consteval std::array<double, 256> build_gamma22_lut() noexcept {
+  std::array<double, 256> lut{};
+  lut[0] = 0.0;
+  lut[255] = 1.0;
+  for (uint32_t i = 1u; i < 255u; ++i) {
+    const double s = static_cast<double>(i) * (1.0 / 255.0);
+    double r = s;
+    for (int it = 0; it < 24; ++it) {
+      const double r2 = r * r;
+      const double r4 = r2 * r2;
+      r = (4.0 * r + s / r4) * 0.2;
+    }
+    lut[i] = s * s * r;
+  }
+  return lut;
+}
+
+static constexpr std::array<double, 256> kGamma22Lut = build_gamma22_lut();
 
 struct PtCorr {
   double disp_x;
@@ -471,6 +492,8 @@ static bool try_acquire_continuous_screen_quad(
     uint32_t cam_h,
     bool fallback_far_flag,
     bool fallback_ada_flag,
+    bool have_bl_anchor,
+    uint32_t bl_epoch,
     ScreenRegistration *out_reg) noexcept {
   if (cam_w < 160u || cam_h < 120u) return false;
 
@@ -510,7 +533,7 @@ static bool try_acquire_continuous_screen_quad(
   double hi_dn = 220.0;
   for (uint32_t d = 0u; d < 256u; ++d) {
     acc += hist[d];
-    if (acc * 100u >= tot_s * 96u) {
+    if (static_cast<uint64_t>(acc) * 1000ULL >= static_cast<uint64_t>(tot_s) * 997ULL) {
       hi_dn = static_cast<double>(d);
       break;
     }
@@ -534,6 +557,7 @@ static bool try_acquire_continuous_screen_quad(
   }
   if (!(xmax > xmin + 44u && ymax > ymin + 24u)) return false;
 
+  const double hi_lin = kGamma22Lut[static_cast<size_t>(std::clamp(static_cast<int>(hi_dn + 0.5), 0, 255))];
   auto find_edge_1d = [&](bool horiz, int fixed_coord, bool from_end, double *out_pos) noexcept -> bool {
     const int n = horiz ? static_cast<int>(cam_w) : static_cast<int>(cam_h);
     auto get_lin = [&](int idx) noexcept -> double {
@@ -541,8 +565,7 @@ static bool try_acquire_continuous_screen_quad(
       const uint8_t dn = horiz
           ? cam_luma[static_cast<size_t>(fixed_coord) * cam_w + static_cast<size_t>(c)]
           : cam_luma[static_cast<size_t>(c) * cam_w + static_cast<size_t>(fixed_coord)];
-      const double s = static_cast<double>(dn) * (1.0 / 255.0);
-      return std::pow(s, 2.2);
+      return kGamma22Lut[dn];
     };
     auto p = [&](int k) noexcept -> double {
       return get_lin(from_end ? (n - 1 - k) : k);
@@ -552,8 +575,6 @@ static bool try_acquire_continuous_screen_quad(
     if (guard < 2) return false;
     for (int j = 0; j < guard; ++j) b_lin += p(j);
     b_lin /= static_cast<double>(guard);
-
-    const double hi_lin = std::pow(hi_dn * (1.0 / 255.0), 2.2);
     const double step_th = b_lin + 0.34 * std::max(0.15, hi_lin - b_lin);
     int i = guard;
     while (i < (n * 3) / 4 && p(i) < step_th) ++i;
@@ -723,7 +744,9 @@ static bool try_acquire_continuous_screen_quad(
   out_reg->detected_continuous_far = fallback_far_flag;
   out_reg->detected_adaptive_subblocks = fallback_ada_flag;
   out_reg->border_fallback_used = true;
-  out_reg->mode_from_anchor = true;
+  out_reg->mode_from_anchor = have_bl_anchor;
+  out_reg->epoch_from_anchor = have_bl_anchor;
+  out_reg->detected_epoch = bl_epoch;
   out_reg->cam_px_per_disp_px = std::min(0.5 * (w_top + w_bot) / Wd, 0.5 * (h_lft + h_rgt) / Hd);
   out_reg->measured_px_per_cell = out_reg->cam_px_per_disp_px * static_cast<double>(kContinuousSuperPx);
   out_reg->mesh_rows = 0u;
@@ -804,19 +827,24 @@ bool register_camera_frame(
         cfg.grid == AIRGAP_GRID_AUTO) {
       bool fb_far = (cfg.flags & AIRGAP_FLAG_CONTINUOUS_FAR) != 0u;
       bool fb_ada = (cfg.flags & AIRGAP_FLAG_ADAPTIVE_STREAM) != 0u;
+      bool have_bl = false;
+      uint32_t bl_ep = 0u;
       if (matched[3] != nullptr && matched[3]->id >= kContinuousBlBaseId && matched[3]->id <= kContinuousBlMaxId) {
         const uint32_t w6 = static_cast<uint32_t>(matched[3]->id - kContinuousBlBaseId);
         fb_far = (w6 & 0x1u) != 0u;
         fb_ada = ((w6 >> 1u) & 0x1u) != 0u;
+        bl_ep  = (w6 >> 2u) & 0xFu;
+        have_bl = true;
       }
-      if (try_acquire_continuous_screen_quad(cam_luma, cam_w, cam_h, fb_far, fb_ada, out_reg)) {
+      if (try_acquire_continuous_screen_quad(
+              cam_luma, cam_w, cam_h, fb_far, fb_ada, have_bl, bl_ep, out_reg)) {
         return true;
       }
     }
     return false;
   }
 
-  // Decode exact (preset, grid, adaptive_subblocks) from BL anchor ID BEFORE building homography points!
+  // Decode exact (preset, grid, adaptive_subblocks, epoch) from BL anchor ID BEFORE building homography points!
   if (matched[3] != nullptr) {
     if (matched[3]->id >= kContinuousBlBaseId && matched[3]->id <= kContinuousBlMaxId) {
       const uint32_t w6 = static_cast<uint32_t>(matched[3]->id - kContinuousBlBaseId);
@@ -825,6 +853,8 @@ bool register_camera_frame(
       out_reg->detected_grid = AIRGAP_GRID_COARSE_69X40;
       out_reg->detected_continuous_far = (w6 & 0x1u) != 0u;
       out_reg->detected_adaptive_subblocks = ((w6 >> 1u) & 0x1u) != 0u;
+      out_reg->detected_epoch = (w6 >> 2u) & 0xFu;
+      out_reg->epoch_from_anchor = true;
       out_reg->mode_from_anchor = true;
     } else {
       const uint32_t w7 = static_cast<uint32_t>(matched[3]->id - kCornerBlBaseId);
@@ -832,15 +862,67 @@ bool register_camera_frame(
       out_reg->detected_preset = w7 & 0x3u;
       out_reg->detected_grid = ((w7 >> 2u) & 0x3u) + 1u;
       out_reg->detected_adaptive_subblocks = ((w7 >> 4u) & 0x1u) != 0u;
+      out_reg->detected_epoch = (w7 >> 5u) & 0x3u;
+      out_reg->epoch_from_anchor = true;
       out_reg->mode_from_anchor = true;
     }
   } else if (fallback_preset == AIRGAP_PRESET_CONTINUOUS) {
     out_reg->detected_preset = AIRGAP_PRESET_CONTINUOUS;
     out_reg->detected_grid = AIRGAP_GRID_COARSE_69X40;
     out_reg->detected_continuous_far = (cfg.flags & AIRGAP_FLAG_CONTINUOUS_FAR) != 0u;
-  } else if (cfg.grid == AIRGAP_GRID_AUTO && fallback_grid == AIRGAP_GRID_AUTO) {
-    const uint32_t inf_g = infer_grid_from_top_anchors(matched[0], matched[1]);
-    if (inf_g != 0u) out_reg->detected_grid = inf_g;
+  } else {
+    // 3-anchor BL-occluded case: check if the canvas carries the Continuous white-border + 5-knot staircase signature!
+    bool is_cont_sig = false;
+    if (cfg.grid == AIRGAP_GRID_AUTO || cfg.preset == AIRGAP_PRESET_CONTINUOUS) {
+      const double c_lo_t = 0.1 * static_cast<double>(kContinuousAnchorPx) - 0.5;
+      const double c_hi_t = 0.9 * static_cast<double>(kContinuousAnchorPx) - 0.5;
+      const double cdx[4] = {c_lo_t, c_hi_t, c_hi_t, c_lo_t};
+      const double cdy[4] = {c_lo_t, c_lo_t, c_hi_t, c_hi_t};
+      PtCorr tcorrs[12];
+      uint32_t tn = 0u;
+      for (uint32_t a = 0u; a < 3u; ++a) {
+        if (matched[a] == nullptr) continue;
+        for (uint32_t c = 0u; c < 4u; ++c) {
+          tcorrs[tn++] = {
+              static_cast<double>(kContinuousAnchorAx0[a]) + cdx[c],
+              static_cast<double>(kContinuousAnchorAy0[a]) + cdy[c],
+              matched[a]->corners[2u * c],
+              matched[a]->corners[2u * c + 1u],
+          };
+        }
+      }
+      if (tn == 12u) {
+        const double tcx = (static_cast<double>(cam_w) - 1.0) * 0.5;
+        const double tcy = (static_cast<double>(cam_h) - 1.0) * 0.5;
+        const double tf  = 0.5 * std::hypot(static_cast<double>(cam_w), static_cast<double>(cam_h));
+        double tH[9] = {};
+        if (eval_k1_model(tcorrs, 12u, 0.0, tcx, tcy, tf, tH) < 144.0 * 12.0) {
+          auto sdisp = [&](double dx, double dy) noexcept -> double {
+            double u = 0.0, v = 0.0;
+            project_distorted(tH, 0.0, tcx, tcy, tf, dx, dy, &u, &v);
+            return sample_luma_bilinear(cam_luma, cam_w, cam_h, u, v);
+          };
+          const double wb = 0.25 * (sdisp(832.0, 6.0) + sdisp(832.0, 954.0) +
+                                    sdisp(6.0, 480.0) + sdisp(1658.0, 480.0));
+          const double g0 = sdisp(240.0, 916.0);
+          const double g1 = sdisp(332.0, 916.0);
+          const double g2 = sdisp(424.0, 916.0);
+          const double g3 = sdisp(516.0, 916.0);
+          const double g4 = sdisp(608.0, 916.0);
+          if (wb > g0 + 14.0 && g4 > g0 + 12.0 && g2 > g0 + 3.0 && g4 >= g2 && g3 >= g1) {
+            is_cont_sig = true;
+          }
+        }
+      }
+    }
+    if (is_cont_sig) {
+      out_reg->detected_preset = AIRGAP_PRESET_CONTINUOUS;
+      out_reg->detected_grid = AIRGAP_GRID_COARSE_69X40;
+      out_reg->detected_continuous_far = (cfg.flags & AIRGAP_FLAG_CONTINUOUS_FAR) != 0u;
+    } else if (cfg.grid == AIRGAP_GRID_AUTO && fallback_grid == AIRGAP_GRID_AUTO) {
+      const uint32_t inf_g = infer_grid_from_top_anchors(matched[0], matched[1]);
+      if (inf_g != 0u) out_reg->detected_grid = inf_g;
+    }
   }
 
   const bool is_cont = (out_reg->detected_preset == AIRGAP_PRESET_CONTINUOUS);

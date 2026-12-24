@@ -6,6 +6,7 @@
 
 #include "airgap/airgap.hpp"
 
+#include <cctype>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -62,8 +63,12 @@ static bool read_ppm(const std::string &path, uint32_t &w, uint32_t &h, std::vec
   std::string magic;
   uint32_t maxv = 0u;
   if (!(f >> magic >> w >> h >> maxv) || magic != "P6" || maxv != 255u) return false;
-  f.get();
-  rgb.resize(static_cast<size_t>(w) * h * 3u);
+  if (w == 0u || h == 0u || w > 3840u || h > 3840u) return false;
+  int sep = f.get();
+  if (sep == '\r' && f.peek() == '\n') sep = f.get();
+  if (sep == EOF || !std::isspace(static_cast<unsigned char>(sep))) return false;
+  const size_t nbytes = static_cast<size_t>(w) * static_cast<size_t>(h) * 3u;
+  rgb.resize(nbytes);
   f.read(reinterpret_cast<char *>(rgb.data()), static_cast<std::streamsize>(rgb.size()));
   return f.gcount() == static_cast<std::streamsize>(rgb.size());
 }
@@ -115,14 +120,14 @@ static int run_bench() {
     cfg.max_transfer_bytes = 524288u;
 
     size_t sws_n = 0u, rws_n = 0u;
-    airgap_sender_workspace_size(&cfg, payload.size(), &sws_n);
-    airgap_receiver_workspace_size(&cfg, &rws_n);
+    if (airgap_sender_workspace_size(&cfg, payload.size(), &sws_n) != AIRGAP_OK) return 1;
+    if (airgap_receiver_workspace_size(&cfg, &rws_n) != AIRGAP_OK) return 1;
     AlignedBuf sws(sws_n), rws(rws_n);
 
     airgap::SenderView sender;
     airgap::ReceiverView receiver;
-    sender.init(cfg, payload, "bench.bin", sws.span());
-    receiver.init(cfg, rws.span());
+    if (sender.init(cfg, payload, "bench.bin", sws.span()) != AIRGAP_OK) return 1;
+    if (receiver.init(cfg, rws.span()) != AIRGAP_OK) return 1;
 
     std::vector<uint8_t> frame(static_cast<size_t>(AIRGAP_DEFAULT_WIDTH) * AIRGAP_DEFAULT_HEIGHT * 4u);
     const uint32_t n_render = 24u;
@@ -136,22 +141,39 @@ static int run_bench() {
     airgap_manifest_t man{};
     if (sender.manifest(man) != AIRGAP_OK) return 1;
     airgap_preset_info_t pinfo{};
-    airgap_preset_info(presets[i], &pinfo);
+    if (airgap_preset_info(presets[i], &pinfo) != AIRGAP_OK) return 1;
     const uint32_t max_frames = (man.total_blocks + pinfo.strip_count - 1u) / pinfo.strip_count + 32u;
     uint32_t rx_frames = 0u;
-    const auto t2 = std::chrono::steady_clock::now();
+    bool completed = false;
+    double rx_sum_ms = 0.0;
     for (uint32_t f = 0u; f < max_frames; ++f) {
       if (sender.render_frame(f, AIRGAP_PIXFMT_RGBA8, frame, AIRGAP_DEFAULT_WIDTH * 4u) != AIRGAP_OK) return 1;
       ++rx_frames;
-      if (receiver.ingest_frame(AIRGAP_PIXFMT_RGBA8, frame.data(),
-                                AIRGAP_DEFAULT_WIDTH, AIRGAP_DEFAULT_HEIGHT,
-                                AIRGAP_DEFAULT_WIDTH * 4u) == AIRGAP_COMPLETE) {
+      const auto r0 = std::chrono::steady_clock::now();
+      const airgap_status_t st = receiver.ingest_frame(
+          AIRGAP_PIXFMT_RGBA8, frame.data(),
+          AIRGAP_DEFAULT_WIDTH, AIRGAP_DEFAULT_HEIGHT,
+          AIRGAP_DEFAULT_WIDTH * 4u);
+      const auto r1 = std::chrono::steady_clock::now();
+      rx_sum_ms += std::chrono::duration<double, std::milli>(r1 - r0).count();
+      if (st == AIRGAP_COMPLETE) {
+        completed = true;
         break;
       }
+      if (st < 0) return 1;
     }
-    const auto t3 = std::chrono::steady_clock::now();
-    const double total_ms = std::chrono::duration<double, std::milli>(t3 - t2).count();
-    const double rx_ms = std::max(0.01, (total_ms / rx_frames) - tx_ms);
+    if (!completed) {
+      std::fprintf(stderr, "Benchmark failed to complete preset %s\n", pnames[i]);
+      return 1;
+    }
+    std::vector<uint8_t> recovered(payload.size());
+    size_t out_n = 0u;
+    if (receiver.copy_payload(recovered, out_n) != AIRGAP_OK ||
+        out_n != payload.size() ||
+        std::memcmp(recovered.data(), payload.data(), out_n) != 0) {
+      return 1;
+    }
+    const double rx_ms = std::max(0.01, rx_sum_ms / rx_frames);
     std::printf("  %-26s: render=%5.2f ms (%6.1f FPS), ingest=%5.2f ms (%6.1f FPS), completed 256 KiB in %u frames\n",
                 pnames[i], tx_ms, 1000.0 / tx_ms, rx_ms, 1000.0 / rx_ms, rx_frames);
   }
@@ -193,7 +215,7 @@ int main(int argc, char **argv) {
     std::vector<uint8_t> data((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
     airgap_config_t cfg = airgap::default_config(preset, AIRGAP_BACKEND_AUTO, grid);
     cfg.flags = flags;
-    cfg.max_transfer_bytes = std::max<uint64_t>(1048576ULL, data.size() + 4096ULL);
+    cfg.max_transfer_bytes = std::min<uint64_t>(AIRGAP_MAX_TRANSFER_BYTES, std::max<uint64_t>(1048576ULL, data.size()));
 
     size_t sws_n = 0u;
     if (airgap_sender_workspace_size(&cfg, data.size(), &sws_n) != AIRGAP_OK) return 1;
@@ -247,7 +269,7 @@ int main(int argc, char **argv) {
 
     airgap_config_t cfg = airgap::default_config(AIRGAP_PRESET_BALANCED, AIRGAP_BACKEND_AUTO);
     cfg.max_camera_width = 3840u;
-    cfg.max_camera_height = 2160u;
+    cfg.max_camera_height = 3840u;
     cfg.max_transfer_bytes = AIRGAP_MAX_TRANSFER_BYTES;
 
     size_t rws_n = 0u;
@@ -262,19 +284,32 @@ int main(int argc, char **argv) {
       uint32_t w = 0u, h = 0u;
       if (!read_ppm(fp, w, h, rgb)) continue;
       st = receiver.ingest_frame(AIRGAP_PIXFMT_RGB8, rgb.data(), w, h, static_cast<size_t>(w) * 3u);
-      if (st == AIRGAP_COMPLETE) break;
+      if (st == AIRGAP_COMPLETE || st < 0) break;
     }
     if (st != AIRGAP_COMPLETE) {
-      std::fprintf(stderr, "Transfer incomplete after %zu frames\n", files.size());
-      return 2;
+      std::fprintf(stderr, "Transfer failed/incomplete after %zu frames (%s)\n",
+                  files.size(), airgap_status_string(st));
+      return (st == AIRGAP_ERR_CORRUPT_PAYLOAD) ? 3 : 2;
     }
     airgap_manifest_t man{};
     if (receiver.manifest(man) != AIRGAP_OK) return 1;
     std::vector<uint8_t> out(static_cast<size_t>(man.file_bytes));
     size_t out_n = 0u;
     if (receiver.copy_payload(out, out_n) != AIRGAP_OK) return 1;
-    std::ofstream ofs(out_path, std::ios::binary);
-    ofs.write(reinterpret_cast<const char *>(out.data()), static_cast<std::streamsize>(out_n));
+    std::ofstream ofs(out_path, std::ios::binary | std::ios::trunc);
+    if (!ofs.is_open()) {
+      std::fprintf(stderr, "Failed to open output file '%s' for writing\n", out_path.c_str());
+      return 1;
+    }
+    if (out_n > 0u) {
+      ofs.write(reinterpret_cast<const char *>(out.data()), static_cast<std::streamsize>(out_n));
+    }
+    ofs.flush();
+    ofs.close();
+    if (!ofs) {
+      std::fprintf(stderr, "Failed to write/flush %zu bytes to '%s'\n", out_n, out_path.c_str());
+      return 1;
+    }
     std::printf("Recovered '%s' (%zu B, SHA-256 verified) -> %s\n",
                 man.filename, out_n, out_path.c_str());
     return 0;

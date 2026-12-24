@@ -32,8 +32,8 @@ target_link_libraries(my_app PRIVATE airgap::airgap)
 `AIRGAP_PRESET_CONTINUOUS` is the recommended one-way preset whenever working distance, camera resolution, lens focus, display gamma, or LCD panel speed are unknown in advance:
 
 - **Six Simultaneous Spatial Octaves (`64 px` down to `2 px`):** Partitions the `1664 x 960` canvas into `296` active `64 x 64` super-cells (`256` payload + `40` dedicated pilot super-cells, `0.00 dB` pilot amplitude tax on data super-cells), four `180 x 180` `CARACAL_FAR` corner anchors + bright outer acquisition plateaus (for subpixel 4-edge trapezoid fallback at `8x..16x` distance), dual-band (`Top` + `Bottom`) Klein-parity `M17` Golay headers, a `5`-knot static gray staircase (`m = {0.00, 0.25, 0.50, 0.75, 1.00}`), and a `2`-patch temporal step pilot (`0->1->1->0` and `1->0->0->1`).
-- **Automatic Fountain Block Sizing:** Files up to `256 KiB` use `112 B` fine fountain blocks (`1` block per `L0..L3` `LDPC` unit, `14` blocks per `L4` `TPC` unit, `31` blocks per `L5` `RS1B` unit) so even a single coarse octave completes small payloads at `8x..16x` range; larger transfers automatically switch to `496 B` blocks and signal that choice in the Bottom-Left `CARACAL_FAR` anchor (`IDs 256..319`).
-- **Optional Ultra-Far Envelope Flag (`AIRGAP_FLAG_CONTINUOUS_FAR = 2`):** Switches the coarse `L0..L3` split from the default unified additive schedule (`wc = {0.310, 0.150, 0.110, 0.090}`, `3.16 MB/s @ 60 Hz`) to the constant-tube `gamma_c = 0.72` concave profile for dedicated across-the-auditorium links.
+- **Automatic Fountain Block Sizing:** Streams below `512 KiB` (`524,224 B` payload + `64 B` `"AGP1"` manifest = `524,288 B`) use `112 B` fine fountain blocks (`1` block per `L0..L3` `LDPC` unit, `14` blocks per `L4` `TPC` unit, `31` blocks per `L5` `RS1B` unit) so even a single coarse octave completes small payloads at `8x..16x` range; larger transfers automatically switch to `496 B` blocks and signal that choice in both the Bottom-Left `CARACAL_FAR` anchor (`IDs 256..319`) and the dual-band `M17` Golay continuous header.
+- **Optional Ultra-Far Envelope Flag (`AIRGAP_FLAG_CONTINUOUS_FAR = 4`):** Switches the coarse `L0..L3` split from the default unified additive schedule (`wc = {0.310, 0.150, 0.110, 0.090}`, `3.16 MB/s @ 60 Hz`) to the constant-tube `gamma_c = 0.72` concave profile for dedicated across-the-auditorium links.
 
 ### Discrete Multi-Resolution Cell Grids (`Safe`, `Balanced`, `Turbo`)
 
@@ -48,7 +48,7 @@ All four `v1.1` discrete cell grids carry **exact `2,048` data cells + `72` Gola
 
 | Preset Constant | Refreshes `K` | Color Space | Inner `Bobcat` Soft FEC | Unit / Strip Payload | Frame Payload @ `60 Hz` |
 | :--- | :-: | :---: | :--- | ---: | ---: |
-| `AIRGAP_PRESET_CONTINUOUS` (`4`) | `2` | Monochrome `Y` (`64x64` `DPW-Tree`) | `LDPC 1/2` + `TPC 128x128` + `Soft RS(255,223)` | `112 B` (`<= 256 KiB`) / `496 B` | `52,710 B` avg (`3.16 MB/s`) |
+| `AIRGAP_PRESET_CONTINUOUS` (`4`) | `2` | Monochrome `Y` (`64x64` `DPW-Tree`) | `LDPC 1/2` + `TPC 128x128` + `Soft RS(255,223)` | `112 B` (`< 512 KiB`) / `496 B` | `52,710 B` avg (`3.16 MB/s`) |
 | `AIRGAP_PRESET_SAFE` (`0`) | `3` | Monochrome `Y` (`8x8` Walsh) | `BOBCAT_LDPC_C2_1024_2048` (`4` words, rate `1/2`) | `496 B` | `3,968 B` (`Dense`) / `992 B` (`Wide`) |
 | `AIRGAP_PRESET_BALANCED` (`1`) | `2` | `YCoCg-R` (`8x8` Walsh) | `BOBCAT_TPC_128X128_CRC32C` (`1` block, rate `0.78`) | `1,576 B` | `12,608 B` (`Dense`) |
 | `AIRGAP_PRESET_TURBO` (`2`) | `2` | `YCoCg-R` (`8x8` Walsh) | `BOBCAT_CODEC_RS1B` `(255, 223)` `BOBCAT_RS_GMD_CHASE` | `3,552 B` | `28,416 B` (`Dense`) |

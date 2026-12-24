@@ -216,6 +216,7 @@ export declare class AirgapModule {
 }
 
 export declare class AirgapSender {
+  private constructor();
   readonly width: number;
   readonly height: number;
   readonly isDestroyed: boolean;
@@ -227,6 +228,7 @@ export declare class AirgapSender {
 }
 
 export declare class AirgapReceiver {
+  private constructor();
   readonly isDestroyed: boolean;
   reset(): void;
   ingestFrame(pixels: Uint8Array, width: number, height: number, pixfmt?: number, strideBytes?: number): AirgapFrameStats;

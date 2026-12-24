@@ -12,7 +12,7 @@
 2. **Never place a single italic `*` directly touching `` $` `` or `` `$ ``.**
 3. **Display math MUST use flush-left (column-0) fenced ` ```math ` blocks** (never raw `$$ ... $$`, and never indent ` ```math ` inside a list item).
 4. **Never put raw `<` or `>` inside `` $`...`$ `` inline math — always use `\lt` and `\gt`.**
-5. **Keep `math.md` strictly `< 18 KiB`** and synchronize the 4-theorem Lean 4 ledger with `proofs/airgap_bounds/README.md`.
+5. **Keep `math.md` strictly `< 18 KiB`** and synchronize the 11-theorem Lean 4 ledger with `proofs/airgap_bounds/README.md`.
 6. **Run the 3-stage live-GitHub + MathJax v3 verifier across all `.md` files before every push** (`local_errs=0, gfm_errs=0, mathjax_tex_errs=0`).
 
 ## 2. Build, ISA Isolation & Zero-Allocation Discipline

@@ -38,12 +38,24 @@ struct StripScratch {
   uint32_t cached_map_grid;
   uint16_t active_to_mod[kMaxStripActiveCells];
   uint8_t cell_glare[kMaxModCellsPerStrip];
-  alignas(64) int16_t cells_y_q12[kMaxModCellsPerStrip * 64u];
-  alignas(64) int16_t cells_co_q12[kMaxModCellsPerStrip * 64u];
-  alignas(64) int16_t cells_cg_q12[kMaxModCellsPerStrip * 64u];
-  alignas(64) int16_t walsh_y[kMaxModCellsPerStrip * 64u];
-  alignas(64) int16_t walsh_co[kMaxModCellsPerStrip * 64u];
-  alignas(64) int16_t walsh_cg[kMaxModCellsPerStrip * 64u];
+  struct DiscScratch {
+    alignas(64) int16_t cells_y_q12[kMaxModCellsPerStrip * 64u];
+    alignas(64) int16_t cells_co_q12[kMaxModCellsPerStrip * 64u];
+    alignas(64) int16_t cells_cg_q12[kMaxModCellsPerStrip * 64u];
+    alignas(64) int16_t walsh_y[kMaxModCellsPerStrip * 64u];
+    alignas(64) int16_t walsh_co[kMaxModCellsPerStrip * 64u];
+    alignas(64) int16_t walsh_cg[kMaxModCellsPerStrip * 64u];
+  };
+  struct ContFineScratch {
+    alignas(64) float l4_obs[131072];
+    alignas(64) float l4_hb[65536];
+    alignas(64) uint8_t l4_bnd[65536];
+    alignas(64) int16_t l5_llr[524288];
+  };
+  union {
+    DiscScratch disc;
+    ContFineScratch cont_fine;
+  };
 
   alignas(64) int16_t obs_llr[kMaxWireBitsPerStrip];
   alignas(64) uint8_t obs_erasure[kMaxWireBytesPerStrip];
@@ -83,7 +95,10 @@ struct alignas(64) airgap_sender_t {
   uint32_t fountain_block_bytes;
   uint32_t raw_fountain_bytes;
   uint32_t padded_fountain_bytes;
+  uint32_t eff_session_seed;
   uint32_t next_packet_id;
+  uint32_t frames_rendered;
+  uint64_t emitted_payload_bytes;
 
   uint32_t pending_up_grid;
   uint32_t pending_up_preset;
@@ -121,7 +136,10 @@ struct alignas(64) airgap_receiver_t {
   bool fountain_initialized;
   bool continuous_initialized;
   bool transfer_complete;
+  bool corrupt_payload;
   bool active_adaptive_subblocks;
+  bool has_latched_epoch;
+  uint32_t latched_epoch;
   uint32_t active_preset;
   uint32_t active_grid;
   uint32_t session_seed;
@@ -159,6 +177,8 @@ struct alignas(64) airgap_receiver_t {
   airgap::internal::MrcRingSlot *mrc_ring;
   size_t mrc_ring_bytes;
   uint64_t seen_packets_bits[4096];
+  uint32_t recent_hi_cursor;
+  uint32_t recent_hi_pids[4096];
 };
 
 #endif /* PURRFEC_AIRGAP_STATE_HPP */

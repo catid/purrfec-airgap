@@ -25,7 +25,6 @@ option(BUILD_SHARED_LIBS "Build libairgap as a shared library (AIRGAP_1.0)" ON)
 option(AIRGAP_BUILD_TESTS "Build purrfec-airgap unit and optical channel torture tests" ${_airgap_top_level})
 option(AIRGAP_BUILD_TOOLS "Build airgap_cli tool" ${_airgap_top_level})
 option(AIRGAP_WERROR "Treat compiler warnings as errors" ${_airgap_top_level})
-option(AIRGAP_ENABLE_PGO "Enable Profile-Guided Optimization (OFF by default)" OFF)
 option(AIRGAP_ENABLE_WASM_SIMD128 "Enable WebAssembly SIMD128 kernel TU on wasm32" ON)
 option(AIRGAP_ANDROID_16K_PAGES "Align ELF PT_LOAD segments to >= 16 KiB (64 KiB on Linux AArch64)" ON)
 
@@ -85,7 +84,7 @@ else()
   FetchContent_Declare(
     caracal
     GIT_REPOSITORY https://github.com/catid/caracal.git
-    GIT_TAG        main
+    GIT_TAG        54c8233e59bd1102eb702b853396e1ba82e6f7b8
   )
   FetchContent_MakeAvailable(caracal)
 endif()
@@ -99,7 +98,7 @@ else()
   FetchContent_Declare(
     bobcat
     GIT_REPOSITORY https://github.com/catid/bobcat.git
-    GIT_TAG        main
+    GIT_TAG        a8ece3031c85f72fd69353d0109c2e5765e99bb5
   )
   FetchContent_MakeAvailable(bobcat)
 endif()
@@ -113,7 +112,7 @@ else()
   FetchContent_Declare(
     wirehair
     GIT_REPOSITORY https://github.com/catid/wirehair.git
-    GIT_TAG        main
+    GIT_TAG        7ab139673286f90a646cd171a4025dcf769aa59d
   )
   FetchContent_MakeAvailable(wirehair)
 endif()
@@ -220,7 +219,14 @@ target_include_directories(airgap PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
     $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
 )
-target_link_libraries(airgap PRIVATE caracal::caracal bobcat::bobcat wirehair::wirehair)
+if(BUILD_SHARED_LIBS)
+  target_link_libraries(airgap PRIVATE
+      $<BUILD_INTERFACE:caracal::caracal>
+      $<BUILD_INTERFACE:bobcat::bobcat>
+      $<BUILD_INTERFACE:wirehair::wirehair>)
+else()
+  target_link_libraries(airgap PRIVATE caracal::caracal bobcat::bobcat wirehair::wirehair)
+endif()
 if(UNIX AND NOT APPLE AND NOT _airgap_is_wasm)
   target_link_libraries(airgap PRIVATE m)
 endif()
@@ -276,14 +282,18 @@ if(AIRGAP_BUILD_TESTS AND NOT _airgap_is_wasm)
   target_compile_options(airgap_tests PRIVATE ${AIRGAP_WARN_FLAGS} -fno-lto)
   if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT _airgap_has_asan)
     target_compile_definitions(airgap_tests PRIVATE AIRGAP_ENABLE_MALLOC_WRAP=1)
+    if(CMAKE_SIZEOF_VOID_P EQUAL 8)
+      set(_airgap_new_wraps -Wl,--wrap=_Znwm -Wl,--wrap=_Znam)
+    else()
+      set(_airgap_new_wraps -Wl,--wrap=_Znwj -Wl,--wrap=_Znaj)
+    endif()
     target_link_options(airgap_tests PRIVATE
         -Wl,--wrap=malloc
         -Wl,--wrap=calloc
         -Wl,--wrap=realloc
         -Wl,--wrap=aligned_alloc
         -Wl,--wrap=posix_memalign
-        -Wl,--wrap=_Znwm
-        -Wl,--wrap=_Znam)
+        ${_airgap_new_wraps})
   endif()
   if(AIRGAP_PAGE_LINK_OPTS)
     target_link_options(airgap_tests PRIVATE ${AIRGAP_PAGE_LINK_OPTS})
@@ -297,4 +307,46 @@ if(AIRGAP_BUILD_TESTS AND NOT _airgap_is_wasm)
     target_link_options(airgap_channel_sim PRIVATE ${AIRGAP_PAGE_LINK_OPTS})
   endif()
   add_test(NAME airgap_channel_sim COMMAND airgap_channel_sim)
+endif()
+
+if(_airgap_top_level AND NOT _airgap_is_wasm)
+  install(DIRECTORY include/airgap DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}")
+  if(AIRGAP_BUILD_TOOLS)
+    install(TARGETS airgap_cli RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
+  endif()
+
+  configure_file(
+      "${CMAKE_CURRENT_SOURCE_DIR}/cmake/airgap.pc.in"
+      "${CMAKE_CURRENT_BINARY_DIR}/airgap.pc"
+      @ONLY)
+  install(FILES "${CMAKE_CURRENT_BINARY_DIR}/airgap.pc"
+          DESTINATION "${CMAKE_INSTALL_LIBDIR}/pkgconfig")
+
+  if(BUILD_SHARED_LIBS)
+    install(TARGETS airgap
+        EXPORT airgapTargets
+        LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}"
+        ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}"
+        RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
+    install(EXPORT airgapTargets
+        FILE airgapTargets.cmake
+        NAMESPACE airgap::
+        DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/airgap")
+    configure_package_config_file(
+        "${CMAKE_CURRENT_SOURCE_DIR}/cmake/airgapConfig.cmake.in"
+        "${CMAKE_CURRENT_BINARY_DIR}/airgapConfig.cmake"
+        INSTALL_DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/airgap")
+    write_basic_package_version_file(
+        "${CMAKE_CURRENT_BINARY_DIR}/airgapConfigVersion.cmake"
+        VERSION ${PROJECT_VERSION}
+        COMPATIBILITY SameMajorVersion)
+    install(FILES
+        "${CMAKE_CURRENT_BINARY_DIR}/airgapConfig.cmake"
+        "${CMAKE_CURRENT_BINARY_DIR}/airgapConfigVersion.cmake"
+        DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/airgap")
+  else()
+    install(TARGETS airgap
+        ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}"
+        LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}")
+  endif()
 endif()

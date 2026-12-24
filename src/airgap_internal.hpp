@@ -13,6 +13,7 @@
 #include "caracal/caracal.h"
 #include "wirehair/wirehair_v3.h"
 
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -44,7 +45,8 @@ static constexpr uint32_t kMaxWireBitsPerStrip = 32768u;// 2048 cells * 16 bits/
 static constexpr uint32_t kMaxWireBytesPerStrip = 4096u;
 static constexpr uint32_t kMaxInnerDataBytes = 3568u;
 static constexpr int32_t kMidLinearQ12 = 1884;
-static constexpr uint32_t kGlareThresholdDn = 250u;
+static constexpr uint32_t kGlareThresholdDn = 254u;
+static constexpr uint32_t kDefaultSessionSeed = 0x50555252u;
 
 // Beacon CARACAL_FAR ID ranges (strictly disjoint from sender corner anchors {0, 1, 2, 64..191}!)
 static constexpr int32_t kCornerBlBaseId     = 64;
@@ -245,6 +247,15 @@ static constexpr int32_t kPreEmphTurbo6Q10[6] = {560, 820, 820, 1080, 1080, 1320
   return frame_seq & 1u;
 }
 
+[[maybe_unused]] static inline bool spans_overlap(
+    const void *a, size_t a_bytes, const void *b, size_t b_bytes) noexcept {
+  if (a == nullptr || b == nullptr || a_bytes == 0u || b_bytes == 0u) return false;
+  const uintptr_t a0 = reinterpret_cast<uintptr_t>(a);
+  const uintptr_t b0 = reinterpret_cast<uintptr_t>(b);
+  if (a0 <= b0) return (b0 - a0) < a_bytes;
+  return (a0 - b0) < b_bytes;
+}
+
 [[maybe_unused]] static inline uint32_t bytes_per_pixel(uint32_t pixfmt) noexcept {
   switch (pixfmt) {
     case AIRGAP_PIXFMT_RGBA8:
@@ -257,6 +268,28 @@ static constexpr int32_t kPreEmphTurbo6Q10[6] = {560, 820, 820, 1080, 1080, 1320
     default:
       return 0u;
   }
+}
+
+[[maybe_unused]] static inline bool validate_image_extent(
+    uint32_t pixfmt,
+    uint32_t width,
+    uint32_t height,
+    size_t stride_bytes,
+    size_t *out_req_bytes = nullptr) noexcept {
+  if (width == 0u || height == 0u) return false;
+  const size_t bpp = bytes_per_pixel(pixfmt);
+  if (bpp == 0u) return false;
+  if (static_cast<size_t>(width) > SIZE_MAX / bpp) return false;
+  const size_t min_row = static_cast<size_t>(width) * bpp;
+  if (stride_bytes < min_row) return false;
+  const size_t max_off = static_cast<size_t>(PTRDIFF_MAX);
+  if (stride_bytes > max_off || min_row > max_off) return false;
+  const size_t hm1 = static_cast<size_t>(height - 1u);
+  if (hm1 > 0u && stride_bytes > (max_off - min_row) / hm1) return false;
+  if (out_req_bytes != nullptr) {
+    *out_req_bytes = hm1 * stride_bytes + min_row;
+  }
+  return true;
 }
 
 [[maybe_unused]] static inline void write_pixel_any(
@@ -288,6 +321,23 @@ static constexpr int32_t kPreEmphTurbo6Q10[6] = {560, 820, 820, 1080, 1080, 1320
   }
 }
 
+consteval std::array<uint8_t, 256> build_caracal_luma_knee_lut() noexcept {
+  // Caracal erases tag modules with luma >= 246 as specular glare. Map unclipped bright
+  // auto-exposure highlights [216..254] smoothly into [216..244] while keeping hard-clipped
+  // sensor saturation (255 -> 255) above 246 so true specular glare still erases cleanly.
+  std::array<uint8_t, 256> lut{};
+  for (uint32_t i = 0u; i < 256u; ++i) {
+    if (i <= 216u || i == 255u) {
+      lut[i] = static_cast<uint8_t>(i);
+    } else {
+      lut[i] = static_cast<uint8_t>(216u + ((i - 216u) * 28u + 19u) / 38u);
+    }
+  }
+  return lut;
+}
+
+inline constexpr std::array<uint8_t, 256> kCaracalLumaKnee = build_caracal_luma_knee_lut();
+
 [[maybe_unused]] static inline void convert_pixels_to_luma(
     const void *pixels, uint32_t pixfmt, uint32_t w, uint32_t h, size_t stride,
     uint8_t *out_luma) noexcept {
@@ -300,29 +350,34 @@ static constexpr int32_t kPreEmphTurbo6Q10[6] = {560, 820, 820, 1080, 1080, 1320
       case AIRGAP_PIXFMT_RGBA8:
         for (uint32_t x = 0u; x < w; ++x) {
           const uint8_t *p = row + static_cast<size_t>(x) * 4u;
-          dst[x] = static_cast<uint8_t>((static_cast<uint32_t>(p[0]) +
-                                         static_cast<uint32_t>(p[1]) * 2u +
-                                         static_cast<uint32_t>(p[2]) + 2u) >> 2u);
+          const uint32_t lum = (static_cast<uint32_t>(p[0]) +
+                                static_cast<uint32_t>(p[1]) * 2u +
+                                static_cast<uint32_t>(p[2]) + 2u) >> 2u;
+          dst[x] = kCaracalLumaKnee[lum];
         }
         break;
       case AIRGAP_PIXFMT_BGRA8:
         for (uint32_t x = 0u; x < w; ++x) {
           const uint8_t *p = row + static_cast<size_t>(x) * 4u;
-          dst[x] = static_cast<uint8_t>((static_cast<uint32_t>(p[2]) +
-                                         static_cast<uint32_t>(p[1]) * 2u +
-                                         static_cast<uint32_t>(p[0]) + 2u) >> 2u);
+          const uint32_t lum = (static_cast<uint32_t>(p[2]) +
+                                static_cast<uint32_t>(p[1]) * 2u +
+                                static_cast<uint32_t>(p[0]) + 2u) >> 2u;
+          dst[x] = kCaracalLumaKnee[lum];
         }
         break;
       case AIRGAP_PIXFMT_RGB8:
         for (uint32_t x = 0u; x < w; ++x) {
           const uint8_t *p = row + static_cast<size_t>(x) * 3u;
-          dst[x] = static_cast<uint8_t>((static_cast<uint32_t>(p[0]) +
-                                         static_cast<uint32_t>(p[1]) * 2u +
-                                         static_cast<uint32_t>(p[2]) + 2u) >> 2u);
+          const uint32_t lum = (static_cast<uint32_t>(p[0]) +
+                                static_cast<uint32_t>(p[1]) * 2u +
+                                static_cast<uint32_t>(p[2]) + 2u) >> 2u;
+          dst[x] = kCaracalLumaKnee[lum];
         }
         break;
       case AIRGAP_PIXFMT_GRAY8:
-        std::memcpy(dst, row, w);
+        for (uint32_t x = 0u; x < w; ++x) {
+          dst[x] = kCaracalLumaKnee[row[x]];
+        }
         break;
       default:
         break;
@@ -386,7 +441,7 @@ static constexpr int32_t kPreEmphTurbo6Q10[6] = {560, 820, 820, 1080, 1080, 1320
     uint8_t *buf, size_t len, uint32_t packet_id, uint32_t session_seed) noexcept {
   uint64_t st = (static_cast<uint64_t>(session_seed) << 32u) ^
                 static_cast<uint64_t>(packet_id) ^ 0x57484954454E3236ULL;
-  for (size_t off = 4u; off < len; off += 8u) {
+  for (size_t off = 12u; off < len; off += 8u) {
     const uint64_t ks = splitmix64(st);
     st += 0x9E3779B97F4A7C15ULL;
     const size_t rem = (len - off < 8u) ? (len - off) : 8u;
@@ -396,7 +451,28 @@ static constexpr int32_t kPreEmphTurbo6Q10[6] = {560, 820, 820, 1080, 1080, 1320
   }
 }
 
+static constexpr uint32_t kInv997Mod2_20 = 950765u;
+static_assert(((997ULL * kInv997Mod2_20) & ((1ULL << 20u) - 1ULL)) == 1ULL,
+              "kInv997Mod2_20 must be exact modular inverse of 997 mod 2^20");
+
+[[maybe_unused]] static inline void interleave_bits_997_msb(
+    const uint8_t *src, uint8_t *dst, uint32_t total_bits) noexcept {
+  const uint32_t mask = total_bits - 1u;
+  const uint32_t total_bytes = total_bits >> 3u;
+  uint32_t s_idx = 0u;
+  for (uint32_t byte_i = 0u; byte_i < total_bytes; ++byte_i) {
+    uint32_t out_b = 0u;
+    for (uint32_t k = 0u; k < 8u; ++k) {
+      const uint32_t bit = (src[s_idx >> 3u] >> (7u - (s_idx & 7u))) & 1u;
+      out_b = (out_b << 1u) | bit;
+      s_idx = (s_idx + kInv997Mod2_20) & mask;
+    }
+    dst[byte_i] = static_cast<uint8_t>(out_b);
+  }
+}
+
 const uint8_t *srgb_lut_q12() noexcept;
+const int16_t *nominal_srgb_to_centered_q12_lut() noexcept;
 const GridSpec &grid_spec(uint32_t concrete_grid) noexcept;
 const StripCellMap &strip_cell_map(uint32_t concrete_grid) noexcept;
 const int8_t (&walsh_basis_8x8() noexcept)[64][64];
@@ -425,6 +501,8 @@ struct ScreenRegistration {
   bool detected_continuous_far;
   bool border_fallback_used;
   bool mode_from_anchor;
+  bool epoch_from_anchor;
+  uint32_t detected_epoch;
   double radial_k1;
   double cam_cx;
   double cam_cy;

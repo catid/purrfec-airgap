@@ -161,7 +161,8 @@ static bool refresh_sender_anchors(airgap_sender_t *s) noexcept {
   const bool is_cont = (s->active_preset == AIRGAP_PRESET_CONTINUOUS);
   if (is_cont) {
     const bool far_p = (s->cfg.flags & AIRGAP_FLAG_CONTINUOUS_FAR) != 0u;
-    s->mode_word7 = pack_continuous_word6(far_p, s->adaptive_subblocks, s->cfg.session_epoch);
+    const bool large_blk = (s->fountain_block_bytes != kContinuousFineBlockBytes);
+    s->mode_word7 = pack_continuous_word6(far_p, large_blk, s->cfg.session_epoch);
   } else {
     s->mode_word7 = pack_mode_word7(
         s->active_preset, s->active_grid, s->adaptive_subblocks, s->cfg.session_epoch);
@@ -223,13 +224,31 @@ static void render_cell_rgb_delta_q12(
   const uint32_t cpx = sp.cell_px;
 
   if (cpx == 8u) {
+    if (pixfmt == AIRGAP_PIXFMT_RGBA8 || pixfmt == AIRGAP_PIXFMT_BGRA8) {
+      const bool bgra = (pixfmt == AIRGAP_PIXFMT_BGRA8);
+      for (uint32_t dy = 0u; dy < 8u; ++dy) {
+        uint8_t *p = fb_base + static_cast<ptrdiff_t>(py0 + dy) * stride + static_cast<size_t>(px0) * 4u;
+        const uint32_t base_i = dy * 8u;
+        for (uint32_t dx = 0u; dx < 8u; ++dx) {
+          const uint32_t idx = base_i + dx;
+          const uint8_t sr = lut[std::clamp(kMidLinearQ12 + static_cast<int32_t>(dr[idx]), 0, 3960)];
+          const uint8_t sg = lut[std::clamp(kMidLinearQ12 + static_cast<int32_t>(dg[idx]), 0, 3960)];
+          const uint8_t sb = lut[std::clamp(kMidLinearQ12 + static_cast<int32_t>(db[idx]), 0, 3960)];
+          p[dx * 4u + 0u] = bgra ? sb : sr;
+          p[dx * 4u + 1u] = sg;
+          p[dx * 4u + 2u] = bgra ? sr : sb;
+          p[dx * 4u + 3u] = 255u;
+        }
+      }
+      return;
+    }
     for (uint32_t dy = 0u; dy < 8u; ++dy) {
       uint8_t *row_ptr = fb_base + static_cast<ptrdiff_t>(py0 + dy) * stride;
       for (uint32_t dx = 0u; dx < 8u; ++dx) {
         const uint32_t idx = dy * 8u + dx;
-        const int32_t lr = std::clamp(kMidLinearQ12 + static_cast<int32_t>(dr[idx]), 0, 4095);
-        const int32_t lg = std::clamp(kMidLinearQ12 + static_cast<int32_t>(dg[idx]), 0, 4095);
-        const int32_t lb = std::clamp(kMidLinearQ12 + static_cast<int32_t>(db[idx]), 0, 4095);
+        const int32_t lr = std::clamp(kMidLinearQ12 + static_cast<int32_t>(dr[idx]), 0, 3960);
+        const int32_t lg = std::clamp(kMidLinearQ12 + static_cast<int32_t>(dg[idx]), 0, 3960);
+        const int32_t lb = std::clamp(kMidLinearQ12 + static_cast<int32_t>(db[idx]), 0, 3960);
         write_pixel_any(row_ptr, px0 + dx, pixfmt, lut[lr], lut[lg], lut[lb]);
       }
     }
@@ -238,12 +257,33 @@ static void render_cell_rgb_delta_q12(
 
   if (cpx == 16u || cpx == 24u) {
     const uint32_t rep = cpx >> 3u; // 2 or 3 exact integer pixels per Walsh sample
+    if (pixfmt == AIRGAP_PIXFMT_RGBA8 || pixfmt == AIRGAP_PIXFMT_BGRA8) {
+      const bool bgra = (pixfmt == AIRGAP_PIXFMT_BGRA8);
+      for (uint32_t wy = 0u; wy < 8u; ++wy) {
+        uint8_t *row0 = fb_base + static_cast<ptrdiff_t>(py0 + wy * rep) * stride + static_cast<size_t>(px0) * 4u;
+        for (uint32_t wx = 0u; wx < 8u; ++wx) {
+          const uint32_t idx = wy * 8u + wx;
+          const uint8_t sr = lut[std::clamp(kMidLinearQ12 + static_cast<int32_t>(dr[idx]), 0, 3960)];
+          const uint8_t sg = lut[std::clamp(kMidLinearQ12 + static_cast<int32_t>(dg[idx]), 0, 3960)];
+          const uint8_t sb = lut[std::clamp(kMidLinearQ12 + static_cast<int32_t>(db[idx]), 0, 3960)];
+          uint8_t px4[4] = {bgra ? sb : sr, sg, bgra ? sr : sb, 255u};
+          for (uint32_t rx = 0u; rx < rep; ++rx) {
+            std::memcpy(row0 + static_cast<size_t>(wx * rep + rx) * 4u, px4, 4u);
+          }
+        }
+        const size_t cell_row_bytes = static_cast<size_t>(cpx) * 4u;
+        for (uint32_t ry = 1u; ry < rep; ++ry) {
+          std::memcpy(row0 + static_cast<ptrdiff_t>(ry) * stride, row0, cell_row_bytes);
+        }
+      }
+      return;
+    }
     for (uint32_t wy = 0u; wy < 8u; ++wy) {
       for (uint32_t wx = 0u; wx < 8u; ++wx) {
         const uint32_t idx = wy * 8u + wx;
-        const uint8_t sr = lut[std::clamp(kMidLinearQ12 + static_cast<int32_t>(dr[idx]), 0, 4095)];
-        const uint8_t sg = lut[std::clamp(kMidLinearQ12 + static_cast<int32_t>(dg[idx]), 0, 4095)];
-        const uint8_t sb = lut[std::clamp(kMidLinearQ12 + static_cast<int32_t>(db[idx]), 0, 4095)];
+        const uint8_t sr = lut[std::clamp(kMidLinearQ12 + static_cast<int32_t>(dr[idx]), 0, 3960)];
+        const uint8_t sg = lut[std::clamp(kMidLinearQ12 + static_cast<int32_t>(dg[idx]), 0, 3960)];
+        const uint8_t sb = lut[std::clamp(kMidLinearQ12 + static_cast<int32_t>(db[idx]), 0, 3960)];
         for (uint32_t ry = 0u; ry < rep; ++ry) {
           uint8_t *row_ptr = fb_base + static_cast<ptrdiff_t>(py0 + wy * rep + ry) * stride;
           const uint32_t bx = px0 + wx * rep;
@@ -285,9 +325,9 @@ static void render_cell_rgb_delta_q12(
       const int32_t vg = (w00 * dg[i00] + w01 * dg[i01] + w10 * dg[i10] + w11 * dg[i11] + 2) >> 2;
       const int32_t vb = (w00 * db[i00] + w01 * db[i01] + w10 * db[i10] + w11 * db[i11] + 2) >> 2;
 
-      const int32_t lr = std::clamp(kMidLinearQ12 + vr, 0, 4095);
-      const int32_t lg = std::clamp(kMidLinearQ12 + vg, 0, 4095);
-      const int32_t lb = std::clamp(kMidLinearQ12 + vb, 0, 4095);
+      const int32_t lr = std::clamp(kMidLinearQ12 + vr, 0, 3960);
+      const int32_t lg = std::clamp(kMidLinearQ12 + vg, 0, 3960);
+      const int32_t lb = std::clamp(kMidLinearQ12 + vb, 0, 3960);
       write_pixel_any(row_ptr, px0 + px, pixfmt, lut[lr], lut[lg], lut[lb]);
     }
   }
@@ -349,11 +389,11 @@ static bool encode_strip_payload_cells(
   // Write 16-byte strip framing header + outer CRC-32C over full strip_payload_bytes
   write_le32(msg + 0u, base_packet_id);
   write_le32(msg + 4u, s->raw_fountain_bytes);
-  write_le32(msg + 8u, s->cfg.session_seed);
+  write_le32(msg + 8u, s->eff_session_seed);
   uint32_t crc = airgap_crc32c(0u, msg, 12u);
   crc = airgap_crc32c(crc, msg + kStripFrameHdrBytes, pinfo.strip_payload_bytes);
   write_le32(msg + 12u, crc);
-  whiten_strip_bytes(msg, pinfo.inner_data_bytes, base_packet_id, s->cfg.session_seed);
+  whiten_strip_bytes(msg, pinfo.inner_data_bytes, base_packet_id, s->eff_session_seed);
 
   if (preset == AIRGAP_PRESET_SAFE) {
     bobcat_ldpc_hf_params_t lp{};
@@ -368,14 +408,7 @@ static bool encode_strip_payload_cells(
         return false;
       }
     }
-    std::memset(s->strip_interleaved_buf, 0, 1024u);
-    for (uint32_t b = 0u; b < 2048u; ++b) {
-      for (uint32_t cw = 0u; cw < 4u; ++cw) {
-        const uint32_t bit = bit_get_msb(s->strip_cw_buf + cw * 256u, b);
-        const uint32_t wire_b = ((cw * 2048u + b) * 997u) & 8191u;
-        bit_set_msb(s->strip_interleaved_buf, wire_b, bit);
-      }
-    }
+    interleave_bits_997_msb(s->strip_cw_buf, s->strip_interleaved_buf, 8192u);
     return true;
   }
 
@@ -413,12 +446,150 @@ static bool encode_strip_payload_cells(
           {s->strip_cw_buf, 2048u}) != BOBCAT_OK) {
     return false;
   }
-  std::memset(s->strip_interleaved_buf, 0, 2048u);
-  for (uint32_t b = 0u; b < 16384u; ++b) {
-    const uint32_t dst_b = (b * 997u) & 16383u;
-    bit_set_msb(s->strip_interleaved_buf, dst_b, bit_get_msb(s->strip_cw_buf, b));
-  }
+  interleave_bits_997_msb(s->strip_cw_buf, s->strip_interleaved_buf, 16384u);
   return true;
+}
+
+// Compact stack-resident separable 8x8 Walsh delta LUT (5,632 B << 12 KiB stack gate!)
+struct WalshFrameLut {
+  struct BalLut {
+    int16_t y[16][64];
+    int16_t c[4][64];
+  };
+  struct TurLut {
+    int16_t y_hi[8][64];
+    int16_t y_lo[8][64];
+    int16_t c_hi[8][64];
+    int16_t c_lo[4][64];
+  };
+  int16_t safe_y[16][64];
+  union {
+    BalLut bal;
+    TurLut tur;
+  };
+};
+
+static void init_walsh_frame_lut(
+    uint32_t preset, uint32_t sub, double depth_scale, WalshFrameLut *lut) noexcept {
+  const auto &W = walsh_basis_8x8();
+  const int32_t scale_q10 = std::clamp(static_cast<int32_t>(depth_scale * 1024.0 + 0.5), 128, 1280);
+  {
+    const int32_t amp_safe = (312 * scale_q10) >> 10;
+    for (uint32_t sym = 0u; sym < 16u; ++sym) {
+      for (uint32_t px = 0u; px < 64u; ++px) {
+        int32_t dy = 0;
+        for (uint32_t m = 0u; m < 4u; ++m) {
+          const int32_t bsign = ((sym >> (3u - m)) & 1u) ? -1 : +1;
+          const uint8_t widx = kCoreWalshIdx[sub][m];
+          dy += bsign * ((amp_safe * kPreEmphCoreQ10[m]) >> 10) * static_cast<int32_t>(W[widx][px]);
+        }
+        lut->safe_y[sym][px] = static_cast<int16_t>(dy);
+      }
+    }
+  }
+  if (preset == AIRGAP_PRESET_SAFE) return;
+
+  const uint32_t s2 = sub & 1u;
+  if (preset == AIRGAP_PRESET_TURBO) {
+    const int32_t amp_y = (180 * scale_q10) >> 10;
+    const int32_t amp_c = (172 * scale_q10) >> 10;
+    for (uint32_t b3 = 0u; b3 < 8u; ++b3) {
+      for (uint32_t px = 0u; px < 64u; ++px) {
+        int32_t yh = 0, yl = 0, ch = 0;
+        for (uint32_t m = 0u; m < 3u; ++m) {
+          const int32_t sgn = ((b3 >> (2u - m)) & 1u) ? -1 : +1;
+          yh += sgn * ((amp_y * kPreEmphTurbo6Q10[m]) >> 10) * static_cast<int32_t>(W[kTurbo6WalshIdx[s2][m]][px]);
+          yl += sgn * ((amp_y * kPreEmphTurbo6Q10[3u + m]) >> 10) * static_cast<int32_t>(W[kTurbo6WalshIdx[s2][3u + m]][px]);
+          ch += sgn * ((amp_c * kPreEmphTurbo6Q10[m]) >> 10) * static_cast<int32_t>(W[kTurbo6WalshIdx[s2][m]][px]);
+        }
+        lut->tur.y_hi[b3][px] = static_cast<int16_t>(yh);
+        lut->tur.y_lo[b3][px] = static_cast<int16_t>(yl);
+        lut->tur.c_hi[b3][px] = static_cast<int16_t>(ch);
+      }
+    }
+    for (uint32_t b2 = 0u; b2 < 4u; ++b2) {
+      for (uint32_t px = 0u; px < 64u; ++px) {
+        int32_t cl = 0;
+        for (uint32_t m = 0u; m < 2u; ++m) {
+          const int32_t sgn = ((b2 >> (1u - m)) & 1u) ? -1 : +1;
+          cl += sgn * ((amp_c * kPreEmphTurbo6Q10[3u + m]) >> 10) * static_cast<int32_t>(W[kTurbo6WalshIdx[s2][3u + m]][px]);
+        }
+        lut->tur.c_lo[b2][px] = static_cast<int16_t>(cl);
+      }
+    }
+    return;
+  }
+
+  const int32_t amp_y = (262 * scale_q10) >> 10;
+  const int32_t amp_c = (294 * scale_q10) >> 10;
+  for (uint32_t sym4 = 0u; sym4 < 16u; ++sym4) {
+    for (uint32_t px = 0u; px < 64u; ++px) {
+      int32_t dy = 0;
+      for (uint32_t m = 0u; m < 4u; ++m) {
+        const int32_t sy = ((sym4 >> (3u - m)) & 1u) ? -1 : +1;
+        dy += sy * ((amp_y * kPreEmphCoreQ10[m]) >> 10) * static_cast<int32_t>(W[kCoreWalshIdx[s2][m]][px]);
+      }
+      lut->bal.y[sym4][px] = static_cast<int16_t>(dy);
+    }
+  }
+  for (uint32_t sym2 = 0u; sym2 < 4u; ++sym2) {
+    for (uint32_t px = 0u; px < 64u; ++px) {
+      int32_t dc = 0;
+      for (uint32_t m = 0u; m < 2u; ++m) {
+        const int32_t sc = ((sym2 >> (1u - m)) & 1u) ? -1 : +1;
+        dc += sc * ((amp_c * kPreEmphChromaQ10[m]) >> 10) * static_cast<int32_t>(W[kCoreWalshIdx[s2][m]][px]);
+      }
+      lut->bal.c[sym2][px] = static_cast<int16_t>(dc);
+    }
+  }
+}
+
+static inline void eval_walsh_frame_lut(
+    const WalshFrameLut &lut, uint32_t preset, uint32_t symbol_bits,
+    int16_t out_dr[64], int16_t out_dg[64], int16_t out_db[64]) noexcept {
+  if (preset == AIRGAP_PRESET_SAFE) {
+    const int16_t *sy = lut.safe_y[symbol_bits & 0xFu];
+    std::memcpy(out_dr, sy, 64u * sizeof(int16_t));
+    std::memcpy(out_dg, sy, 64u * sizeof(int16_t));
+    std::memcpy(out_db, sy, 64u * sizeof(int16_t));
+    return;
+  }
+  if (preset == AIRGAP_PRESET_TURBO) {
+    const int16_t *yh  = lut.tur.y_hi[(symbol_bits >> 13u) & 0x7u];
+    const int16_t *yl  = lut.tur.y_lo[(symbol_bits >> 10u) & 0x7u];
+    const int16_t *coh = lut.tur.c_hi[(symbol_bits >> 7u)  & 0x7u];
+    const int16_t *col = lut.tur.c_lo[(symbol_bits >> 5u)  & 0x3u];
+    const int16_t *cgh = lut.tur.c_hi[(symbol_bits >> 2u)  & 0x7u];
+    const int16_t *cgl = lut.tur.c_lo[symbol_bits & 0x3u];
+    for (uint32_t px = 0u; px < 64u; ++px) {
+      const int32_t dy  = static_cast<int32_t>(yh[px])  + static_cast<int32_t>(yl[px]);
+      const int32_t dco = static_cast<int32_t>(coh[px]) + static_cast<int32_t>(col[px]);
+      const int32_t dcg = static_cast<int32_t>(cgh[px]) + static_cast<int32_t>(cgl[px]);
+      const int32_t t  = dy - (dcg >> 1);
+      const int32_t dg = dcg + t;
+      const int32_t db = t - (dco >> 1);
+      const int32_t dr = db + dco;
+      out_dr[px] = static_cast<int16_t>(dr);
+      out_dg[px] = static_cast<int16_t>(dg);
+      out_db[px] = static_cast<int16_t>(db);
+    }
+    return;
+  }
+  const int16_t *yv  = lut.bal.y[(symbol_bits >> 4u) & 0xFu];
+  const int16_t *cov = lut.bal.c[(symbol_bits >> 2u) & 0x3u];
+  const int16_t *cgv = lut.bal.c[symbol_bits & 0x3u];
+  for (uint32_t px = 0u; px < 64u; ++px) {
+    const int32_t dy  = yv[px];
+    const int32_t dco = cov[px];
+    const int32_t dcg = cgv[px];
+    const int32_t t  = dy - (dcg >> 1);
+    const int32_t dg = dcg + t;
+    const int32_t db = t - (dco >> 1);
+    const int32_t dr = db + dco;
+    out_dr[px] = static_cast<int16_t>(dr);
+    out_dg[px] = static_cast<int16_t>(dg);
+    out_db[px] = static_cast<int16_t>(db);
+  }
 }
 
 } // namespace
@@ -472,24 +643,61 @@ airgap_status_t airgap_sender_init(
   }
   if (workspace_bytes < L.total_ws) return AIRGAP_ERR_BUFFER_TOO_SMALL;
 
+  size_t fn_copy_len = 0u;
+  if (filename != nullptr) {
+    while (fn_copy_len + 1u < AIRGAP_MAX_FILENAME_BYTES && filename[fn_copy_len] != '\0') {
+      ++fn_copy_len;
+    }
+  }
+  if (airgap::internal::spans_overlap(workspace, workspace_bytes, cfg, sizeof(*cfg)) ||
+      (payload_bytes > 0u &&
+       airgap::internal::spans_overlap(workspace, workspace_bytes, payload, payload_bytes)) ||
+      (filename != nullptr &&
+       airgap::internal::spans_overlap(workspace, workspace_bytes, filename, fn_copy_len + 1u))) {
+    return AIRGAP_ERR_INVALID_ARG;
+  }
+
+  uint8_t payload_digest[32] = {};
+  if (airgap_sha256(payload, payload_bytes, payload_digest) != AIRGAP_OK) {
+    return AIRGAP_ERR_INTERNAL;
+  }
+  const uint32_t eff_seed = (cfg->session_seed != 0u)
+      ? cfg->session_seed
+      : (airgap::internal::read_le32(payload_digest) | 1u);
+
+  const airgap_config_t cfg_snap = *cfg;
+  char fn_snap[AIRGAP_MAX_FILENAME_BYTES] = {};
+  if (fn_copy_len > 0u) {
+    std::memcpy(fn_snap, filename, fn_copy_len);
+  }
+
   auto *base = static_cast<uint8_t *>(workspace);
   auto *s = reinterpret_cast<airgap_sender_t *>(base + L.off_hdr);
   std::memset(s, 0, sizeof(*s));
-  s->cfg = *cfg;
+  s->cfg = cfg_snap;
+  s->eff_session_seed = eff_seed;
   s->active_backend = active;
-  s->active_preset = cfg->preset;
-  s->active_grid = airgap::internal::resolve_concrete_grid(cfg->grid, cfg->preset);
+  s->active_preset = cfg_snap.preset;
+  s->active_grid = airgap::internal::resolve_concrete_grid(cfg_snap.grid, cfg_snap.preset);
   s->adaptive_subblocks = L.adaptive_subblocks;
   s->beacon_rx_enabled = L.beacon_rx;
   s->fountain_block_bytes = L.fountain_block_bytes;
   s->raw_fountain_bytes = L.raw_fbytes;
   s->padded_fountain_bytes = L.padded_fbytes;
   s->wh_desc = L.wh_desc;
+  if (eff_seed != cfg_snap.session_seed) {
+    if (wirehair_v3_descriptor_init(
+            &s->wh_desc, WIREHAIR_V3_PROFILE_DEFAULT, L.padded_fbytes,
+            L.fountain_block_bytes, eff_seed) != WirehairV3_Success) {
+      return AIRGAP_ERR_INTERNAL;
+    }
+  }
   s->bobcat_ws = base + L.off_bws;
   s->bobcat_ws_bytes = L.bobcat_ws_bytes;
   if (L.cont_bytes > 0u) {
     s->cont_scratch = base + L.off_cont;
     s->cont_scratch_bytes = L.cont_bytes;
+    std::memset(s->cont_scratch, 0, L.cont_bytes);
   }
 
   if (L.beacon_rx) {
@@ -503,21 +711,17 @@ airgap_status_t airgap_sender_init(
   s->manifest.file_bytes = payload_bytes;
   s->manifest.total_blocks = L.wh_req.block_count;
   s->manifest.block_bytes = L.fountain_block_bytes;
-  s->manifest.session_seed = cfg->session_seed;
-  s->manifest.preset = cfg->preset;
-  if (airgap_sha256(payload, payload_bytes, s->manifest.sha256) != AIRGAP_OK) {
-    return AIRGAP_ERR_INTERNAL;
-  }
-  if (filename != nullptr) {
-    for (size_t i = 0u; i + 1u < AIRGAP_MAX_FILENAME_BYTES && filename[i] != '\0'; ++i) {
-      s->manifest.filename[i] = filename[i];
-    }
-  }
+  s->manifest.session_seed = eff_seed;
+  s->manifest.preset = cfg_snap.preset;
+  std::memcpy(s->manifest.sha256, payload_digest, 32u);
+  std::memcpy(s->manifest.filename, fn_snap, AIRGAP_MAX_FILENAME_BYTES);
 
   uint8_t *fmsg = base + L.off_msg;
   std::memset(fmsg, 0, L.padded_fbytes);
   fmsg[0] = 'A'; fmsg[1] = 'G'; fmsg[2] = 'P'; fmsg[3] = '1';
-  airgap::internal::write_le32(fmsg + 4u, (1u) | ((cfg->preset & 0xFFu) << 8u));
+  airgap::internal::write_le32(
+      fmsg + 4u,
+      (1u) | ((cfg_snap.preset & 0xFFu) << 8u) | ((cfg_snap.session_epoch & 0xFFu) << 16u));
   airgap::internal::write_le64(fmsg + 8u, payload_bytes);
   std::memcpy(fmsg + 16u, s->manifest.sha256, 32u);
   std::memcpy(fmsg + 48u, s->manifest.filename, 16u);
@@ -568,16 +772,21 @@ airgap_status_t airgap_sender_render_frame(
       sender->magic != airgap::internal::kSenderMagic) {
     return AIRGAP_ERR_INVALID_ARG;
   }
-  const uint32_t bpp = airgap::internal::bytes_per_pixel(pixfmt);
-  if (bpp == 0u) return AIRGAP_ERR_INVALID_ARG;
-  const size_t min_row_bytes = static_cast<size_t>(sender->cfg.canvas_width) * bpp;
-  if (stride_bytes < min_row_bytes) return AIRGAP_ERR_INVALID_ARG;
-  const size_t req_buf = stride_bytes * static_cast<size_t>(sender->cfg.canvas_height - 1u) + min_row_bytes;
+  size_t req_buf = 0u;
+  if (!airgap::internal::validate_image_extent(
+          pixfmt, sender->cfg.canvas_width, sender->cfg.canvas_height, stride_bytes, &req_buf)) {
+    return AIRGAP_ERR_INVALID_ARG;
+  }
   if (buffer_bytes < req_buf) return AIRGAP_ERR_BUFFER_TOO_SMALL;
 
   if (sender->active_preset == AIRGAP_PRESET_CONTINUOUS) {
-    return airgap::internal::render_continuous_frame(
-        sender, frame_seq, pixfmt, pixels_out, stride_bytes);
+    const airgap_status_t cst =
+        airgap::internal::render_continuous_frame(sender, frame_seq, pixfmt, pixels_out, stride_bytes);
+    if (cst == AIRGAP_OK) {
+      sender->frames_rendered++;
+      sender->emitted_payload_bytes += 52710ULL;
+    }
+    return cst;
   }
 
   // Determine frame's (grid, preset, base_packet_id)
@@ -587,7 +796,8 @@ airgap_status_t airgap_sender_render_frame(
 
   if (!sender->adaptive_subblocks && !sender->has_stepped_mode) {
     const auto &gsp0 = airgap::internal::grid_spec(frame_grid);
-    base_packet_id = (frame_seq & 0xFFFFu) * gsp0.strip_count;
+    base_packet_id = static_cast<uint32_t>(
+        (static_cast<uint64_t>(frame_seq) * static_cast<uint64_t>(gsp0.strip_count)) & 0xFFFFFFULL);
     if (base_packet_id + gsp0.strip_count > sender->next_packet_id) {
       sender->next_packet_id = base_packet_id + gsp0.strip_count;
     }
@@ -632,8 +842,10 @@ airgap_status_t airgap_sender_render_frame(
 
   auto *fb = static_cast<uint8_t *>(pixels_out);
   const ptrdiff_t stride = static_cast<ptrdiff_t>(stride_bytes);
-  const uint32_t sub = airgap::internal::active_subspace_for_frame(frame_preset, frame_seq);
+  const uint32_t sub = airgap::internal::active_subspace_for_frame(frame_preset, frame_seq & 0xFFFFu);
   const double depth_scale = sender->cfg.modulation_depth / 0.40;
+  airgap::internal::WalshFrameLut wlut;
+  airgap::internal::init_walsh_frame_lut(frame_preset, sub, depth_scale, &wlut);
 
   // 0. Fill left/right x_margin strips and side/corner bezels with mid-gray before blitting anchors
   if (sp.x_margin > 0u) {
@@ -740,8 +952,8 @@ airgap_status_t airgap_sender_render_frame(
               const uint32_t bi = grp_base + ((m + copy_id) & 3u);
               sym4 = (sym4 << 1u) | airgap::internal::bit_get_msb(hdr_bits72, bi);
             }
-            airgap::internal::synthesize_cell_rgb_delta_q12(
-                AIRGAP_PRESET_SAFE, sub, sym4, depth_scale, dr, dg, db);
+            airgap::internal::eval_walsh_frame_lut(
+                wlut, AIRGAP_PRESET_SAFE, sym4, dr, dg, db);
             airgap::internal::render_cell_rgb_delta_q12(fb, stride, pixfmt, sp, gc, gr, dr, dg, db);
             break;
           }
@@ -750,8 +962,8 @@ airgap_status_t airgap_sender_render_frame(
                 frame_seq & 0xFFFFu, r, slot.role_ord);
             const uint32_t sym = static_cast<uint32_t>(pbits) &
                                  ((1u << pinfo.bits_per_cell) - 1u);
-            airgap::internal::synthesize_cell_rgb_delta_q12(
-                frame_preset, sub, sym, depth_scale, dr, dg, db);
+            airgap::internal::eval_walsh_frame_lut(
+                wlut, frame_preset, sym, dr, dg, db);
             airgap::internal::render_cell_rgb_delta_q12(fb, stride, pixfmt, sp, gc, gr, dr, dg, db);
             break;
           }
@@ -767,8 +979,8 @@ airgap_status_t airgap_sender_render_frame(
               sym = (static_cast<uint32_t>(sender->strip_interleaved_buf[d_ord * 2u]) << 8u) |
                     static_cast<uint32_t>(sender->strip_interleaved_buf[d_ord * 2u + 1u]);
             }
-            airgap::internal::synthesize_cell_rgb_delta_q12(
-                frame_preset, sub, sym, depth_scale, dr, dg, db);
+            airgap::internal::eval_walsh_frame_lut(
+                wlut, frame_preset, sym, dr, dg, db);
             airgap::internal::render_cell_rgb_delta_q12(fb, stride, pixfmt, sp, gc, gr, dr, dg, db);
             break;
           }
@@ -778,6 +990,10 @@ airgap_status_t airgap_sender_render_frame(
       }
     }
   }
+  sender->frames_rendered++;
+  sender->emitted_payload_bytes +=
+      static_cast<uint64_t>(sp.strip_count) * static_cast<uint64_t>(n_sub) *
+      static_cast<uint64_t>(sender->fountain_block_bytes);
   return AIRGAP_OK;
 }
 
@@ -794,11 +1010,10 @@ airgap_status_t airgap_sender_ingest_beacon(
       !sender->beacon_rx_enabled) {
     return AIRGAP_ERR_INVALID_ARG;
   }
-  const uint32_t bpp = airgap::internal::bytes_per_pixel(pixfmt);
-  if (bpp == 0u || width < 160u || height < 96u ||
+  if (width < 160u || height < 96u ||
       width > sender->cfg.max_camera_width ||
       height > sender->cfg.max_camera_height ||
-      stride_bytes < static_cast<size_t>(width) * bpp) {
+      !airgap::internal::validate_image_extent(pixfmt, width, height, stride_bytes)) {
     return AIRGAP_ERR_INVALID_ARG;
   }
 
@@ -838,31 +1053,71 @@ airgap_status_t airgap_sender_ingest_beacon(
     return AIRGAP_NEED_MORE;
   }
 
-  const caracal_detection_t *best_lo = nullptr;
-  const caracal_detection_t *best_hi = nullptr;
+  auto tag_geom = [](const caracal_detection_t &d, double *cx, double *cy,
+                     double *side, double *ux, double *uy) noexcept -> bool {
+    *cx = 0.25 * (d.corners[0] + d.corners[2] + d.corners[4] + d.corners[6]);
+    *cy = 0.25 * (d.corners[1] + d.corners[3] + d.corners[5] + d.corners[7]);
+    const double top_dx = d.corners[2] - d.corners[0];
+    const double top_dy = d.corners[3] - d.corners[1];
+    const double bot_dx = d.corners[4] - d.corners[6];
+    const double bot_dy = d.corners[5] - d.corners[7];
+    const double s_top = std::hypot(top_dx, top_dy);
+    const double s_bot = std::hypot(bot_dx, bot_dy);
+    const double s_lft = std::hypot(d.corners[6] - d.corners[0], d.corners[7] - d.corners[1]);
+    const double s_rgt = std::hypot(d.corners[4] - d.corners[2], d.corners[5] - d.corners[3]);
+    *side = 0.25 * (s_top + s_bot + s_lft + s_rgt);
+    if (!(s_top > 4.0 && *side > 6.0)) return false;
+    *ux = top_dx / s_top;
+    *uy = top_dy / s_top;
+    return true;
+  };
+
+  uint16_t fb16 = 0u;
+  double best_score = -1.0;
   for (int i = 0; i < det_count; ++i) {
-    const auto &d = sender->det_scratch16[i];
-    if (d.mirrored || d.inverted) continue;
-    if (d.id >= airgap::internal::kBeaconLoBaseId &&
-        d.id < airgap::internal::kBeaconLoBaseId + 1024) {
-      if (best_lo == nullptr || d.confidence > best_lo->confidence) best_lo = &d;
-    } else if (d.id >= airgap::internal::kBeaconHiBaseId &&
-               d.id < airgap::internal::kBeaconHiBaseId + 1024) {
-      if (best_hi == nullptr || d.confidence > best_hi->confidence) best_hi = &d;
+    const auto &dlo = sender->det_scratch16[i];
+    if (dlo.mirrored || dlo.inverted) continue;
+    if (dlo.id < airgap::internal::kBeaconLoBaseId ||
+        dlo.id >= airgap::internal::kBeaconLoBaseId + 1024) {
+      continue;
+    }
+    double lx = 0.0, ly = 0.0, lside = 0.0, lux = 0.0, luy = 0.0;
+    if (!tag_geom(dlo, &lx, &ly, &lside, &lux, &luy)) continue;
+    for (int j = 0; j < det_count; ++j) {
+      const auto &dhi = sender->det_scratch16[j];
+      if (dhi.mirrored || dhi.inverted) continue;
+      if (dhi.id < airgap::internal::kBeaconHiBaseId ||
+          dhi.id >= airgap::internal::kBeaconHiBaseId + 1024) {
+        continue;
+      }
+      double hx = 0.0, hy = 0.0, hside = 0.0, hux = 0.0, huy = 0.0;
+      if (!tag_geom(dhi, &hx, &hy, &hside, &hux, &huy)) continue;
+      const double ratio = hside / lside;
+      if (!(ratio >= 0.45 && ratio <= 2.22)) continue;
+      const double avg_side = 0.5 * (lside + hside);
+      const double vx = hx - lx, vy = hy - ly;
+      const double dist = std::hypot(vx, vy);
+      if (!(dist >= 0.75 * avg_side && dist <= 4.50 * avg_side)) continue;
+      const double orient_dot = lux * hux + luy * huy;
+      const double lr_dot = (vx * lux + vy * luy) / dist;
+      if (!(orient_dot >= 0.70 && lr_dot >= 0.60)) continue;
+
+      const uint32_t lo10 = static_cast<uint32_t>(dlo.id - airgap::internal::kBeaconLoBaseId);
+      const uint32_t hi10 = static_cast<uint32_t>(dhi.id - airgap::internal::kBeaconHiBaseId);
+      const uint32_t pkt20 = (hi10 << 10u) | lo10;
+      const uint16_t cand_fb16 = static_cast<uint16_t>(pkt20 & 0xFFFFu);
+      const uint32_t rx_crc4 = (pkt20 >> 16u) & 0xFu;
+      if (airgap::internal::crc4_itu16(cand_fb16) != rx_crc4) continue;
+
+      const double score = static_cast<double>(dlo.confidence) + static_cast<double>(dhi.confidence);
+      if (score > best_score) {
+        best_score = score;
+        fb16 = cand_fb16;
+      }
     }
   }
 
-  if (best_lo == nullptr || best_hi == nullptr) {
-    if (out_result != nullptr) *out_result = res;
-    return AIRGAP_NEED_MORE;
-  }
-
-  const uint32_t lo10 = static_cast<uint32_t>(best_lo->id - airgap::internal::kBeaconLoBaseId);
-  const uint32_t hi10 = static_cast<uint32_t>(best_hi->id - airgap::internal::kBeaconHiBaseId);
-  const uint32_t pkt20 = (hi10 << 10u) | lo10;
-  const uint16_t fb16 = static_cast<uint16_t>(pkt20 & 0xFFFFu);
-  const uint32_t rx_crc4 = (pkt20 >> 16u) & 0xFu;
-  if (airgap::internal::crc4_itu16(fb16) != rx_crc4) {
+  if (best_score < 0.0) {
     if (out_result != nullptr) *out_result = res;
     return AIRGAP_NEED_MORE;
   }
@@ -880,7 +1135,10 @@ airgap_status_t airgap_sender_ingest_beacon(
   res.peer_sha256_tag = peer_tag10;
 
   const uint32_t my_tag10 = airgap::internal::sha256_tag10(sender->manifest.sha256);
-  if (peer_done && peer_tag10 == my_tag10) {
+  const bool can_finish_now =
+      (sender->frames_rendered >= 1u) &&
+      (sender->emitted_payload_bytes >= sender->manifest.file_bytes);
+  if (peer_done && peer_tag10 == my_tag10 && can_finish_now) {
     sender->transfer_complete = true;
     res.transfer_complete = 1u;
     if (out_result != nullptr) *out_result = res;

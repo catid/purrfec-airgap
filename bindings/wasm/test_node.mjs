@@ -402,6 +402,102 @@ async function main() {
     }
   }
 
+  // 5. [R4-AIR-P1-02] WASM-Memory-Backed TypedArray Views Surviving memory.grow() +
+  //    B-BUG-P2-34 32 MiB createSender + AG-P0-01 frameSeq=600 Cold-Join Continuous Parity!
+  {
+    expectThrows(() => modSimd.createSender(new Uint8Array(16), { preset: -1 }), RangeError, "negative preset opt");
+    expectThrows(() => modSimd.createSender(new Uint8Array(16), { sessionSeed: NaN }), RangeError, "NaN sessionSeed opt");
+    expectThrows(() => modSimd.createReceiver({ grid: 1.5 }), RangeError, "non-integer grid opt");
+
+    // Fresh WASM module instance (initial small linear memory) to guarantee memory.grow() detaches caller views!
+    const modFresh = await loadAirgapWasm(simdBytes);
+    const wasmPtr = modFresh.exports.malloc(8192) >>> 0;
+    ensure(wasmPtr !== 0, "malloc(8192) inside fresh WASM memory");
+    let txWasm = null;
+    let txBig = null;
+    let txScal = null;
+    let rxSimd = null;
+    let rxScal = null;
+    try {
+      const jsPayload = new Uint8Array(crypto.randomBytes(6144));
+      new Uint8Array(modFresh.exports.memory.buffer, wasmPtr, 6144).set(jsPayload);
+      const wasmBackedPayload = new Uint8Array(modFresh.exports.memory.buffer, wasmPtr, 6144);
+      const wasmBackedI16 = new Int16Array(modFresh.exports.memory.buffer, wasmPtr + 6144, 64);
+      for (let i = 0; i < 64; i++) wasmBackedI16[i] = (i * 37) - 1000;
+
+      // sha256, crc32c, fwht8x8 on WASM-backed views
+      const hWasmView = modFresh.sha256(wasmBackedPayload);
+      const hJsView = modSimd.sha256(jsPayload);
+      ensure(Buffer.compare(hWasmView, hJsView) === 0, "sha256 WASM-backed view mismatch");
+      ensure(modFresh.crc32c(wasmBackedPayload) === modSimd.crc32c(jsPayload), "crc32c WASM-backed view mismatch");
+      const wRes = modFresh.fwht8x8(wasmBackedI16);
+      ensure(wRes.length === 64, "fwht8x8 WASM-backed view failed");
+
+      // Allocate a 4 MiB WASM-backed payload view inside fresh memory so createSender MUST trigger memory.grow()!
+      const bigPtr = modFresh.exports.malloc(4 * 1024 * 1024) >>> 0;
+      ensure(bigPtr !== 0, "malloc(4 MiB) inside fresh WASM memory");
+      const prevBuf = modFresh.exports.memory.buffer;
+      const bigWasmView = new Uint8Array(prevBuf, bigPtr, 4 * 1024 * 1024);
+      bigWasmView[0] = 0xAA;
+      bigWasmView[4 * 1024 * 1024 - 1] = 0x55;
+      txBig = modFresh.createSender(bigWasmView, { preset: AirgapPreset.TURBO, filename: "big4m.bin" });
+      ensure(modFresh.exports.memory.buffer !== prevBuf && bigWasmView.byteLength === 0,
+             "Expected createSender(4 MiB WASM view) to trigger memory.grow() and detach bigWasmView");
+      ensure(txBig.manifest().fileBytes === 4 * 1024 * 1024, "4 MiB detached-view manifest mismatch");
+      txBig.destroy();
+      txBig = null;
+      modFresh.exports.free(bigPtr);
+
+      const freshWasmPayload = new Uint8Array(modFresh.exports.memory.buffer, wasmPtr, 6144);
+      txWasm = modFresh.createSender(freshWasmPayload, {
+        preset: AirgapPreset.CONTINUOUS,
+        maxTransferBytes: 131072,
+        filename: "grow.bin",
+      });
+      txScal = modScal.createSender(jsPayload, {
+        preset: AirgapPreset.CONTINUOUS,
+        maxTransferBytes: 131072,
+        filename: "grow.bin",
+      });
+      ensure(txWasm.manifest().sha256Hex === txScal.manifest().sha256Hex, "WASM-backed createSender manifest SHA-256 mismatch after memory.grow()!");
+
+      // Cold-join starting at frameSeq = 600 (> 8.53 s AG-P0-01 pilot boundary!)
+      rxSimd = modSimd.createReceiver({ preset: AirgapPreset.BALANCED, grid: AirgapGrid.AUTO, maxTransferBytes: 131072 });
+      rxScal = modScal.createReceiver({ preset: AirgapPreset.BALANCED, grid: AirgapGrid.AUTO, maxTransferBytes: 131072 });
+      let doneS = false;
+      let doneC = false;
+      for (let f = 600; f < 616 && (!doneS || !doneC); f++) {
+        txWasm.renderFrame(f, fbSimd, AirgapPixelFormat.RGBA8);
+        txScal.renderFrame(f, fbScal, AirgapPixelFormat.RGBA8);
+        ensure(Buffer.compare(fbSimd, fbScal) === 0, `Cold-join frame ${f} SIMD128 != Scalar`);
+        const stS = rxSimd.ingestFrame(fbSimd, AIRGAP_DEFAULT_WIDTH, AIRGAP_DEFAULT_HEIGHT);
+        const stC = rxScal.ingestFrame(fbScal, AIRGAP_DEFAULT_WIDTH, AIRGAP_DEFAULT_HEIGHT);
+        if (stS.status === AirgapStatus.COMPLETE) doneS = true;
+        if (stC.status === AirgapStatus.COMPLETE) doneC = true;
+      }
+      ensure(doneS && doneC, "Cold-join at frameSeq=600 failed to complete");
+      ensure(Buffer.compare(rxSimd.copyPayload(), jsPayload) === 0, "Cold-join payload mismatch");
+    } finally {
+      if (txWasm) txWasm.destroy();
+      if (txScal) txScal.destroy();
+      if (rxSimd) rxSimd.destroy();
+      if (rxScal) rxScal.destroy();
+      modFresh.exports.free(wasmPtr);
+    }
+
+    // B-BUG-P2-34: Full 32 MiB (33,554,432 B) createSender without default maxTransferBytes + 4096 overflow!
+    const full32M = new Uint8Array(33554432);
+    full32M[0] = 0x42;
+    full32M[33554431] = 0x99;
+    const s32 = modSimd.createSender(full32M, { preset: AirgapPreset.TURBO, filename: "32mib.bin" });
+    try {
+      ensure(s32.manifest().fileBytes === 33554432, "32 MiB manifest fileBytes mismatch");
+    } finally {
+      s32.destroy();
+    }
+    console.log("  WASM Detached-Buffer Growth Safety, 32 MiB Boundary & frameSeq=600 Cold-Join: PASS");
+  }
+
   console.log("test_node.mjs: ALL WASM SIMD128 == SCALAR & HOSTILE CONTRACT GATES PASSED");
 }
 

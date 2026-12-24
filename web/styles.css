@@ -210,6 +210,28 @@ canvas, video {
   background: linear-gradient(90deg, var(--accent), var(--ok));
 }
 
+.sr-video {
+  position: fixed;
+  top: 0;
+  left: 0;
+  width: 1px;
+  height: 1px;
+  opacity: 0.001;
+  pointer-events: none;
+  overflow: hidden;
+  z-index: -1;
+}
+
+#txCanvas:fullscreen,
+#txCanvas:-webkit-full-screen {
+  width: 100vw;
+  height: 100vh;
+  max-width: none;
+  max-height: 100vh;
+  object-fit: contain;
+  background: #000;
+}
+
 .hidden {
   display: none !important;
 }

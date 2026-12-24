@@ -5,6 +5,7 @@
  */
 
 #include "airgap_kernels.hpp"
+#include "airgap_dpw_common.hpp"
 
 #if defined(AIRGAP_HAS_AVX2)
 #include <immintrin.h>
@@ -245,39 +246,11 @@ static void mrc_accum_avx2(
   od = _mm_unpackhi_epi64(p0, p1);
 }
 
-static void dpw_reduce_small_avx2(
-    const int16_t *src, int16_t *nxt, int16_t *dst_modes, size_t N) noexcept {
-  const size_t M = N >> 1u;
-  const size_t sq = M * M;
-  int16_t *out_x  = dst_modes;
-  int16_t *out_xy = dst_modes + sq;
-  int16_t *out_y  = dst_modes + 2u * sq;
-  for (size_t my = 0u; my < M; ++my) {
-    const int16_t *r0 = src + (2u * my) * N;
-    const int16_t *r1 = src + (2u * my + 1u) * N;
-    for (size_t mx = 0u; mx < M; ++mx) {
-      const int16_t d00 = r0[2u * mx], d10 = r0[2u * mx + 1u];
-      const int16_t d01 = r1[2u * mx], d11 = r1[2u * mx + 1u];
-      const int16_t dx0 = static_cast<int16_t>(d00 - d10);
-      const int16_t dx1 = static_cast<int16_t>(d01 - d11);
-      const int16_t sx0 = static_cast<int16_t>(d00 + d10);
-      const int16_t sx1 = static_cast<int16_t>(d01 + d11);
-      const size_t oidx = my * M + mx;
-      nxt[oidx]    = static_cast<int16_t>(static_cast<int16_t>(sx0 + sx1) >> 2);
-      out_x[oidx]  = static_cast<int16_t>(dx0 + dx1);
-      out_xy[oidx] = static_cast<int16_t>(dx0 - dx1);
-      out_y[oidx]  = static_cast<int16_t>(sx0 - sx1);
-    }
-  }
-}
 
 static void dpw_tree64_avx2(const int16_t in_q12[4096], int16_t out_modes[4096]) noexcept {
   alignas(32) int16_t l1[32 * 32];
   alignas(32) int16_t l2[16 * 16];
   alignas(32) int16_t l3[8 * 8];
-  int16_t l4[4 * 4];
-  int16_t l5[2 * 2];
-  int16_t root[1];
 
   const __m256i hi = _mm256_set1_epi16(2044);
   const __m256i lo = _mm256_set1_epi16(-2044);
@@ -342,10 +315,7 @@ static void dpw_tree64_avx2(const int16_t in_q12[4096], int16_t out_modes[4096])
     _mm_store_si128(reinterpret_cast<__m128i *>(l3 + off), _mm_srai_epi16(_mm_add_epi16(sx0, sx1), 2));
   }
 
-  dpw_reduce_small_avx2(l3, l4,   out_modes + 4032u, 8u);
-  dpw_reduce_small_avx2(l4, l5,   out_modes + 4080u, 4u);
-  dpw_reduce_small_avx2(l5, root, out_modes + 4092u, 2u);
-  out_modes[4095] = root[0];
+  dpw_reduce_small_tail(l3, out_modes);
 }
 
 static void dpw_tree64_batch_avx2(

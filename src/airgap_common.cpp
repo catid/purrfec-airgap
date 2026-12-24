@@ -47,6 +47,36 @@ consteval std::array<uint8_t, 4096> build_srgb_from_q12() noexcept {
 
 static constexpr std::array<uint8_t, 4096> kSrgbFromQ12 = build_srgb_from_q12();
 
+// Compile-time exact IEC 61966-2-1 sRGB EOTF LUT -> centered Q12 (L*4096 - kMidLinearQ12), 0 .bss!
+consteval std::array<int16_t, 256> build_nominal_srgb_to_centered_q12() noexcept {
+  std::array<int16_t, 256> lut{};
+  for (uint32_t i = 0u; i < 256u; ++i) {
+    const double s = static_cast<double>(i) / 255.0;
+    double L = 0.0;
+    if (s <= 0.04045) {
+      L = s / 12.92;
+    } else {
+      const double b = (s + 0.055) / 1.055;
+      // b^(12/5): fifth root r = b^(1/5) via Newton-Raphson, then r^12
+      double r = b;
+      for (int it = 0; it < 24; ++it) {
+        const double r2 = r * r;
+        const double r4 = r2 * r2;
+        r = (4.0 * r + b / r4) * 0.2;
+      }
+      const double r2 = r * r;
+      const double r4 = r2 * r2;
+      L = r4 * r4 * r4;
+    }
+    const int32_t q = static_cast<int32_t>(L * 4096.0 + 0.5) - kMidLinearQ12;
+    lut[i] = static_cast<int16_t>(q);
+  }
+  return lut;
+}
+
+static constexpr std::array<int16_t, 256> kNominalSrgbCenteredQ12 =
+    build_nominal_srgb_to_centered_q12();
+
 struct WalshBasisTable {
   int8_t w[64][64];
 };
@@ -331,6 +361,10 @@ const uint8_t *srgb_lut_q12() noexcept {
   return kSrgbFromQ12.data();
 }
 
+const int16_t *nominal_srgb_to_centered_q12_lut() noexcept {
+  return kNominalSrgbCenteredQ12.data();
+}
+
 const GridSpec &grid_spec(uint32_t concrete_grid) noexcept {
   return kGridSpecs[grid_enum_to_index(concrete_grid)];
 }
@@ -612,7 +646,7 @@ airgap_status_t airgap_preset_info(uint32_t preset, airgap_preset_info_t *out) {
       info.strip_count = 6u; /* 6 dyadic DPW-Tree octave tiers (p = 32, 16, 8, 4, 2, 1) */
       info.strip_payload_bytes = airgap::internal::kContinuousFineBlockBytes;
       info.frame_payload_bytes = 52710u; /* Mean per-refresh close-up payload across Even/Odd (3.16 MB/s @ 60 Hz) */
-      info.inner_wire_bits = 493184u;    /* Mean coded wire bits per refresh across 256 data 64x64 super-cells */
+      info.inner_wire_bits = 521472u;    /* Mean coded wire bits per refresh across Even (86,688 B) & Odd (43,680 B) */
       info.inner_data_bytes = 52710u;
       break;
     default:
@@ -707,7 +741,18 @@ airgap_status_t airgap_fwht8x8_q12(
 airgap_status_t airgap_mrc_accumulate_i16(
     int backend, int16_t *accum, const int16_t *obs,
     const uint8_t *glare_erasure_mask, size_t count) {
-  if ((count > 0u && (accum == nullptr || obs == nullptr)) || accum == obs) {
+  if (count > 0u) {
+    if (accum == nullptr || obs == nullptr || count > SIZE_MAX / sizeof(int16_t)) {
+      return AIRGAP_ERR_INVALID_ARG;
+    }
+    const size_t byte_span = count * sizeof(int16_t);
+    const size_t mask_bytes = (count + 7u) >> 3u;
+    if (airgap::internal::spans_overlap(accum, byte_span, obs, byte_span) ||
+        (glare_erasure_mask != nullptr &&
+         airgap::internal::spans_overlap(accum, byte_span, glare_erasure_mask, mask_bytes))) {
+      return AIRGAP_ERR_INVALID_ARG;
+    }
+  } else if (accum != nullptr && accum == obs) {
     return AIRGAP_ERR_INVALID_ARG;
   }
   const auto *kt = airgap::kernels::get_kernel_table(backend);
@@ -733,11 +778,11 @@ airgap_status_t airgap_beacon_render(
       beacon->recommended_preset > AIRGAP_PRESET_TURBO) {
     return AIRGAP_ERR_INVALID_ARG;
   }
-  const uint32_t bpp = airgap::internal::bytes_per_pixel(pixfmt);
-  if (bpp == 0u || width < 180u || height < 96u) return AIRGAP_ERR_INVALID_ARG;
-  const size_t min_row = static_cast<size_t>(width) * bpp;
-  if (stride_bytes < min_row) return AIRGAP_ERR_INVALID_ARG;
-  const size_t req = stride_bytes * static_cast<size_t>(height - 1u) + min_row;
+  if (width < 180u || height < 96u) return AIRGAP_ERR_INVALID_ARG;
+  size_t req = 0u;
+  if (!airgap::internal::validate_image_extent(pixfmt, width, height, stride_bytes, &req)) {
+    return AIRGAP_ERR_INVALID_ARG;
+  }
   if (buffer_bytes < req) return AIRGAP_ERR_BUFFER_TOO_SMALL;
 
   const uint16_t fb16 = airgap::internal::pack_beacon_feedback16(
@@ -783,8 +828,8 @@ airgap_status_t airgap_beacon_render(
   }
 
   // Place two large side-by-side square CARACAL_FAR markers with generous separation
-  const uint32_t max_side_w = (width * 42u) / 100u;
-  const uint32_t max_side_h = (height * 86u) / 100u;
+  const uint32_t max_side_w = static_cast<uint32_t>((static_cast<uint64_t>(width) * 42ULL) / 100ULL);
+  const uint32_t max_side_h = static_cast<uint32_t>((static_cast<uint64_t>(height) * 86ULL) / 100ULL);
   uint32_t side = (max_side_w < max_side_h) ? max_side_w : max_side_h;
   if (side < 60u) side = 60u;
 
@@ -794,10 +839,10 @@ airgap_status_t airgap_beacon_render(
 
   for (int t = 0; t < 2; ++t) {
     for (uint32_t dy = 0u; dy < side; ++dy) {
-      const uint32_t sy = (dy * 60u) / side;
+      const uint32_t sy = static_cast<uint32_t>((static_cast<uint64_t>(dy) * 60ULL) / side);
       uint8_t *row = fb + static_cast<ptrdiff_t>(y0 + dy) * st;
       for (uint32_t dx = 0u; dx < side; ++dx) {
-        const uint32_t sx = (dx * 60u) / side;
+        const uint32_t sx = static_cast<uint32_t>((static_cast<uint64_t>(dx) * 60ULL) / side);
         const uint8_t v = tag60[t][sy * 60u + sx];
         airgap::internal::write_pixel_any(row, x0[t] + dx, pixfmt, v, v, v);
       }

@@ -25,6 +25,9 @@ const GRID_NAMES = {
   4: "Dense 208×120 (8px)",
 };
 
+const MAX_CAMERA_AXIS = 1920;
+const MAX_TRANSFER_BYTES = 33554432;
+
 // Minimal valid WASM SIMD128 probe (v128.const 0; drop)
 const WASM_SIMD128_PROBE = new Uint8Array([
   0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
@@ -38,12 +41,14 @@ const WASM_SIMD128_PROBE = new Uint8Array([
 let airgapMod = null;
 let sender = null;
 let receiver = null;
+let rxCapW = 0;
+let rxCapH = 0;
 let currentPayload = null;
 let currentFilename = "payload.bin";
 
 let txRunning = false;
 let txFrameSeq = 0;
-let txLastTick = 0;
+let txNextTickMs = 0;
 let txStartMs = 0;
 let txImageData = null;
 let txRgbaView = null;
@@ -52,15 +57,26 @@ let txActivePreset = AirgapPreset.CONTINUOUS;
 
 let txBeaconStream = null;
 let txBeaconEnabled = false;
+let txBeaconGen = 0;
 
 let camStream = null;
 let rxRunning = false;
+let rxCamGen = 0;
+let rxLastFrameMs = 0;
+let rxEmaFps = 0;
 let rxBeaconVisible = false;
 let rxBeaconImg = null;
 let rxBeaconView = null;
 let rxDownloadUrl = null;
 
+let fileLoadGen = 0;
+
 const el = (id) => document.getElementById(id);
+
+function setCamHud(text) {
+  const node = el("rxCamHud");
+  if (node) node.textContent = text;
+}
 
 function hexShort(u8) {
   return Array.from(u8.slice(0, 8), (b) => b.toString(16).padStart(2, "0")).join("") + "…";
@@ -107,16 +123,25 @@ async function initWasm() {
   syncGridSelectState();
 }
 
-function ensureReceiver(maxW = 1920, maxH = 1200) {
-  if (receiver) receiver.destroy();
+function ensureReceiver(maxW = MAX_CAMERA_AXIS, maxH = MAX_CAMERA_AXIS) {
+  const capW = Math.max(MAX_CAMERA_AXIS, maxW, AIRGAP_DEFAULT_WIDTH);
+  const capH = Math.max(MAX_CAMERA_AXIS, maxH, AIRGAP_DEFAULT_HEIGHT);
+  if (receiver) {
+    receiver.destroy();
+    receiver = null;
+    rxCapW = 0;
+    rxCapH = 0;
+  }
   receiver = airgapMod.createReceiver({
     preset: AirgapPreset.BALANCED,
     grid: AirgapGrid.AUTO,
     backend: AirgapBackend.AUTO,
-    maxCameraWidth: Math.max(maxW, AIRGAP_DEFAULT_WIDTH),
-    maxCameraHeight: Math.max(maxH, AIRGAP_DEFAULT_HEIGHT),
-    maxTransferBytes: 32 * 1024 * 1024,
+    maxCameraWidth: capW,
+    maxCameraHeight: capH,
+    maxTransferBytes: MAX_TRANSFER_BYTES,
   });
+  rxCapW = capW;
+  rxCapH = capH;
 }
 
 function syncGridSelectState() {
@@ -137,6 +162,12 @@ function updateTxModeHud() {
 
 function loadPayloadBytes(bytes, filename) {
   if (!airgapMod) return;
+  if (bytes.byteLength > MAX_TRANSFER_BYTES) {
+    el("txFileInfo").textContent = `File exceeds 32 MiB limit (${(bytes.byteLength / 1048576).toFixed(1)} MiB)`;
+    return;
+  }
+  txRunning = false;
+  el("txToggleBtn").textContent = "Start Optical Fountain";
   currentPayload = bytes;
   currentFilename = filename;
   if (sender) {
@@ -149,22 +180,31 @@ function loadPayloadBytes(bytes, filename) {
   txActivePreset = preset;
   txActiveGrid = resolveConcreteGrid(grid, preset);
 
-  sender = airgapMod.createSender(bytes, {
-    preset,
-    grid,
-    flags,
-    backend: AirgapBackend.AUTO,
-    maxCameraWidth: 1280,
-    maxCameraHeight: 720,
-    filename,
-    maxTransferBytes: Math.max(1024 * 1024, bytes.byteLength * 2),
-  });
+  try {
+    sender = airgapMod.createSender(bytes, {
+      preset,
+      grid,
+      flags,
+      backend: AirgapBackend.AUTO,
+      maxCameraWidth: 1280,
+      maxCameraHeight: 1280,
+      filename,
+      maxTransferBytes: Math.min(MAX_TRANSFER_BYTES, Math.max(1024 * 1024, bytes.byteLength)),
+    });
+  } catch (err) {
+    el("txFileInfo").textContent = `Sender error: ${err?.message || String(err)}`;
+    el("txToggleBtn").disabled = true;
+    return;
+  }
+
   const man = sender.manifest();
   txFrameSeq = 0;
+  txNextTickMs = 0;
   el("txFileInfo").textContent = `${man.filename} (${(bytes.byteLength / 1024).toFixed(1)} KiB)`;
   el("txBlocksInfo").textContent = `${man.totalBlocks} × ${man.blockBytes} B`;
   el("txSha256").textContent = hexShort(man.sha256);
   el("txFrameSeq").textContent = "0";
+  el("txGoodput").textContent = "0.00 MB/s";
   el("txToggleBtn").disabled = false;
   updateTxModeHud();
 
@@ -180,10 +220,13 @@ function loadPayloadBytes(bytes, filename) {
 function pollTxReturnBeacon() {
   if (!txBeaconEnabled || !txBeaconStream || !sender) return;
   const video = el("txBeaconVideo");
-  if (video.readyState < 2 || video.videoWidth <= 0) return;
+  if (video.readyState < 2 || video.videoWidth <= 0 || video.videoHeight <= 0) return;
   const sc = el("txBeaconScratch");
-  const w = Math.min(1280, video.videoWidth);
-  const h = Math.min(720, video.videoHeight);
+  const vw = video.videoWidth;
+  const vh = video.videoHeight;
+  const scale = Math.min(1, 1280 / Math.max(vw, vh));
+  const w = Math.max(160, Math.round(vw * scale));
+  const h = Math.max(96, Math.round(vh * scale));
   if (sc.width !== w || sc.height !== h) {
     sc.width = w;
     sc.height = h;
@@ -211,11 +254,21 @@ function pollTxReturnBeacon() {
 
 function txLoop(nowMs) {
   if (!txRunning || !sender) return;
+  if (document.hidden) {
+    txNextTickMs = 0;
+    requestAnimationFrame(txLoop);
+    return;
+  }
   const targetFps = Number(el("fpsSelect").value) || 60;
-  const minDt = 1000 / targetFps - 1.5;
-  if (nowMs - txLastTick >= minDt) {
-    txLastTick = nowMs;
-    if ((txFrameSeq & 1) === 0) {
+  const stepMs = 1000 / targetFps;
+  if (txNextTickMs <= 0) {
+    txNextTickMs = nowMs;
+  }
+  if (nowMs >= txNextTickMs) {
+    txNextTickMs = (nowMs - txNextTickMs > 250)
+      ? (nowMs + stepMs)
+      : (txNextTickMs + stepMs);
+    if (txFrameSeq >= 2 && (txFrameSeq & 1) === 0) {
       pollTxReturnBeacon();
       if (!txRunning) return;
     }
@@ -235,7 +288,7 @@ function txLoop(nowMs) {
       el("txGoodput").textContent = `${mbps.toFixed(2)} MB/s`;
     }
   }
-  requestAnimationFrame(txLoop);
+  if (txRunning) requestAnimationFrame(txLoop);
 }
 
 function refreshRxBeaconCanvas() {
@@ -307,24 +360,51 @@ function updateReceiverHud(st, frameW, frameH) {
       `Verified ${man.filename} (${payload.byteLength} B · SHA-256 ${hexShort(man.sha256)})`;
     el("rxDownloadBox").classList.remove("hidden");
     rxRunning = false;
+    el("camStartBtn").disabled = false;
+    el("camStopBtn").disabled = true;
   }
 }
 
-function rxCameraLoop() {
-  if (!rxRunning || !camStream || !receiver) return;
-  const video = el("camVideo");
-  if (video.readyState >= 2 && video.videoWidth > 0) {
-    const cnv = el("rxCanvas");
-    if (cnv.width !== video.videoWidth || cnv.height !== video.videoHeight) {
-      cnv.width = video.videoWidth;
-      cnv.height = video.videoHeight;
+function rxCameraLoop(nowMs) {
+  if (!rxRunning || !camStream) return;
+  try {
+    const video = el("camVideo");
+    if (video.readyState >= 2 && video.videoWidth > 0 && video.videoHeight > 0) {
+      const vw = video.videoWidth;
+      const vh = video.videoHeight;
+      const scale = Math.min(1, MAX_CAMERA_AXIS / Math.max(vw, vh));
+      const cw = Math.max(160, Math.round(vw * scale));
+      const ch = Math.max(120, Math.round(vh * scale));
+      if (!receiver || cw > rxCapW || ch > rxCapH) {
+        ensureReceiver(cw, ch);
+      }
+
+      const cnv = el("rxCanvas");
+      if (cnv.width !== cw || cnv.height !== ch) {
+        cnv.width = cw;
+        cnv.height = ch;
+      }
+      const ctx = cnv.getContext("2d", { willReadFrequently: true });
+      ctx.drawImage(video, 0, 0, cw, ch);
+      const img = ctx.getImageData(0, 0, cw, ch);
+      const u8 = new Uint8Array(img.data.buffer, img.data.byteOffset, img.data.byteLength);
+      const st = receiver.ingestFrame(u8, cw, ch, AirgapPixelFormat.RGBA8);
+
+      const tNow = typeof nowMs === "number" ? nowMs : performance.now();
+      if (rxLastFrameMs > 0 && tNow > rxLastFrameMs) {
+        const instFps = 1000 / (tNow - rxLastFrameMs);
+        rxEmaFps = rxEmaFps > 0 ? (0.85 * rxEmaFps + 0.15 * instFps) : instFps;
+      }
+      rxLastFrameMs = tNow;
+      const dimLabel = (vw === cw && vh === ch) ? `${cw}×${ch}` : `${vw}×${vh}→${cw}×${ch}`;
+      setCamHud(`${dimLabel} · ${rxEmaFps.toFixed(1)} fps`);
+
+      updateReceiverHud(st, cw, ch);
+    } else {
+      setCamHud(`Waiting for video (state ${video.readyState})…`);
     }
-    const ctx = cnv.getContext("2d", { willReadFrequently: true });
-    ctx.drawImage(video, 0, 0);
-    const img = ctx.getImageData(0, 0, cnv.width, cnv.height);
-    const u8 = new Uint8Array(img.data.buffer, img.data.byteOffset, img.data.byteLength);
-    const st = receiver.ingestFrame(u8, cnv.width, cnv.height, AirgapPixelFormat.RGBA8);
-    updateReceiverHud(st, cnv.width, cnv.height);
+  } catch (err) {
+    setCamHud(`Error: ${err?.message || String(err)}`);
   }
   if (rxRunning) requestAnimationFrame(rxCameraLoop);
 }
@@ -347,11 +427,14 @@ el("tabRecvBtn").addEventListener("click", () => {
 el("fileInput").addEventListener("change", async (ev) => {
   const f = ev.target.files?.[0];
   if (!f) return;
+  const myGen = ++fileLoadGen;
   const buf = new Uint8Array(await f.arrayBuffer());
+  if (myGen !== fileLoadGen) return;
   loadPayloadBytes(buf, f.name.slice(0, 15));
 });
 
 el("demoFileBtn").addEventListener("click", () => {
+  ++fileLoadGen;
   const demo = new Uint8Array(65536);
   for (let i = 0; i < demo.length; i++) demo[i] = (i * 131 + 17) & 0xff;
   loadPayloadBytes(demo, "selftest.bin");
@@ -367,7 +450,8 @@ el("gridSelect").addEventListener("change", () => {
 });
 
 el("txBeaconCamBtn").addEventListener("click", async () => {
-  if (txBeaconEnabled) {
+  const myGen = ++txBeaconGen;
+  if (txBeaconEnabled || txBeaconStream) {
     txBeaconEnabled = false;
     txBeaconStream?.getTracks().forEach((t) => t.stop());
     txBeaconStream = null;
@@ -376,17 +460,31 @@ el("txBeaconCamBtn").addEventListener("click", async () => {
     if (currentPayload) loadPayloadBytes(currentPayload, currentFilename);
     return;
   }
-  txBeaconStream = await navigator.mediaDevices.getUserMedia({
-    video: { facingMode: "user", width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } },
-    audio: false,
-  });
-  const video = el("txBeaconVideo");
-  video.srcObject = txBeaconStream;
-  await video.play();
-  txBeaconEnabled = true;
-  el("txBeaconCamBtn").textContent = "Disable 2-Laptop Beacon Cam";
-  el("txBeaconHud").textContent = "Scanning for Return Beacon…";
-  if (currentPayload) loadPayloadBytes(currentPayload, currentFilename);
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: "user", width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } },
+      audio: false,
+    });
+    if (myGen !== txBeaconGen) {
+      stream.getTracks().forEach((t) => t.stop());
+      return;
+    }
+    txBeaconStream = stream;
+    const video = el("txBeaconVideo");
+    video.srcObject = stream;
+    await video.play();
+    if (myGen !== txBeaconGen) {
+      stream.getTracks().forEach((t) => t.stop());
+      if (txBeaconStream === stream) txBeaconStream = null;
+      return;
+    }
+    txBeaconEnabled = true;
+    el("txBeaconCamBtn").textContent = "Disable 2-Laptop Beacon Cam";
+    el("txBeaconHud").textContent = "Scanning for Return Beacon…";
+    if (currentPayload) loadPayloadBytes(currentPayload, currentFilename);
+  } catch (err) {
+    el("txBeaconHud").textContent = `Beacon Cam Error: ${err?.message || String(err)}`;
+  }
 });
 
 el("txToggleBtn").addEventListener("click", () => {
@@ -394,37 +492,76 @@ el("txToggleBtn").addEventListener("click", () => {
   el("txToggleBtn").textContent = txRunning ? "Pause Fountain" : "Start Optical Fountain";
   if (txRunning) {
     txStartMs = performance.now();
-    txLastTick = 0;
+    txNextTickMs = 0;
     requestAnimationFrame(txLoop);
   }
 });
 
 el("fullscreenBtn").addEventListener("click", () => {
-  el("txCanvas").requestFullscreen?.();
+  const cnv = el("txCanvas");
+  if (cnv.requestFullscreen) {
+    cnv.requestFullscreen();
+  } else if (cnv.webkitRequestFullscreen) {
+    cnv.webkitRequestFullscreen();
+  }
 });
 
 el("camStartBtn").addEventListener("click", async () => {
-  camStream = await navigator.mediaDevices.getUserMedia({
-    video: { facingMode: "environment", width: { ideal: 1920 }, height: { ideal: 1080 }, frameRate: { ideal: 60 } },
-    audio: false,
-  });
-  const video = el("camVideo");
-  video.srcObject = camStream;
-  await video.play();
-  ensureReceiver(video.videoWidth || 1920, video.videoHeight || 1080);
-  el("rxDownloadBox").classList.add("hidden");
-  rxRunning = true;
+  const myGen = ++rxCamGen;
   el("camStartBtn").disabled = true;
   el("camStopBtn").disabled = false;
-  requestAnimationFrame(rxCameraLoop);
+  setCamHud("Opening camera…");
+  try {
+    camStream?.getTracks().forEach((t) => t.stop());
+    camStream = null;
+    const stream = await navigator.mediaDevices.getUserMedia({
+      video: {
+        facingMode: { ideal: "environment" },
+        width: { ideal: 1920 },
+        height: { ideal: 1080 },
+        frameRate: { ideal: 60 },
+      },
+      audio: false,
+    });
+    if (myGen !== rxCamGen) {
+      stream.getTracks().forEach((t) => t.stop());
+      return;
+    }
+    camStream = stream;
+    const video = el("camVideo");
+    video.srcObject = stream;
+    await video.play();
+    if (myGen !== rxCamGen) {
+      stream.getTracks().forEach((t) => t.stop());
+      if (camStream === stream) camStream = null;
+      return;
+    }
+    const initW = Math.min(MAX_CAMERA_AXIS, video.videoWidth || MAX_CAMERA_AXIS);
+    const initH = Math.min(MAX_CAMERA_AXIS, video.videoHeight || MAX_CAMERA_AXIS);
+    ensureReceiver(initW, initH);
+    el("rxDownloadBox").classList.add("hidden");
+    rxLastFrameMs = 0;
+    rxEmaFps = 0;
+    rxRunning = true;
+    requestAnimationFrame(rxCameraLoop);
+  } catch (err) {
+    if (myGen === rxCamGen) {
+      rxRunning = false;
+      el("camStartBtn").disabled = false;
+      el("camStopBtn").disabled = true;
+      setCamHud(`Camera error: ${err?.message || String(err)}`);
+    }
+  }
 });
 
 el("camStopBtn").addEventListener("click", () => {
+  ++rxCamGen;
   rxRunning = false;
   camStream?.getTracks().forEach((t) => t.stop());
   camStream = null;
   el("camStartBtn").disabled = false;
   el("camStopBtn").disabled = true;
+  setCamHud("Stopped");
 });
 
 el("rxBeaconToggleBtn").addEventListener("click", () => {
@@ -434,7 +571,7 @@ el("rxBeaconToggleBtn").addEventListener("click", () => {
     ? "Hide 2-Laptop Return Beacon"
     : "Show 2-Laptop Return Beacon";
   if (rxBeaconVisible) {
-    if (!receiver && airgapMod) ensureReceiver(1920, 1080);
+    if (!receiver && airgapMod) ensureReceiver(MAX_CAMERA_AXIS, MAX_CAMERA_AXIS);
     refreshRxBeaconCanvas();
   }
 });
@@ -476,6 +613,7 @@ el("loopbackBtn").addEventListener("click", () => {
       lbSender.renderFrame(f, rgba, AirgapPixelFormat.RGBA8);
       ctx.putImageData(img, 0, 0);
       const st = receiver.ingestFrame(rgba, AIRGAP_DEFAULT_WIDTH, AIRGAP_DEFAULT_HEIGHT, AirgapPixelFormat.RGBA8);
+      setCamHud(`${AIRGAP_DEFAULT_WIDTH}×${AIRGAP_DEFAULT_HEIGHT} · Loopback`);
       updateReceiverHud(st, AIRGAP_DEFAULT_WIDTH, AIRGAP_DEFAULT_HEIGHT);
       const bstate = receiver.feedback();
       airgapMod.renderBeacon(bstate, 640, 320, bcnRgba, AirgapPixelFormat.RGBA8);

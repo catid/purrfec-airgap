@@ -23,14 +23,10 @@ struct ContTileMap {
   ContTileInfo active[kContinuousActiveTiles];
   uint16_t pilot_active_idx[kContinuousPilotTiles];
   uint16_t data_active_idx[kContinuousDataTiles];
-  int16_t grid_to_active[kContinuousSuperRows * kContinuousSuperCols];
 };
 
 consteval ContTileMap build_cont_tile_map() noexcept {
   ContTileMap m{};
-  for (uint32_t i = 0u; i < kContinuousSuperRows * kContinuousSuperCols; ++i) {
-    m.grid_to_active[i] = -1;
-  }
 
   uint16_t zone_lists[4][80] = {};
   uint32_t zone_cnt[4] = {};
@@ -48,7 +44,6 @@ consteval ContTileMap build_cont_tile_map() noexcept {
           0u,
           0u,
       };
-      m.grid_to_active[ty * kContinuousSuperCols + tx] = static_cast<int16_t>(a_idx);
       zone_lists[z][zone_cnt[z]++] = static_cast<uint16_t>(a_idx);
       ++a_idx;
     }
@@ -136,20 +131,27 @@ static constexpr uint32_t kEvenLevelByteOff[6] = {0u, 32u, 160u, 672u, 4768u, 21
 static constexpr uint32_t kOddLevelByteOff[6]  = {0u, 32u, 160u, 672u, 2720u, 10912u};
 
 // 3-bit CRC (poly x^3 + x + 1 = 0xB, seed 0x5) over 10-bit (pair8 << 2 | far << 1 | phase)
-[[maybe_unused]] static inline uint32_t cont_hdr_crc3(uint32_t pair8, bool far_mode, uint32_t phase) noexcept {
-  const uint32_t msg10 = ((pair8 & 0xFFu) << 2u) | ((far_mode ? 1u : 0u) << 1u) | (phase & 1u);
-  uint32_t crc = 0x5u;
-  for (int b = 9; b >= 0; --b) {
-    const uint32_t bit = (msg10 >> static_cast<uint32_t>(b)) & 1u;
-    const uint32_t msb = (crc >> 2u) & 1u;
-    crc = ((crc << 1u) & 0x7u) ^ ((bit ^ msb) ? 0x3u : 0u);
+[[maybe_unused]] static inline uint32_t cont_hdr_crc2(
+    uint32_t pair8, bool far_mode, bool large_blk, uint32_t phase) noexcept {
+  // Polynomial x^2 + x + 1 (0x3), seed 0x3 over 11-bit (pair8 << 3 | far << 2 | large_blk << 1 | phase)
+  const uint32_t msg11 = ((pair8 & 0xFFu) << 3u) |
+                         ((far_mode ? 1u : 0u) << 2u) |
+                         ((large_blk ? 1u : 0u) << 1u) |
+                         (phase & 1u);
+  uint32_t crc = 0x3u;
+  for (int b = 10; b >= 0; --b) {
+    const uint32_t bit = (msg11 >> static_cast<uint32_t>(b)) & 1u;
+    const uint32_t msb = (crc >> 1u) & 1u;
+    crc = ((crc << 1u) & 0x3u) ^ ((bit ^ msb) ? 0x3u : 0u);
   }
-  return crc & 0x7u;
+  return crc & 0x3u;
 }
 
 [[maybe_unused]] static inline uint32_t cont_pilot_bit(
     uint32_t fseq16, uint32_t level, uint32_t pilot_ord, uint32_t mode_idx) noexcept {
-  const uint64_t key = (static_cast<uint64_t>(fseq16) << 36u) |
+  // Key strictly on transmitted 9-bit ((pair8 << 1) | phase) = fseq & 0x1FFu so cold-join at any
+  // frame_seq >= 512 (> 8.53 s @ 60 Hz) or after arbitrarily long camera dropouts is 100% stateless!
+  const uint64_t key = (static_cast<uint64_t>(fseq16 & 0x1FFu) << 36u) |
                        (static_cast<uint64_t>(level & 0x7u) << 32u) |
                        (static_cast<uint64_t>(pilot_ord & 0xFFu) << 16u) |
                        static_cast<uint64_t>(mode_idx & 0xFFFFu);
@@ -202,7 +204,6 @@ struct alignas(64) ContinuousTxScratch {
   alignas(64) uint8_t cw_buf[4160];
   alignas(64) uint8_t rs_interleaved[4096];
   alignas(64) float tile_c4[256];
-  alignas(64) float tile_f[4096];
 };
 
 template <size_t WireBits>
@@ -210,7 +211,10 @@ struct ContMrcSlot {
   uint32_t key_group;
   uint8_t occupied;
   uint8_t committed;
+  uint8_t large_blk;
+  uint8_t pad0;
   uint16_t obs_count;
+  uint16_t unit_done_mask;
   uint32_t slice_seen_mask;
   alignas(64) int16_t llr[WireBits];
 };
@@ -219,7 +223,7 @@ struct alignas(64) ContinuousRxState {
   uint32_t last_pair_idx;
   bool has_last_pair;
   double prev_gray_dn[3][5];
-  bool has_prev_gray;
+  bool has_prev_gray_knot[5];
 
   // Blind LCD/VA temporal step-response tracking (u_r = tau_r / T, u_f = tau_f / T, T = 1/60 s)
   bool has_lcd_ema;
@@ -233,12 +237,6 @@ struct alignas(64) ContinuousRxState {
   float hist_mtf[2][6];
   alignas(64) uint8_t hist_even_bits[kEvenHistBytes];
   alignas(64) uint8_t hist_odd_bits[kOddHistBytes];
-  bool prev_snap_valid;
-  bool sic_pass_active;
-  bool prev_snap_far;
-  uint32_t prev_snap_fseq;
-  float prev_snap_mtf[6];
-  alignas(64) uint8_t prev_snap_bits[kEvenHistBytes];
   alignas(64) float dfe_c4[2][256];
   alignas(64) float dfe_f[2][4096];
   alignas(64) int16_t eq_tile[4096];
@@ -290,11 +288,11 @@ static bool encode_ldpc_bundle(
   }
   write_le32(tx->msg_buf + 0u, base_pkt_id);
   write_le32(tx->msg_buf + 4u, s->raw_fountain_bytes);
-  write_le32(tx->msg_buf + 8u, s->cfg.session_seed);
+  write_le32(tx->msg_buf + 8u, s->eff_session_seed);
   uint32_t crc = airgap_crc32c(0u, tx->msg_buf, 12u);
   crc = airgap_crc32c(crc, tx->msg_buf + kStripFrameHdrBytes, payload_bytes);
   write_le32(tx->msg_buf + 12u, crc);
-  whiten_strip_bytes(tx->msg_buf, inner_bytes, base_pkt_id, s->cfg.session_seed);
+  whiten_strip_bytes(tx->msg_buf, inner_bytes, base_pkt_id, s->eff_session_seed);
 
   bobcat_ldpc_hf_params_t lp{};
   lp.graph = BOBCAT_LDPC_C2_1024_2048;
@@ -330,11 +328,11 @@ static bool encode_tpc_unit(
   }
   write_le32(tx->msg_buf + 0u, base_pkt_id);
   write_le32(tx->msg_buf + 4u, s->raw_fountain_bytes);
-  write_le32(tx->msg_buf + 8u, s->cfg.session_seed);
+  write_le32(tx->msg_buf + 8u, s->eff_session_seed);
   uint32_t crc = airgap_crc32c(0u, tx->msg_buf, 12u);
   crc = airgap_crc32c(crc, tx->msg_buf + kStripFrameHdrBytes, pay_sz);
   write_le32(tx->msg_buf + 12u, crc);
-  whiten_strip_bytes(tx->msg_buf, 1592u, base_pkt_id, s->cfg.session_seed);
+  whiten_strip_bytes(tx->msg_buf, 1592u, base_pkt_id, s->eff_session_seed);
   tx->msg_buf[1592] = 0u;
 
   bobcat_tpc_params_t tp{BOBCAT_TPC_128X128_CRC32C, 8u, 4u, 0u};
@@ -364,11 +362,11 @@ static bool encode_rs1b_unit(
   }
   write_le32(tx->msg_buf + 0u, base_pkt_id);
   write_le32(tx->msg_buf + 4u, s->raw_fountain_bytes);
-  write_le32(tx->msg_buf + 8u, s->cfg.session_seed);
+  write_le32(tx->msg_buf + 8u, s->eff_session_seed);
   uint32_t crc = airgap_crc32c(0u, tx->msg_buf, 12u);
   crc = airgap_crc32c(crc, tx->msg_buf + kStripFrameHdrBytes, pay_sz);
   write_le32(tx->msg_buf + 12u, crc);
-  whiten_strip_bytes(tx->msg_buf, 3568u, base_pkt_id, s->cfg.session_seed);
+  whiten_strip_bytes(tx->msg_buf, 3568u, base_pkt_id, s->eff_session_seed);
 
   bobcat_rs1b_params_t rp{};
   rp.n = 255u;
@@ -394,13 +392,8 @@ static bool encode_rs1b_unit(
   return true;
 }
 
-static void interleave_bits_997(const uint8_t *src, uint8_t *dst, uint32_t total_bits) noexcept {
-  std::memset(dst, 0, total_bits >> 3u);
-  const uint32_t mask = total_bits - 1u;
-  for (uint32_t b = 0u; b < total_bits; ++b) {
-    const uint32_t wb = (b * 997u) & mask;
-    bit_set_msb(dst, wb, bit_get_msb(src, b));
-  }
+static inline void interleave_bits_997(const uint8_t *src, uint8_t *dst, uint32_t total_bits) noexcept {
+  interleave_bits_997_msb(src, dst, total_bits);
 }
 
 __attribute__((noinline)) static bool build_continuous_tx_bitstreams(
@@ -503,11 +496,12 @@ static void fill_rect_q12(
 
 static bool encode_cont_golay_hdr24(
     const bobcat_context_t &bctx, uint8_t *bws, size_t bws_bytes,
-    uint32_t pair8, bool far_mode, uint32_t phase, uint8_t out_cw3[3]) noexcept {
-  const uint32_t crc3 = cont_hdr_crc3(pair8, far_mode, phase);
+    uint32_t pair8, bool far_mode, bool large_blk, uint32_t phase, uint8_t out_cw3[3]) noexcept {
+  const uint32_t crc2 = cont_hdr_crc2(pair8, far_mode, large_blk, phase);
   const uint16_t word12 = static_cast<uint16_t>(((pair8 & 0xFFu) << 4u) |
                                                 ((far_mode ? 1u : 0u) << 3u) |
-                                                crc3);
+                                                ((large_blk ? 1u : 0u) << 2u) |
+                                                crc2);
   uint8_t in_msb2[2] = {
       static_cast<uint8_t>((word12 >> 4u) & 0xFFu),
       static_cast<uint8_t>((word12 & 0xFu) << 4u),
@@ -526,7 +520,7 @@ static bool encode_cont_golay_hdr24(
   if (!(u >= -0.75 && v >= -0.75 &&
         u <= static_cast<double>(w) - 0.25 && v <= static_cast<double>(h) - 0.25)) {
     *out_q12 = 0;
-    return false;
+    return true;
   }
   if (u < 0.0) u = 0.0;
   if (v < 0.0) v = 0.0;
@@ -584,20 +578,114 @@ static bool encode_cont_golay_hdr24(
     }
   }
 
+  const int32_t w00 = wy0 * wx0, w10 = wy0 * wx1, w01 = wy1 * wx0, w11 = wy1 * wx1;
   const bool glare =
-      (r00 >= kGlareThresholdDn || g00 >= kGlareThresholdDn || b00 >= kGlareThresholdDn) ||
-      (r10 >= kGlareThresholdDn || g10 >= kGlareThresholdDn || b10 >= kGlareThresholdDn) ||
-      (r01 >= kGlareThresholdDn || g01 >= kGlareThresholdDn || b01 >= kGlareThresholdDn) ||
-      (r11 >= kGlareThresholdDn || g11 >= kGlareThresholdDn || b11 >= kGlareThresholdDn);
+      (w00 > 0 && (r00 >= kGlareThresholdDn || g00 >= kGlareThresholdDn || b00 >= kGlareThresholdDn)) ||
+      (w10 > 0 && (r10 >= kGlareThresholdDn || g10 >= kGlareThresholdDn || b10 >= kGlareThresholdDn)) ||
+      (w01 > 0 && (r01 >= kGlareThresholdDn || g01 >= kGlareThresholdDn || b01 >= kGlareThresholdDn)) ||
+      (w11 > 0 && (r11 >= kGlareThresholdDn || g11 >= kGlareThresholdDn || b11 >= kGlareThresholdDn));
 
   // Linearize BEFORE bilinear spatial interpolation so photon flux averages linearly!
   const int32_t q00 = (lut_r[r00] + 2 * lut_g[g00] + lut_b[b00]) >> 2;
   const int32_t q10 = (lut_r[r10] + 2 * lut_g[g10] + lut_b[b10]) >> 2;
   const int32_t q01 = (lut_r[r01] + 2 * lut_g[g01] + lut_b[b01]) >> 2;
   const int32_t q11 = (lut_r[r11] + 2 * lut_g[g11] + lut_b[b11]) >> 2;
-  const int32_t w00 = wy0 * wx0, w10 = wy0 * wx1, w01 = wy1 * wx0, w11 = wy1 * wx1;
   *out_q12 = (w00 * q00 + w10 * q10 + w01 * q01 + w11 * q11 + 32768) >> 16;
   return glare;
+}
+
+// Fast bit-exact bilinear sampler over pre-linearized uint16_t camera plane ((q + 2048) | (glare << 15))
+[[maybe_unused]] static inline void sample_luma_q12_plane(
+    const uint16_t *lin_plane, uint32_t w, uint32_t h,
+    double u, double v, int32_t *out_q12, bool *out_off_cam, bool *out_px_glare) noexcept {
+  if (!(u >= -0.75 && v >= -0.75 &&
+        u <= static_cast<double>(w) - 0.25 && v <= static_cast<double>(h) - 0.25)) {
+    *out_q12 = 0;
+    *out_off_cam = true;
+    *out_px_glare = false;
+    return;
+  }
+  if (u < 0.0) u = 0.0;
+  if (v < 0.0) v = 0.0;
+  if (u > static_cast<double>(w - 1u)) u = static_cast<double>(w - 1u);
+  if (v > static_cast<double>(h - 1u)) v = static_cast<double>(h - 1u);
+  int32_t x0 = static_cast<int32_t>(u);
+  int32_t y0 = static_cast<int32_t>(v);
+  if (x0 >= static_cast<int32_t>(w) - 1) x0 = static_cast<int32_t>(w) - 2;
+  if (y0 >= static_cast<int32_t>(h) - 1) y0 = static_cast<int32_t>(h) - 2;
+  const int32_t fx = static_cast<int32_t>((u - static_cast<double>(x0)) * 256.0 + 0.5);
+  const int32_t fy = static_cast<int32_t>((v - static_cast<double>(y0)) * 256.0 + 0.5);
+  const int32_t wx0 = 256 - fx, wx1 = fx;
+  const int32_t wy0 = 256 - fy, wy1 = fy;
+  const int32_t w00 = wy0 * wx0, w10 = wy0 * wx1, w01 = wy1 * wx0, w11 = wy1 * wx1;
+
+  const size_t idx0 = static_cast<size_t>(y0) * w + static_cast<size_t>(x0);
+  const uint16_t p00 = lin_plane[idx0];
+  const uint16_t p10 = lin_plane[idx0 + 1u];
+  const uint16_t p01 = lin_plane[idx0 + w];
+  const uint16_t p11 = lin_plane[idx0 + w + 1u];
+
+  *out_off_cam = false;
+  *out_px_glare =
+      (w00 > 0 && (p00 & 0x8000u) != 0u) ||
+      (w10 > 0 && (p10 & 0x8000u) != 0u) ||
+      (w01 > 0 && (p01 & 0x8000u) != 0u) ||
+      (w11 > 0 && (p11 & 0x8000u) != 0u);
+  const int32_t acc = w00 * static_cast<int32_t>(p00 & 0x1FFFu) +
+                      w10 * static_cast<int32_t>(p10 & 0x1FFFu) +
+                      w01 * static_cast<int32_t>(p01 & 0x1FFFu) +
+                      w11 * static_cast<int32_t>(p11 & 0x1FFFu);
+  *out_q12 = ((acc + 32768) >> 16) - 2048;
+}
+
+static void build_linearized_camera_plane(
+    const void *pixels, uint32_t pixfmt, uint32_t w, size_t stride,
+    uint32_t y_lo, uint32_t y_hi, uint32_t x_lo, uint32_t x_hi,
+    const int16_t lut_r[256], const int16_t lut_g[256], const int16_t lut_b[256],
+    uint16_t *out_plane) noexcept {
+  const auto *base = static_cast<const uint8_t *>(pixels);
+  const ptrdiff_t st = static_cast<ptrdiff_t>(stride);
+  for (uint32_t y = y_lo; y <= y_hi; ++y) {
+    const uint8_t *row = base + static_cast<ptrdiff_t>(y) * st;
+    uint16_t *dst = out_plane + static_cast<size_t>(y) * w;
+    switch (pixfmt) {
+      case AIRGAP_PIXFMT_RGBA8:
+        for (uint32_t x = x_lo; x <= x_hi; ++x) {
+          const uint8_t *p = row + static_cast<size_t>(x) * 4u;
+          const uint8_t r = p[0], g = p[1], b = p[2];
+          const int32_t q = (lut_r[r] + 2 * lut_g[g] + lut_b[b]) >> 2;
+          const uint16_t gl = (r >= kGlareThresholdDn || g >= kGlareThresholdDn || b >= kGlareThresholdDn) ? 0x8000u : 0u;
+          dst[x] = static_cast<uint16_t>(static_cast<uint32_t>(q + 2048) & 0x1FFFu) | gl;
+        }
+        break;
+      case AIRGAP_PIXFMT_BGRA8:
+        for (uint32_t x = x_lo; x <= x_hi; ++x) {
+          const uint8_t *p = row + static_cast<size_t>(x) * 4u;
+          const uint8_t b = p[0], g = p[1], r = p[2];
+          const int32_t q = (lut_r[r] + 2 * lut_g[g] + lut_b[b]) >> 2;
+          const uint16_t gl = (r >= kGlareThresholdDn || g >= kGlareThresholdDn || b >= kGlareThresholdDn) ? 0x8000u : 0u;
+          dst[x] = static_cast<uint16_t>(static_cast<uint32_t>(q + 2048) & 0x1FFFu) | gl;
+        }
+        break;
+      case AIRGAP_PIXFMT_RGB8:
+        for (uint32_t x = x_lo; x <= x_hi; ++x) {
+          const uint8_t *p = row + static_cast<size_t>(x) * 3u;
+          const uint8_t r = p[0], g = p[1], b = p[2];
+          const int32_t q = (lut_r[r] + 2 * lut_g[g] + lut_b[b]) >> 2;
+          const uint16_t gl = (r >= kGlareThresholdDn || g >= kGlareThresholdDn || b >= kGlareThresholdDn) ? 0x8000u : 0u;
+          dst[x] = static_cast<uint16_t>(static_cast<uint32_t>(q + 2048) & 0x1FFFu) | gl;
+        }
+        break;
+      default:
+        for (uint32_t x = x_lo; x <= x_hi; ++x) {
+          const uint8_t g = row[x];
+          const int32_t q = (lut_r[g] + 2 * lut_g[g] + lut_b[g]) >> 2;
+          const uint16_t gl = (g >= kGlareThresholdDn) ? 0x8000u : 0u;
+          dst[x] = static_cast<uint16_t>(static_cast<uint32_t>(q + 2048) & 0x1FFFu) | gl;
+        }
+        break;
+    }
+  }
 }
 
 // Zero-parameter 5-knot Piecewise-Linear (PWL) inverse radiometric LUT over m = {0.0, 0.25, 0.5, 0.75, 1.0}
@@ -607,12 +695,10 @@ static void build_cont_pwl5_lut(const double dn_anc[5], int16_t out_lut[256]) no
         dn_anc[2] > dn_anc[1] + 1.5 &&
         dn_anc[3] > dn_anc[2] + 1.5 &&
         dn_anc[4] > dn_anc[3] + 1.5 &&
-        dn_anc[4] <= 254.5)) {
+        dn_anc[4] <= 255.0)) {
+    const int16_t *nom = nominal_srgb_to_centered_q12_lut();
     for (int i = 0; i < 256; ++i) {
-      const double s = static_cast<double>(i) / 255.0;
-      const double L = (s <= 0.04045) ? (s / 12.92) : std::pow((s + 0.055) / 1.055, 2.4);
-      const int32_t q = std::clamp(static_cast<int32_t>(L * 4096.0 + 0.5) - kMidLinearQ12, -2044, +2044);
-      out_lut[i] = static_cast<int16_t>(q);
+      out_lut[i] = static_cast<int16_t>(std::clamp<int32_t>(nom[i], -2044, +2044));
     }
     return;
   }
@@ -650,7 +736,7 @@ static inline void lcd_rc_coeffs(double u, double *out_w, double *out_e) noexcep
 
 // Invert w(u) = u * (1 - exp(-1/u)) on u = tau / T in [0, 4.0]
 static double invert_lcd_w(double w_obs) noexcept {
-  if (w_obs <= 0.005) return 0.0;
+  if (w_obs <= 0.020) return 0.0;
   double lo = 0.0, hi = 4.0;
   for (int it = 0; it < 20; ++it) {
     const double mid = 0.5 * (lo + hi);
@@ -679,20 +765,21 @@ static double invert_lcd_g(double g_obs) noexcept {
 
 // Estimate (u_r, u_f) = (tau_r/T, tau_f/T) from the 2-patch temporal step pilot given first-half fseq_first
 static void estimate_lcd_step_taus(
-    uint32_t fseq_first, double y_step0, double y_step1,
+    uint32_t fseq_first, double y_step0, double y_step1, double blend_alpha,
     double *out_u_r, double *out_u_f, double *out_c_p) noexcept {
+  const double alpha = std::clamp(blend_alpha, 0.15, 0.85);
   const uint32_t m1 = fseq_first & 3u;
   double u_r = 0.0, u_f = 0.0;
   double w_r = 0.0, e_r = 0.0, w_f = 0.0, e_f = 0.0;
   if ((m1 & 1u) == 0u) {
-    // straddle = 0: (m1, m2) = (0, 1) or (2, 3)
-    // Falling patch had TWO prior high frames (end state 1 - O(e_r^2)), rising patch had ONE prior low frame (end state e_f -> e_f^2)
+    // straddle = 0: (m1, m2) = (0, 1) or (2, 3) with exposure weights (1 - alpha) on m1 and alpha on m2
     const double y_rise = (m1 == 0u) ? y_step0 : y_step1;
     const double y_fall = (m1 == 0u) ? y_step1 : y_step0;
-    const double wf_obs = 2.0 * y_fall - 1.0;
+    const double wf_obs = (y_fall - (1.0 - alpha)) / std::max(0.15, alpha);
     u_f = invert_lcd_w(std::clamp(wf_obs, 0.0, 0.90));
     lcd_rc_coeffs(u_f, &w_f, &e_f);
-    const double wr_obs = (1.0 + e_f * w_f - 2.0 * y_rise) / std::max(0.15, 1.0 - e_f * e_f);
+    const double wr_obs = ((alpha - y_rise) + (1.0 - alpha) * e_f * w_f) /
+                          std::max(0.15, alpha * (1.0 - e_f * e_f));
     u_r = invert_lcd_w(std::clamp(wr_obs, 0.0, 0.90));
     lcd_rc_coeffs(u_r, &w_r, &e_r);
   } else {
@@ -742,6 +829,8 @@ struct ContHeaderHyp {
   uint32_t pair_idx;
   uint32_t fseq;
   bool far_profile;
+  bool large_block;
+  int32_t pair_delta;
   double rms;
 };
 
@@ -796,14 +885,16 @@ static bool try_decode_cont_golay_band(
                                                 (static_cast<uint16_t>(out2[1]) >> 4u));
   const uint32_t pair8   = (word12 >> 4u) & 0xFFu;
   const bool far_mode    = ((word12 >> 3u) & 1u) != 0u;
-  const uint32_t rx_crc3 = word12 & 0x7u;
-  if (cont_hdr_crc3(pair8, far_mode, phase) != rx_crc3) {
+  const bool large_blk   = ((word12 >> 2u) & 1u) != 0u;
+  const uint32_t rx_crc2 = word12 & 0x3u;
+  if (cont_hdr_crc2(pair8, far_mode, large_blk, phase) != rx_crc2) {
     return false;
   }
 
   uint32_t full_pair = pair8;
+  int32_t delta = 0;
   if (has_last_pair) {
-    const int32_t delta = static_cast<int8_t>(static_cast<uint8_t>(pair8 - (last_pair_idx & 0xFFu)));
+    delta = static_cast<int8_t>(static_cast<uint8_t>(pair8 - (last_pair_idx & 0xFFu)));
     const int32_t cand = static_cast<int32_t>(last_pair_idx) + delta;
     full_pair = (cand >= 0) ? static_cast<uint32_t>(cand) : pair8;
   }
@@ -812,6 +903,8 @@ static bool try_decode_cont_golay_band(
   out_hyp->pair_idx = full_pair;
   out_hyp->fseq = full_pair * 2u + phase;
   out_hyp->far_profile = far_mode;
+  out_hyp->large_block = large_blk;
+  out_hyp->pair_delta = delta;
   out_hyp->rms = rms;
   return true;
 }
@@ -819,7 +912,7 @@ static bool try_decode_cont_golay_band(
 static bool decode_and_push_ldpc_bundle(
     airgap_receiver_t *r, ContinuousRxState *st,
     const int16_t *interleaved_llr, uint32_t total_bits, uint32_t n_cw,
-    airgap_frame_stats_t *stats, uint8_t *out_verified_wire) noexcept {
+    airgap_frame_stats_t *stats) noexcept {
   const uint32_t mask = total_bits - 1u;
   for (uint32_t b = 0u; b < total_bits; ++b) {
     st->unit_llr[b] = interleaved_llr[(b * 997u) & mask];
@@ -851,30 +944,20 @@ static bool decode_and_push_ldpc_bundle(
   const uint32_t inner_bytes = n_cw * 128u;
   const uint32_t pay_bytes   = (n_cw == 1u) ? 112u : 496u;
   const uint32_t base_pkt_id = read_le32(st->dec_msg + 0u);
-  const uint32_t seed_guess  = r->fountain_initialized ? r->session_seed : r->cfg.session_seed;
-  whiten_strip_bytes(st->dec_msg, inner_bytes, base_pkt_id, seed_guess);
+  const uint32_t raw_fbytes  = read_le32(st->dec_msg + 4u);
+  const uint32_t wh_seed     = read_le32(st->dec_msg + 8u);
+  if (r->fountain_initialized && wh_seed != r->session_seed) {
+    stats->strips_vtc_rejected++;
+    return false;
+  }
+  whiten_strip_bytes(st->dec_msg, inner_bytes, base_pkt_id, wh_seed);
 
-  const uint32_t raw_fbytes = read_le32(st->dec_msg + 4u);
-  const uint32_t wh_seed    = read_le32(st->dec_msg + 8u);
-  const uint32_t rx_crc     = read_le32(st->dec_msg + 12u);
+  const uint32_t rx_crc = read_le32(st->dec_msg + 12u);
   uint32_t calc_crc = airgap_crc32c(0u, st->dec_msg, 12u);
   calc_crc = airgap_crc32c(calc_crc, st->dec_msg + kStripFrameHdrBytes, pay_bytes);
   if (calc_crc != rx_crc) {
     stats->strips_vtc_rejected++;
     return false;
-  }
-
-  if (out_verified_wire != nullptr) {
-    whiten_strip_bytes(st->dec_msg, inner_bytes, base_pkt_id, wh_seed);
-    for (uint32_t cw = 0u; cw < n_cw; ++cw) {
-      (void)bobcat_ldpc_hf_encode(
-          &r->bobcat_ctx, &lp,
-          {st->dec_msg + cw * 128u, 128u},
-          {r->bobcat_ws, r->bobcat_ws_bytes},
-          {st->dec_wire + cw * 256u, 256u});
-    }
-    interleave_bits_997(st->dec_wire, out_verified_wire, total_bits);
-    whiten_strip_bytes(st->dec_msg, inner_bytes, base_pkt_id, wh_seed);
   }
 
   stats->strips_decoded_this_frame++;
@@ -908,11 +991,13 @@ static bool decode_and_push_tpc_unit(
   }
 
   const uint32_t base_pkt_id = read_le32(st->dec_msg + 0u);
-  const uint32_t seed_guess  = r->fountain_initialized ? r->session_seed : r->cfg.session_seed;
-  whiten_strip_bytes(st->dec_msg, 1592u, base_pkt_id, seed_guess);
-
-  const uint32_t raw_fbytes = read_le32(st->dec_msg + 4u);
-  const uint32_t wh_seed    = read_le32(st->dec_msg + 8u);
+  const uint32_t raw_fbytes  = read_le32(st->dec_msg + 4u);
+  const uint32_t wh_seed     = read_le32(st->dec_msg + 8u);
+  if (r->fountain_initialized && wh_seed != r->session_seed) {
+    stats->strips_vtc_rejected++;
+    return false;
+  }
+  whiten_strip_bytes(st->dec_msg, 1592u, base_pkt_id, wh_seed);
   const uint32_t rx_crc     = read_le32(st->dec_msg + 12u);
   const uint32_t blk_sz     = continuous_fountain_block_bytes(raw_fbytes);
   const uint32_t n_sub      = (blk_sz == kContinuousFineBlockBytes) ? 14u : 3u;
@@ -973,11 +1058,13 @@ static bool decode_and_push_rs1b_unit(
   }
 
   const uint32_t base_pkt_id = read_le32(st->dec_msg + 0u);
-  const uint32_t seed_guess  = r->fountain_initialized ? r->session_seed : r->cfg.session_seed;
-  whiten_strip_bytes(st->dec_msg, 3568u, base_pkt_id, seed_guess);
-
-  const uint32_t raw_fbytes = read_le32(st->dec_msg + 4u);
-  const uint32_t wh_seed    = read_le32(st->dec_msg + 8u);
+  const uint32_t raw_fbytes  = read_le32(st->dec_msg + 4u);
+  const uint32_t wh_seed     = read_le32(st->dec_msg + 8u);
+  if (r->fountain_initialized && wh_seed != r->session_seed) {
+    stats->strips_vtc_rejected++;
+    return false;
+  }
+  whiten_strip_bytes(st->dec_msg, 3568u, base_pkt_id, wh_seed);
   const uint32_t rx_crc     = read_le32(st->dec_msg + 12u);
   const uint32_t blk_sz     = continuous_fountain_block_bytes(raw_fbytes);
   const uint32_t n_sub      = (blk_sz == kContinuousFineBlockBytes) ? 31u : 7u;
@@ -1119,6 +1206,7 @@ __attribute__((noinline)) static void apply_temporal_lcd_dfe_to_tiles(
   const uint32_t ph_second = 1u - ph_first;
   const uint32_t fseq_prev = fseq_first - 1u;
   const bool have_prev_data = st->hist_valid[ph_second] && (st->hist_fseq[ph_second] == fseq_prev);
+  if (!have_prev_data) return;
   const bool have_first_data = st->hist_valid[ph_first] && (st->hist_fseq[ph_first] == fseq_first);
 
   double w_r = 0.0, e_r = 0.0, w_f = 0.0, e_f = 0.0;
@@ -1176,15 +1264,14 @@ __attribute__((noinline)) static void process_continuous_phase_hypothesis(
     uint32_t phase,
     airgap_frame_stats_t *stats,
     double *inout_snr_db_acc,
-    uint32_t *inout_snr_cnt,
-    double *out_phase_gain) noexcept {
-  *out_phase_gain = 0.0;
+    uint32_t *inout_snr_cnt) noexcept {
   const uint32_t pair_idx = hyp.pair_idx;
   const uint32_t fseq16   = hyp.fseq & 0xFFFFu;
   const DpwProfile &prof  = select_dpw_profile(hyp.far_profile);
   const bool fine_blk     = r->fountain_initialized
       ? (r->block_bytes == kContinuousFineBlockBytes)
-      : !reg.detected_adaptive_subblocks;
+      : !hyp.large_block;
+  const uint8_t lblk_tag  = fine_blk ? 0u : 1u;
   const uint32_t n_cw_ldpc = fine_blk ? 1u : 4u;
   const uint32_t ldpc_bits = n_cw_ldpc * 2048u;
 
@@ -1371,7 +1458,6 @@ __attribute__((noinline)) static void process_continuous_phase_hypothesis(
       }
       const double q_est = gain_avg / dpw_mode_unit_scale(prof, level, phase);
       if (level == 0u) {
-        *out_phase_gain = gain_avg;
         q_ref0 = std::max(1.0, q_est);
         st->hist_mtf[phase][0] = 1.0f;
       } else if (q_ref0 > 0.0) {
@@ -1413,11 +1499,13 @@ __attribute__((noinline)) static void process_continuous_phase_hypothesis(
         const uint32_t g0 = pair_idx & ~(span0 - 1u);
         const uint32_t s0 = pair_idx & (span0 - 1u);
         auto &slot = st->l0_slots[phase][(g0 / span0) & 1u];
-        if (!slot.occupied || slot.key_group != g0) {
+        if (!slot.occupied || slot.key_group != g0 || slot.large_blk != lblk_tag) {
           slot.key_group = g0;
           slot.occupied = 1u;
           slot.committed = 0u;
+          slot.large_blk = lblk_tag;
           slot.obs_count = 0u;
+          slot.unit_done_mask = 0u;
           slot.slice_seen_mask = 0u;
           std::memset(slot.llr, 0, ldpc_bits * sizeof(int16_t));
         }
@@ -1429,7 +1517,7 @@ __attribute__((noinline)) static void process_continuous_phase_hypothesis(
           r->kt->mrc_accumulate_i16(slot.llr + s0 * 256u, st->slice_llr, nullptr, 256u);
           const uint32_t have_slices = static_cast<uint32_t>(__builtin_popcount(slot.slice_seen_mask));
           if (have_slices * 3u >= span0 * 2u) {
-            if (decode_and_push_ldpc_bundle(r, st, slot.llr, ldpc_bits, n_cw_ldpc, stats, nullptr)) {
+            if (decode_and_push_ldpc_bundle(r, st, slot.llr, ldpc_bits, n_cw_ldpc, stats)) {
               slot.committed = 1u;
             }
           }
@@ -1439,11 +1527,13 @@ __attribute__((noinline)) static void process_continuous_phase_hypothesis(
         const uint32_t g1 = pair_idx & ~(span1 - 1u);
         const uint32_t s1 = pair_idx & (span1 - 1u);
         auto &slot = st->l1_slots[phase][(g1 / span1) & 3u];
-        if (!slot.occupied || slot.key_group != g1) {
+        if (!slot.occupied || slot.key_group != g1 || slot.large_blk != lblk_tag) {
           slot.key_group = g1;
           slot.occupied = 1u;
           slot.committed = 0u;
+          slot.large_blk = lblk_tag;
           slot.obs_count = 0u;
+          slot.unit_done_mask = 0u;
           slot.slice_seen_mask = 0u;
           std::memset(slot.llr, 0, ldpc_bits * sizeof(int16_t));
         }
@@ -1455,7 +1545,7 @@ __attribute__((noinline)) static void process_continuous_phase_hypothesis(
           r->kt->mrc_accumulate_i16(slot.llr + s1 * 1024u, st->slice_llr, nullptr, 1024u);
           const uint32_t have_slices = static_cast<uint32_t>(__builtin_popcount(slot.slice_seen_mask));
           if (have_slices == span1 || (span1 > 2u && have_slices * 3u >= span1 * 2u)) {
-            if (decode_and_push_ldpc_bundle(r, st, slot.llr, ldpc_bits, n_cw_ldpc, stats, nullptr)) {
+            if (decode_and_push_ldpc_bundle(r, st, slot.llr, ldpc_bits, n_cw_ldpc, stats)) {
               slot.committed = 1u;
             }
           }
@@ -1464,11 +1554,13 @@ __attribute__((noinline)) static void process_continuous_phase_hypothesis(
         const uint32_t g2 = fine_blk ? pair_idx : (pair_idx & ~1u);
         const uint32_t s2 = fine_blk ? 0u : (pair_idx & 1u);
         auto &slot = st->l2_slots[phase][g2 & 7u];
-        if (!slot.occupied || slot.key_group != g2) {
+        if (!slot.occupied || slot.key_group != g2 || slot.large_blk != lblk_tag) {
           slot.key_group = g2;
           slot.occupied = 1u;
           slot.committed = 0u;
+          slot.large_blk = lblk_tag;
           slot.obs_count = 0u;
+          slot.unit_done_mask = 0u;
           slot.slice_seen_mask = 0u;
           std::memset(slot.llr, 0, (fine_blk ? 4096u : 8192u) * sizeof(int16_t));
         }
@@ -1479,21 +1571,21 @@ __attribute__((noinline)) static void process_continuous_phase_hypothesis(
           slot.obs_count++;
           r->kt->mrc_accumulate_i16(slot.llr + s2 * 4096u, st->slice_llr, nullptr, 4096u);
           if (fine_blk) {
-            for (uint32_t b = 0u; b < 4096u; ++b) {
-              st->unit_llr[b] = slot.llr[(b * 997u) & 4095u];
-            }
-            int16_t cw_copy[2048];
-            uint32_t ok_cnt = 0u;
-            for (uint32_t u = 0u; u < 2u; ++u) {
-              std::memcpy(cw_copy, st->unit_llr + u * 2048u, sizeof(cw_copy));
+            for (uint32_t u = 0u; u < 2u && !r->transfer_complete; ++u) {
+              const uint16_t ubit = static_cast<uint16_t>(1u << u);
+              if ((slot.unit_done_mask & ubit) != 0u) continue;
+              const uint32_t u_base = u * 2048u;
+              for (uint32_t b = 0u; b < 2048u; ++b) {
+                st->unit_llr[b] = slot.llr[((u_base + b) * 997u) & 4095u];
+              }
               bobcat_verify_policy_t pol{};
               (void)bobcat_verify_policy_init(&pol);
               pol.fa_bits = 20u;
-  pol.odds_bits = 0u;
+              pol.odds_bits = 0u;
               bobcat_ldpc_hf_params_t lp{};
               lp.graph = BOBCAT_LDPC_C2_1024_2048;
               lp.iterations = 32u;
-              bobcat_rx_t rx{&pol, bobcat_llr_i16(cw_copy, 2048u), bobcat_llr_empty()};
+              bobcat_rx_t rx{&pol, bobcat_llr_i16(st->unit_llr, 2048u), bobcat_llr_empty()};
               bobcat_soft_result_t rep{};
               const bobcat_status_t bst = bobcat_ldpc_hf_decode(
                   &r->bobcat_ctx, &lp, &rx,
@@ -1501,16 +1593,19 @@ __attribute__((noinline)) static void process_continuous_phase_hypothesis(
                   {st->dec_msg, 128u}, &rep);
               if (bst == BOBCAT_OK && rep.verify.accepted == 1u) {
                 const uint32_t base_pkt_id = read_le32(st->dec_msg + 0u);
-                const uint32_t seed_guess  = r->fountain_initialized ? r->session_seed : r->cfg.session_seed;
-                whiten_strip_bytes(st->dec_msg, 128u, base_pkt_id, seed_guess);
-                const uint32_t raw_fbytes = read_le32(st->dec_msg + 4u);
-                const uint32_t wh_seed    = read_le32(st->dec_msg + 8u);
-                const uint32_t rx_crc     = read_le32(st->dec_msg + 12u);
+                const uint32_t raw_fbytes  = read_le32(st->dec_msg + 4u);
+                const uint32_t wh_seed     = read_le32(st->dec_msg + 8u);
+                if (r->fountain_initialized && wh_seed != r->session_seed) {
+                  stats->strips_vtc_rejected++;
+                  continue;
+                }
+                whiten_strip_bytes(st->dec_msg, 128u, base_pkt_id, wh_seed);
+                const uint32_t rx_crc = read_le32(st->dec_msg + 12u);
                 uint32_t calc_crc = airgap_crc32c(0u, st->dec_msg, 12u);
                 calc_crc = airgap_crc32c(calc_crc, st->dec_msg + kStripFrameHdrBytes, 112u);
-                if (calc_crc == rx_crc) {
+                if (calc_crc == rx_crc && continuous_fountain_block_bytes(raw_fbytes) == 112u) {
                   stats->strips_decoded_this_frame++;
-                  ++ok_cnt;
+                  slot.unit_done_mask |= ubit;
                   if (!r->transfer_complete &&
                       ensure_receiver_fountain(r, AIRGAP_PRESET_CONTINUOUS, false, 112u, raw_fbytes, wh_seed)) {
                     (void)push_verified_fountain_packets(r, base_pkt_id, 1u, st->dec_msg + kStripFrameHdrBytes);
@@ -1522,20 +1617,22 @@ __attribute__((noinline)) static void process_continuous_phase_hypothesis(
                 stats->strips_vtc_rejected++;
               }
             }
-            if (ok_cnt == 2u) slot.committed = 1u;
+            if (slot.unit_done_mask == 0x3u) slot.committed = 1u;
           } else if (slot.slice_seen_mask == 0x3u) {
-            if (decode_and_push_ldpc_bundle(r, st, slot.llr, 8192u, 4u, stats, nullptr)) {
+            if (decode_and_push_ldpc_bundle(r, st, slot.llr, 8192u, 4u, stats)) {
               slot.committed = 1u;
             }
           }
         }
       } else {
         auto &slot = st->l3_slots[phase][pair_idx & 7u];
-        if (st->sic_pass_active || !slot.occupied || slot.key_group != pair_idx) {
+        if (!slot.occupied || slot.key_group != pair_idx || slot.large_blk != lblk_tag) {
           slot.key_group = pair_idx;
           slot.occupied = 1u;
           slot.committed = 0u;
+          slot.large_blk = lblk_tag;
           slot.obs_count = 1u;
+          slot.unit_done_mask = 0u;
           slot.slice_seen_mask = 1u;
           std::memcpy(slot.llr, st->slice_llr, slice_bits * sizeof(int16_t));
         } else if (!slot.committed) {
@@ -1545,25 +1642,28 @@ __attribute__((noinline)) static void process_continuous_phase_hypothesis(
         }
         if (!slot.committed) {
           const uint32_t mask = slice_bits - 1u;
-          for (uint32_t b = 0u; b < slice_bits; ++b) {
-            st->unit_llr[b] = slot.llr[(b * 997u) & mask];
-          }
           const uint32_t n_units = slice_bits / ldpc_bits;
-          uint32_t ok_units = 0u;
+          const uint16_t full_mask = static_cast<uint16_t>((1u << n_units) - 1u);
           bobcat_verify_policy_t pol{};
           (void)bobcat_verify_policy_init(&pol);
           pol.fa_bits = 20u;
-  pol.odds_bits = 0u;
+          pol.odds_bits = 0u;
           pol.looks = n_cw_ldpc;
           bobcat_ldpc_hf_params_t lp{};
           lp.graph = BOBCAT_LDPC_C2_1024_2048;
           lp.iterations = 32u;
           for (uint32_t u = 0u; u < n_units && !r->transfer_complete; ++u) {
+            const uint16_t ubit = static_cast<uint16_t>(1u << u);
+            if ((slot.unit_done_mask & ubit) != 0u) continue;
+            const uint32_t u_base = u * ldpc_bits;
+            for (uint32_t b = 0u; b < ldpc_bits; ++b) {
+              st->unit_llr[b] = slot.llr[((u_base + b) * 997u) & mask];
+            }
             bool cw_ok = true;
             for (uint32_t cw = 0u; cw < n_cw_ldpc; ++cw) {
               bobcat_rx_t rx{
                   &pol,
-                  bobcat_llr_i16(st->unit_llr + (u * n_cw_ldpc + cw) * 2048u, 2048u),
+                  bobcat_llr_i16(st->unit_llr + cw * 2048u, 2048u),
                   bobcat_llr_empty()};
               bobcat_soft_result_t rep{};
               const bobcat_status_t bst = bobcat_ldpc_hf_decode(
@@ -1580,30 +1680,41 @@ __attribute__((noinline)) static void process_continuous_phase_hypothesis(
             const uint32_t inner_b = n_cw_ldpc * 128u;
             const uint32_t pay_b   = (n_cw_ldpc == 1u) ? 112u : 496u;
             const uint32_t bpid    = read_le32(st->dec_msg + 0u);
-            const uint32_t sguess  = r->fountain_initialized ? r->session_seed : r->cfg.session_seed;
-            whiten_strip_bytes(st->dec_msg, inner_b, bpid, sguess);
             const uint32_t rfbytes = read_le32(st->dec_msg + 4u);
             const uint32_t wseed   = read_le32(st->dec_msg + 8u);
-            const uint32_t rcrc    = read_le32(st->dec_msg + 12u);
+            if (r->fountain_initialized && wseed != r->session_seed) {
+              stats->strips_vtc_rejected++;
+              continue;
+            }
+            whiten_strip_bytes(st->dec_msg, inner_b, bpid, wseed);
+            const uint32_t rcrc = read_le32(st->dec_msg + 12u);
             uint32_t ccrc = airgap_crc32c(0u, st->dec_msg, 12u);
             ccrc = airgap_crc32c(ccrc, st->dec_msg + kStripFrameHdrBytes, pay_b);
-            if (ccrc != rcrc) {
+            if (ccrc != rcrc || continuous_fountain_block_bytes(rfbytes) != pay_b) {
               stats->strips_vtc_rejected++;
               continue;
             }
             stats->strips_decoded_this_frame++;
-            ++ok_units;
+            slot.unit_done_mask |= ubit;
             if (!r->transfer_complete &&
                 ensure_receiver_fountain(r, AIRGAP_PRESET_CONTINUOUS, false, pay_b, rfbytes, wseed)) {
               (void)push_verified_fountain_packets(r, bpid, 1u, st->dec_msg + kStripFrameHdrBytes);
             }
           }
-          if (ok_units == n_units) slot.committed = 1u;
+          if (slot.unit_done_mask == full_mask) slot.committed = 1u;
         }
       }
     }
 
-    // Update 4x4 coarse reconstruction C_hat on both pilot & data tiles AND save hard-decision signs into `hist_*_bits`
+    // Stage all 256 data-tile hard decisions BEFORE mutating st->chat_grid so coarse_parent_bj is 100% order-independent!
+    uint8_t *hptr = hist_level_ptr(st, phase, level);
+    for (uint32_t d = 0u; d < kContinuousDataTiles; ++d) {
+      const uint16_t tidx = kContMap.data_active_idx[d];
+      for (uint32_t m = 0u; m < n_modes; ++m) {
+        const bool pos = (obs_coarse(tidx, m) >= 0.0);
+        bit_set_msb(hptr, d * n_modes + m, pos ? 0u : 1u);
+      }
+    }
     int8_t psigns[128];
     for (uint32_t p = 0u; p < kContinuousPilotTiles; ++p) {
       const uint16_t tidx = kContMap.pilot_active_idx[p];
@@ -1612,14 +1723,11 @@ __attribute__((noinline)) static void process_continuous_phase_hypothesis(
       }
       apply_coarse_step_tile(kContMap.active[tidx].tx, kContMap.active[tidx].ty, level, psigns);
     }
-    uint8_t *hptr = hist_level_ptr(st, phase, level);
     int8_t dsigns[128];
     for (uint32_t d = 0u; d < kContinuousDataTiles; ++d) {
       const uint16_t tidx = kContMap.data_active_idx[d];
       for (uint32_t m = 0u; m < n_modes; ++m) {
-        const bool pos = (obs_coarse(tidx, m) >= 0.0);
-        dsigns[m] = pos ? int8_t{1} : int8_t{-1};
-        bit_set_msb(hptr, d * n_modes + m, pos ? 0u : 1u);
+        dsigns[m] = (bit_get_msb(hptr, d * n_modes + m) == 0u) ? int8_t{1} : int8_t{-1};
       }
       apply_coarse_step_tile(kContMap.active[tidx].tx, kContMap.active[tidx].ty, level, dsigns);
     }
@@ -1709,13 +1817,47 @@ __attribute__((noinline)) static void process_continuous_phase_hypothesis(
         const double q_est4 = gain_all / dpw_mode_unit_scale(prof, 4u, phase);
         st->hist_mtf[phase][4] = static_cast<float>(std::clamp(q_est4 / q_ref0, 0.0, 1.15));
       }
+      // Single-pass L4 data-tile observation + boundary regressor caching in StripScratch::cont_fine (+0 B arena!)
       uint8_t *hptr4 = hist_level_ptr(st, phase, 4u);
+      float *cache_y4   = r->scratch->cont_fine.l4_obs;
+      float *cache_hb4  = r->scratch->cont_fine.l4_hb;
+      uint8_t *cache_b4 = r->scratch->cont_fine.l4_bnd;
       for (uint32_t d = 0u; d < kContinuousDataTiles; ++d) {
         const uint16_t tidx = kContMap.data_active_idx[d];
-        for (uint32_t m = 0u; m < n_modes4; ++m) {
-          double hb = 1.0;
-          const double y = obs_l4(tidx, m, &hb);
-          bit_set_msb(hptr4, d * n_modes4 + m, (y >= 0.0) ? 0u : 1u);
+        const int16_t *tm = st->tile_modes + static_cast<size_t>(tidx) * 4096u;
+        const uint32_t gx_base = static_cast<uint32_t>(kContMap.active[tidx].tx) * 16u;
+        const uint32_t gy_base = static_cast<uint32_t>(kContMap.active[tidx].ty) * 16u;
+        float *y_dst  = cache_y4 + d * n_modes4;
+        float *hb_dst = cache_hb4 + d * 256u;
+        uint8_t *b_dst = cache_b4 + d * 256u;
+        for (uint32_t sq = 0u; sq < 256u; ++sq) {
+          const uint32_t by = sq >> 4u, bx = sq & 15u;
+          const uint32_t gx = gx_base + bx, gy = gy_base + by;
+          const double c_self = static_cast<double>(st->chat_grid[gy * GW + gx]);
+          const double hb = std::max(0.20, 1.0 - std::abs(c_self));
+          double corr = 0.0;
+          bool bnd = false;
+          if (phase == 0u) {
+            const double c_l = (gx > 0u) ? static_cast<double>(st->chat_grid[gy * GW + gx - 1u]) : c_self;
+            const double c_r = (gx + 1u < GW) ? static_cast<double>(st->chat_grid[gy * GW + gx + 1u]) : c_self;
+            bnd = (std::abs(c_l - c_self) + std::abs(c_r - c_self) > 0.05);
+            corr = ((c_l - c_self) - (c_r - c_self)) * leak_q12;
+          } else {
+            const double c_t = (gy > 0u) ? static_cast<double>(st->chat_grid[(gy - 1u) * GW + gx]) : c_self;
+            const double c_b = (gy + 1u < GH) ? static_cast<double>(st->chat_grid[(gy + 1u) * GW + gx]) : c_self;
+            bnd = (std::abs(c_t - c_self) + std::abs(c_b - c_self) > 0.05);
+            corr = 2.0 * ((c_t - c_self) - (c_b - c_self)) * leak_q12;
+          }
+          hb_dst[sq] = static_cast<float>(hb);
+          b_dst[sq]  = bnd ? 1u : 0u;
+          const double y0 = read_dpw_mode(tm, 4u, phase, sq) - corr;
+          y_dst[sq] = static_cast<float>(y0);
+          bit_set_msb(hptr4, d * n_modes4 + sq, (y0 >= 0.0) ? 0u : 1u);
+          if (phase == 0u) {
+            const double y1 = read_dpw_mode(tm, 4u, 0u, 256u + sq) - corr;
+            y_dst[256u + sq] = static_cast<float>(y1);
+            bit_set_msb(hptr4, d * n_modes4 + 256u + sq, (y1 >= 0.0) ? 0u : 1u);
+          }
         }
       }
 
@@ -1762,12 +1904,14 @@ __attribute__((noinline)) static void process_continuous_phase_hypothesis(
           }
 
           auto &slot4 = st->l4_slots[phase][pair_idx & 3u];
-          const bool fresh = st->sic_pass_active || (!slot4.occupied || slot4.key_group != pair_idx);
+          const bool fresh = (!slot4.occupied || slot4.key_group != pair_idx || slot4.large_blk != lblk_tag);
           if (fresh) {
             slot4.key_group = pair_idx;
             slot4.occupied = 1u;
             slot4.committed = 0u;
+            slot4.large_blk = lblk_tag;
             slot4.obs_count = 1u;
+            slot4.unit_done_mask = 0u;
             slot4.slice_seen_mask = 1u;
           } else if (!slot4.committed) {
             slot4.obs_count++;
@@ -1782,43 +1926,53 @@ __attribute__((noinline)) static void process_continuous_phase_hypothesis(
               const double A_z = A_zone[z];
               const double ve_i = ve_int_zone[z];
               const double ve_b = ve_bnd_zone[z];
+              const float *y_src  = cache_y4 + d * n_modes4;
+              const float *hb_src = cache_hb4 + d * 256u;
+              const uint8_t *b_src = cache_b4 + d * 256u;
               int16_t *dst_tile = slot4.llr + d * n_modes4;
-              for (uint32_t m = 0u; m < n_modes4; ++m) {
-                int16_t q16 = 0;
-                if (!glared) {
-                  double hb = 1.0;
-                  bool is_bnd = false;
-                  const double y = obs_l4(tidx, m, &hb, &is_bnd);
-                  const double mu = A_z * hb;
-                  const double v_e = is_bnd ? ve_b : ve_i;
-                  const double y_cap = 2.60 * std::max(1.0, mu);
-                  const double sc = 369.3299304675746 * (2.0 * mu / std::max({16.0, 0.35 * v_e, 0.035 * mu * mu}));
+              if (glared) {
+                if (fresh) std::memset(dst_tile, 0, n_modes4 * sizeof(int16_t));
+                continue;
+              }
+              for (uint32_t sq = 0u; sq < 256u; ++sq) {
+                const double hb = static_cast<double>(hb_src[sq]);
+                const double mu = A_z * hb;
+                const double v_e = (b_src[sq] != 0u) ? ve_b : ve_i;
+                const double y_cap = 2.60 * std::max(1.0, mu);
+                const double sc = 369.3299304675746 * (2.0 * mu / std::max({16.0, 0.35 * v_e, 0.035 * mu * mu}));
+                auto demap_one = [&](uint32_t m_idx) noexcept {
+                  const double y = static_cast<double>(y_src[m_idx]);
                   int32_t q = static_cast<int32_t>(std::lround(std::clamp(y, -y_cap, +y_cap) * sc));
                   if (q == 0) q = (y >= 0.0) ? 1 : -1;
-                  q16 = static_cast<int16_t>(std::clamp(q, -12000, +12000));
-                }
-                if (fresh) {
-                  dst_tile[m] = q16;
-                } else {
-                  const int32_t s32 = std::clamp(static_cast<int32_t>(dst_tile[m]) + static_cast<int32_t>(q16), -32767, +32767);
-                  dst_tile[m] = static_cast<int16_t>(s32);
-                }
+                  const int16_t q16 = static_cast<int16_t>(std::clamp(q, -12000, +12000));
+                  if (fresh) {
+                    dst_tile[m_idx] = q16;
+                  } else {
+                    const int32_t s32 = std::clamp(
+                        static_cast<int32_t>(dst_tile[m_idx]) + static_cast<int32_t>(q16), -32767, +32767);
+                    dst_tile[m_idx] = static_cast<int16_t>(s32);
+                  }
+                };
+                demap_one(sq);
+                if (phase == 0u) demap_one(256u + sq);
               }
             }
 
             const uint32_t n_units4 = tot_bits4 / 16384u;
+            const uint16_t full_mask4 = static_cast<uint16_t>((1u << n_units4) - 1u);
             const uint32_t bmask4 = tot_bits4 - 1u;
-            uint32_t ok4 = 0u;
             for (uint32_t u = 0u; u < n_units4 && !r->transfer_complete; ++u) {
+              const uint16_t ubit = static_cast<uint16_t>(1u << u);
+              if ((slot4.unit_done_mask & ubit) != 0u) continue;
               const uint32_t u_base = u * 16384u;
               for (uint32_t b = 0u; b < 16384u; ++b) {
                 st->unit_llr[b] = slot4.llr[((u_base + b) * 997u) & bmask4];
               }
               if (decode_and_push_tpc_unit(r, st, st->unit_llr, stats)) {
-                ++ok4;
+                slot4.unit_done_mask |= ubit;
               }
             }
-            if (ok4 == n_units4) slot4.committed = 1u;
+            if (slot4.unit_done_mask == full_mask4) slot4.committed = 1u;
           }
         }
       }
@@ -1920,6 +2074,43 @@ __attribute__((noinline)) static void process_continuous_phase_hypothesis(
             ve_zone[z] = (cnt_z[z] >= 32u) ? (var_z[z] / cnt_z[z]) : var_all;
           }
 
+          // Sequential-tile L5 LLR synthesis in StripScratch::cont_fine.l5_llr (+0 B workspace, L1 cache streaming!)
+          int16_t *l5_wire_llr = r->scratch->cont_fine.l5_llr;
+          for (uint32_t d = 0u; d < kContinuousDataTiles; ++d) {
+            const uint16_t tidx = kContMap.data_active_idx[d];
+            if (st->tile_glare[tidx] != 0u) continue;
+            const uint32_t z = kContMap.active[tidx].zone;
+            const double A_z = A_zone[z];
+            const double v_e = ve_zone[z];
+            const uint32_t gx_base = static_cast<uint32_t>(kContMap.active[tidx].tx) * 16u;
+            const uint32_t gy_base = static_cast<uint32_t>(kContMap.active[tidx].ty) * 16u;
+            int16_t *dst_tile = l5_wire_llr + d * n_modes5;
+            for (uint32_t by = 0u; by < 16u; ++by) {
+              const uint32_t gy = gy_base + by;
+              for (uint32_t bx = 0u; bx < 16u; ++bx) {
+                const uint32_t gx = gx_base + bx;
+                const double c_self = static_cast<double>(st->chat_grid[gy * GW + gx]);
+                const double hb = std::max(0.20, 1.0 - std::abs(c_self));
+                const double mu = A_z * hb;
+                const double sc = 369.3299304675746 * (2.0 * mu / std::max({16.0, 0.35 * v_e, 0.035 * mu * mu}));
+                for (uint32_t dy = 0u; dy < 2u; ++dy) {
+                  for (uint32_t dx = 0u; dx < 2u; ++dx) {
+                    const uint32_t sq5 = ((by * 2u + dy) << 5u) | (bx * 2u + dx);
+                    auto demap_l5 = [&](uint32_t m_idx) noexcept {
+                      double dummy_hb = 1.0;
+                      const double y = obs_l5(tidx, m_idx, &dummy_hb);
+                      int32_t q = static_cast<int32_t>(std::lround(y * sc));
+                      if (q == 0) q = (y >= 0.0) ? 1 : -1;
+                      dst_tile[m_idx] = static_cast<int16_t>(std::clamp(q, -12000, +12000));
+                    };
+                    demap_l5(sq5);
+                    if (phase == 0u) demap_l5(1024u + sq5);
+                  }
+                }
+              }
+            }
+          }
+
           const uint32_t n_units5   = phase ? 8u : 16u;
           const uint32_t bytes_tile = n_modes5 >> 3u;
           const uint32_t tot_bytes5 = kContinuousDataTiles * bytes_tile;
@@ -1933,7 +2124,6 @@ __attribute__((noinline)) static void process_continuous_phase_hypothesis(
                 const uint32_t src_byte  = u_base + j * 16u + cw;
                 const uint32_t wire_byte = (src_byte * 997u) & bmask5;
                 const uint32_t d_ord     = wire_byte / bytes_tile;
-                const uint32_t m_base    = (wire_byte % bytes_tile) * 8u;
                 const uint16_t tidx      = kContMap.data_active_idx[d_ord];
                 const uint32_t dst_byte  = cw * 255u + j;
 
@@ -1941,19 +2131,10 @@ __attribute__((noinline)) static void process_continuous_phase_hypothesis(
                   st->unit_erasure[dst_byte] = 1u;
                   std::memset(st->unit_llr + dst_byte * 8u, 0, 8u * sizeof(int16_t));
                 } else {
-                  const uint32_t z = kContMap.active[tidx].zone;
-                  const double A_z = A_zone[z];
-                  const double v_e = ve_zone[z];
-                  int16_t *dllr = st->unit_llr + dst_byte * 8u;
-                  for (uint32_t b = 0u; b < 8u; ++b) {
-                    double hb = 1.0;
-                    const double y = obs_l5(tidx, m_base + b, &hb);
-                    const double mu = A_z * hb;
-                    const double sc = 369.3299304675746 * (2.0 * mu / std::max({16.0, 0.35 * v_e, 0.035 * mu * mu}));
-                    int32_t q = static_cast<int32_t>(std::lround(y * sc));
-                    if (q == 0) q = (y >= 0.0) ? 1 : -1;
-                    dllr[b] = static_cast<int16_t>(std::clamp(q, -12000, +12000));
-                  }
+                  std::memcpy(
+                      st->unit_llr + dst_byte * 8u,
+                      l5_wire_llr + wire_byte * 8u,
+                      8u * sizeof(int16_t));
                 }
               }
             }
@@ -2054,11 +2235,11 @@ __attribute__((noinline)) airgap_status_t render_continuous_frame(
   }
 
   // 3. Bottom band y in [898, 934): 5-knot static PWL gray staircase + 2-patch temporal step pilot
-  const int32_t knot_lo_q12 = std::clamp(kMidLinearQ12 - amp_q12, 4, 4091);
-  const int32_t knot_hi_q12 = std::clamp(kMidLinearQ12 + amp_q12, 4, 4091);
+  const int32_t knot_lo_q12 = std::clamp(kMidLinearQ12 - amp_q12, 4, 3960);
+  const int32_t knot_hi_q12 = std::clamp(kMidLinearQ12 + amp_q12, 4, 3960);
   for (uint32_t g = 0u; g < 5u; ++g) {
     const int32_t g_q12 = std::clamp(
-        kMidLinearQ12 + static_cast<int32_t>(std::lround(kPwl5KnotNormX[g] * amp_q12)), 4, 4091);
+        kMidLinearQ12 + static_cast<int32_t>(std::lround(kPwl5KnotNormX[g] * amp_q12)), 4, 3960);
     fill_rect_q12(fb, stride, pixfmt, 196u + g * 92u, 898u, 88u, 36u, g_q12);
   }
   const uint32_t step_m4 = frame_seq & 3u;
@@ -2071,10 +2252,10 @@ __attribute__((noinline)) airgap_status_t render_continuous_frame(
   uint8_t hdr_cw3[3] = {};
   if (!encode_cont_golay_hdr24(
           sender->bobcat_ctx, sender->bobcat_ws, sender->bobcat_ws_bytes,
-          pair_idx & 0xFFu, far_mode, phase, hdr_cw3)) {
+          pair_idx & 0xFFu, far_mode, large_blk, phase, hdr_cw3)) {
     return AIRGAP_ERR_INTERNAL;
   }
-  const int32_t hdr_hi = std::clamp(kMidLinearQ12 + static_cast<int32_t>(std::lround(1660.0 * depth_sc)), 4, 4091);
+  const int32_t hdr_hi = std::clamp(kMidLinearQ12 + static_cast<int32_t>(std::lround(1660.0 * depth_sc)), 4, 3960);
   const int32_t hdr_lo = std::clamp(kMidLinearQ12 - static_cast<int32_t>(std::lround(1660.0 * depth_sc)), 4, 4091);
 
   for (uint32_t band = 0u; band < 2u; ++band) {
@@ -2149,46 +2330,74 @@ __attribute__((noinline)) airgap_status_t render_continuous_frame(
       }
     }
 
-    std::memset(tx->tile_f, 0, sizeof(tx->tile_f));
-    for (uint32_t level = 4u; level < 6u; ++level) {
-      const uint32_t p = 32u >> level;
-      const uint32_t M = 1u << level;
-      const uint32_t sq_tot = M * M;
-      const float w = static_cast<float>(prof.wf[level - 4u]);
-      for (uint32_t my = 0u; my < M; ++my) {
-        for (uint32_t mx = 0u; mx < M; ++mx) {
-          const uint32_t sq = my * M + mx;
-          const int32_t s0 = bit_to_sign(get_bit(level, sq));
-          const int32_t s1 = (phase == 0u) ? bit_to_sign(get_bit(level, sq_tot + sq)) : s0;
-          const uint32_t y0 = my * 2u * p;
-          const uint32_t x0 = mx * 2u * p;
-          for (uint32_t dy = 0u; dy < 2u * p; ++dy) {
-            float *frow = tx->tile_f + (y0 + dy) * 64u + x0;
-            for (uint32_t dx = 0u; dx < 2u * p; ++dx) {
-              const float sg = (phase == 0u)
-                  ? static_cast<float>(((dx < p) ? +1 : -1) * ((dy < p) ? s0 : s1))
-                  : static_cast<float>(((dy < p) ? +1 : -1) * s0);
-              frow[dx] += w * sg;
+    // Direct 4x4 block sRGB synthesis (Rank #3): only 4 signed (L4, L5) states exist per 4x4 block!
+    const float w4 = static_cast<float>(prof.wf[0]);
+    const float w5 = static_cast<float>(prof.wf[1]);
+    const float f_states[4] = {
+        (+w4) + (+w5),
+        (+w4) + (-w5),
+        (-w4) + (+w5),
+        (-w4) + (-w5),
+    };
+    const uint32_t px0 = kContinuousMarginPx + static_cast<uint32_t>(ti.tx) * 64u;
+    const uint32_t py0 = kContinuousMarginPx + static_cast<uint32_t>(ti.ty) * 64u;
+    const bool fast32 = (pixfmt == AIRGAP_PIXFMT_RGBA8 || pixfmt == AIRGAP_PIXFMT_BGRA8);
+
+    for (uint32_t by = 0u; by < 16u; ++by) {
+      uint8_t *rows4[4] = {
+          fb + static_cast<ptrdiff_t>(py0 + by * 4u + 0u) * stride,
+          fb + static_cast<ptrdiff_t>(py0 + by * 4u + 1u) * stride,
+          fb + static_cast<ptrdiff_t>(py0 + by * 4u + 2u) * stride,
+          fb + static_cast<ptrdiff_t>(py0 + by * 4u + 3u) * stride,
+      };
+      for (uint32_t bx = 0u; bx < 16u; ++bx) {
+        const uint32_t sq4 = by * 16u + bx;
+        const float c = tx->tile_c4[sq4];
+        const float rem = 1.0f - std::abs(c);
+        uint8_t sv4[4];
+        uint32_t px32[4];
+        for (uint32_t k = 0u; k < 4u; ++k) {
+          const float x = c + rem * f_states[k];
+          const int32_t lin_q12 = std::clamp(
+              kMidLinearQ12 + static_cast<int32_t>(std::lround(static_cast<double>(x) * amp_q12)),
+              0, 3960);
+          const uint8_t sv = lut[lin_q12];
+          sv4[k] = sv;
+          px32[k] = 0xFF000000u |
+                    (static_cast<uint32_t>(sv) << 16u) |
+                    (static_cast<uint32_t>(sv) << 8u)  |
+                    static_cast<uint32_t>(sv);
+        }
+
+        const int32_t s4_0 = bit_to_sign(get_bit(4u, sq4));
+        const int32_t s4_1 = (phase == 0u) ? bit_to_sign(get_bit(4u, 256u + sq4)) : s4_0;
+        const uint32_t bx_px = px0 + bx * 4u;
+
+        for (uint32_t qy = 0u; qy < 2u; ++qy) {
+          const uint32_t my5 = by * 2u + qy;
+          const int32_t s4_y = (phase == 0u) ? ((qy == 0u) ? s4_0 : s4_1) : ((qy == 0u) ? s4_0 : -s4_0);
+          for (uint32_t qx = 0u; qx < 2u; ++qx) {
+            const uint32_t sq5 = my5 * 32u + (bx * 2u + qx);
+            const int32_t s5_0 = bit_to_sign(get_bit(5u, sq5));
+            const int32_t s5_1 = (phase == 0u) ? bit_to_sign(get_bit(5u, 1024u + sq5)) : s5_0;
+            const uint32_t k4 = ((phase == 0u) ? ((qx == 0u) ? s4_y : -s4_y) : s4_y) < 0 ? 2u : 0u;
+
+            for (uint32_t sy = 0u; sy < 2u; ++sy) {
+              uint8_t *rptr = rows4[qy * 2u + sy];
+              const int32_t s5_y = (phase == 0u) ? ((sy == 0u) ? s5_0 : s5_1) : ((sy == 0u) ? s5_0 : -s5_0);
+              const uint32_t idx0 = k4 | ((((phase == 0u) ? +s5_y : s5_y) < 0) ? 1u : 0u);
+              const uint32_t idx1 = k4 | ((((phase == 0u) ? -s5_y : s5_y) < 0) ? 1u : 0u);
+              const uint32_t x_left = bx_px + qx * 2u;
+              if (fast32) {
+                std::memcpy(rptr + static_cast<size_t>(x_left) * 4u,      &px32[idx0], 4u);
+                std::memcpy(rptr + static_cast<size_t>(x_left + 1u) * 4u, &px32[idx1], 4u);
+              } else {
+                write_pixel_any(rptr, x_left,      pixfmt, sv4[idx0], sv4[idx0], sv4[idx0]);
+                write_pixel_any(rptr, x_left + 1u, pixfmt, sv4[idx1], sv4[idx1], sv4[idx1]);
+              }
             }
           }
         }
-      }
-    }
-
-    const uint32_t px0 = kContinuousMarginPx + static_cast<uint32_t>(ti.tx) * 64u;
-    const uint32_t py0 = kContinuousMarginPx + static_cast<uint32_t>(ti.ty) * 64u;
-    for (uint32_t ly = 0u; ly < 64u; ++ly) {
-      uint8_t *row_ptr = fb + static_cast<ptrdiff_t>(py0 + ly) * stride;
-      const uint32_t by = ly >> 2u;
-      const float *frow = tx->tile_f + ly * 64u;
-      for (uint32_t lx = 0u; lx < 64u; ++lx) {
-        const float c = tx->tile_c4[by * 16u + (lx >> 2u)];
-        const float x = c + (1.0f - std::abs(c)) * frow[lx];
-        const int32_t lin_q12 = std::clamp(
-            kMidLinearQ12 + static_cast<int32_t>(std::lround(static_cast<double>(x) * amp_q12)),
-            0, 4095);
-        const uint8_t sv = lut[lin_q12];
-        write_pixel_any(row_ptr, px0 + lx, pixfmt, sv, sv, sv);
       }
     }
   }
@@ -2224,10 +2433,11 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
   std::memcpy(stats.corners_xy, reg.screen_quad, sizeof(stats.corners_xy));
 
   // 1. Sample 5-knot static gray staircase at (240 + g*92, 916) and build zero-parameter 5-knot PWL inverse LUT
-  auto sample_patch_rgb = [&](double cx, double cy, double rx, double ry, double out_rgb[3]) noexcept -> bool {
+  auto sample_patch_rgb = [&](double cx, double cy, double rx, double ry, uint32_t knot_idx, double out_rgb[3]) noexcept -> bool {
     double sr = 0.0, sg = 0.0, sb = 0.0;
     uint32_t cnt = 0u;
-    bool glare = false;
+    uint32_t hard_clip = 0u;
+    uint32_t spec_glare = 0u;
     for (int iy = -2; iy <= 2; ++iy) {
       for (int ix = -2; ix <= 2; ++ix) {
         double u = 0.0, v = 0.0;
@@ -2243,15 +2453,17 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
         else if (pixfmt == AIRGAP_PIXFMT_BGRA8) { b = row[xi * 4 + 0]; g = row[xi * 4 + 1]; r = row[xi * 4 + 2]; }
         else if (pixfmt == AIRGAP_PIXFMT_RGB8)  { r = row[xi * 3 + 0]; g = row[xi * 3 + 1]; b = row[xi * 3 + 2]; }
         else                                    { r = g = b = row[xi]; }
-        if (r >= kGlareThresholdDn || g >= kGlareThresholdDn || b >= kGlareThresholdDn) {
-          glare = true;
+        if (r == 255u || g == 255u || b == 255u) {
+          ++hard_clip;
+        } else if (knot_idx < 4u && (r >= kGlareThresholdDn || g >= kGlareThresholdDn || b >= kGlareThresholdDn)) {
+          ++spec_glare;
         } else {
           sr += r; sg += g; sb += b;
           ++cnt;
         }
       }
     }
-    if (glare || cnt < 12u) return false;
+    if (spec_glare > 4u || hard_clip > 12u || cnt < 10u) return false;
     const double inv = 1.0 / static_cast<double>(cnt);
     out_rgb[0] = sr * inv;
     out_rgb[1] = sg * inv;
@@ -2259,24 +2471,62 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
     return true;
   };
 
+  static constexpr double kNominalKnotDn[5] = {48.0, 136.0, 183.0, 217.0, 243.0};
   double dn_c[3][5] = {};
-  bool all_ok = true;
+  bool knot_have[5] = {};
+  uint32_t valid_knots = 0u;
   for (uint32_t g = 0u; g < 5u; ++g) {
     const double cx = 240.0 + static_cast<double>(g) * 92.0;
     double rgb_p[3] = {};
-    if (sample_patch_rgb(cx, 916.0, 20.0, 8.0, rgb_p)) {
+    if (sample_patch_rgb(cx, 916.0, 20.0, 8.0, g, rgb_p)) {
       for (int c = 0; c < 3; ++c) {
-        dn_c[c][g] = st->has_prev_gray ? (0.20 * st->prev_gray_dn[c][g] + 0.80 * rgb_p[c]) : rgb_p[c];
+        dn_c[c][g] = st->has_prev_gray_knot[g]
+            ? (0.20 * st->prev_gray_dn[c][g] + 0.80 * rgb_p[c])
+            : rgb_p[c];
+        st->prev_gray_dn[c][g] = dn_c[c][g];
       }
-    } else if (st->has_prev_gray) {
+      st->has_prev_gray_knot[g] = true;
+      knot_have[g] = true;
+      ++valid_knots;
+    } else if (st->has_prev_gray_knot[g]) {
       for (int c = 0; c < 3; ++c) dn_c[c][g] = st->prev_gray_dn[c][g];
-    } else {
-      all_ok = false;
+      knot_have[g] = true;
+      ++valid_knots;
     }
   }
-  if (all_ok) {
-    std::memcpy(st->prev_gray_dn, dn_c, sizeof(dn_c));
-    st->has_prev_gray = true;
+  if (valid_knots < 5u) {
+    if (valid_knots >= 2u) {
+      for (int c = 0; c < 3; ++c) {
+        for (uint32_t g = 0u; g < 5u; ++g) {
+          if (knot_have[g]) continue;
+          if (g == 4u && knot_have[3] && knot_have[2]) {
+            dn_c[c][4] = std::clamp(dn_c[c][3] + 0.83 * (dn_c[c][3] - dn_c[c][2]),
+                                    dn_c[c][3] + 2.0, 254.8);
+          } else if (g == 0u && knot_have[1] && knot_have[2]) {
+            dn_c[c][0] = std::clamp(dn_c[c][1] - 1.85 * (dn_c[c][2] - dn_c[c][1]),
+                                    1.0, std::max(1.0, dn_c[c][1] - 2.0));
+          } else {
+            int lo = static_cast<int>(g) - 1;
+            while (lo >= 0 && !knot_have[lo]) --lo;
+            int hi = static_cast<int>(g) + 1;
+            while (hi < 5 && !knot_have[hi]) ++hi;
+            if (lo >= 0 && hi < 5) {
+              const double t = (kNominalKnotDn[g] - kNominalKnotDn[lo]) /
+                               (kNominalKnotDn[hi] - kNominalKnotDn[lo]);
+              dn_c[c][g] = dn_c[c][lo] + t * (dn_c[c][hi] - dn_c[c][lo]);
+            } else if (lo >= 0) {
+              dn_c[c][g] = std::min(254.8, dn_c[c][lo] + (kNominalKnotDn[g] - kNominalKnotDn[lo]));
+            } else if (hi < 5) {
+              dn_c[c][g] = std::max(1.0, dn_c[c][hi] - (kNominalKnotDn[hi] - kNominalKnotDn[g]));
+            }
+          }
+        }
+      }
+    } else {
+      for (int c = 0; c < 3; ++c) {
+        for (uint32_t g = 0u; g < 5u; ++g) dn_c[c][g] = kNominalKnotDn[g];
+      }
+    }
   }
 
   int16_t lut_r[256], lut_g[256], lut_b[256];
@@ -2372,7 +2622,7 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
     const uint32_t fseq_first = hyps[ph_first].fseq;
     if (fseq_first >= 1u) {
       double u_r_c = 0.0, u_f_c = 0.0, c_p_c = 0.0;
-      estimate_lcd_step_taus(fseq_first, y_step0, y_step1, &u_r_c, &u_f_c, &c_p_c);
+      estimate_lcd_step_taus(fseq_first, y_step0, y_step1, 0.50, &u_r_c, &u_f_c, &c_p_c);
       if (st->has_lcd_ema && c_p_c < 0.02) {
         u_r_c = st->ema_u_r;
         u_f_c = st->ema_u_f;
@@ -2386,12 +2636,13 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
         const uint32_t pair_prev  = (fseq_first - 1u) >> 1u;
         const uint32_t pair_first = fseq_first >> 1u;
         const bool far_m = hyps[ph_first].far_profile;
+        const bool lrg_m = hyps[ph_first].large_block;
         if (encode_cont_golay_hdr24(
                 receiver->bobcat_ctx, receiver->bobcat_ws, receiver->bobcat_ws_bytes,
-                pair_prev & 0xFFu, far_m, ph_second, cw_prev) &&
+                pair_prev & 0xFFu, far_m, lrg_m, ph_second, cw_prev) &&
             encode_cont_golay_hdr24(
                 receiver->bobcat_ctx, receiver->bobcat_ws, receiver->bobcat_ws_bytes,
-                pair_first & 0xFFu, far_m, ph_first, cw_first)) {
+                pair_first & 0xFFu, far_m, lrg_m, ph_first, cw_first)) {
           double wr = 0.0, er = 0.0, wf = 0.0, ef = 0.0;
           lcd_rc_coeffs(u_r_c, &wr, &er);
           lcd_rc_coeffs(u_f_c, &wf, &ef);
@@ -2430,13 +2681,6 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
     }
   }
 
-  for (uint32_t ph = 0u; ph < 2u; ++ph) {
-    if (hyps[ph].valid) {
-      st->last_pair_idx = hyps[ph].pair_idx;
-      st->has_last_pair = true;
-    }
-  }
-
   if (!hyps[0].valid && !hyps[1].valid) {
     receiver->last_rx_locked = false;
     receiver->zero_decode_streak++;
@@ -2447,8 +2691,50 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
     return AIRGAP_NEED_MORE;
   }
 
-  // 3. Resample all 296 64x64 linearized photon tiles (using 2x2 stratified supersampling on >1.35x 4K sensors!)
+  // Confirmed M17 Golay+CRC Continuous header -> safe to latch Continuous preset & flush stale MRC slots on >32-pair dropouts!
+  receiver->active_preset = AIRGAP_PRESET_CONTINUOUS;
+  receiver->active_grid = AIRGAP_GRID_COARSE_69X40;
+  bool big_gap = false;
+  for (uint32_t ph = 0u; ph < 2u; ++ph) {
+    if (hyps[ph].valid) {
+      if (st->has_last_pair && (hyps[ph].pair_delta < -32 || hyps[ph].pair_delta > 32)) {
+        big_gap = true;
+      }
+      st->last_pair_idx = hyps[ph].pair_idx;
+      st->has_last_pair = true;
+    }
+  }
+  if (big_gap) {
+    st->hist_valid[0] = false;
+    st->hist_valid[1] = false;
+    for (uint32_t p = 0u; p < 2u; ++p) {
+      for (auto &s0 : st->l0_slots[p]) s0.occupied = 0u;
+      for (auto &s1 : st->l1_slots[p]) s1.occupied = 0u;
+      for (auto &s2 : st->l2_slots[p]) s2.occupied = 0u;
+      for (auto &s3 : st->l3_slots[p]) s3.occupied = 0u;
+      for (auto &s4 : st->l4_slots[p]) s4.occupied = 0u;
+    }
+  }
+
+  // 3. Pre-linearize active camera ROI ONCE into receiver->caracal_ws (+0 B workspace!) and resample all 296 64x64 tiles!
+  uint32_t x_lo = 0u, x_hi = width - 1u, y_lo = 0u, y_hi = height - 1u;
+  if (std::abs(reg.radial_k1) < 1e-4) {
+    const double umin_q = std::min({reg.screen_quad[0], reg.screen_quad[2], reg.screen_quad[4], reg.screen_quad[6]});
+    const double umax_q = std::max({reg.screen_quad[0], reg.screen_quad[2], reg.screen_quad[4], reg.screen_quad[6]});
+    const double vmin_q = std::min({reg.screen_quad[1], reg.screen_quad[3], reg.screen_quad[5], reg.screen_quad[7]});
+    const double vmax_q = std::max({reg.screen_quad[1], reg.screen_quad[3], reg.screen_quad[5], reg.screen_quad[7]});
+    x_lo = static_cast<uint32_t>(std::clamp(static_cast<int32_t>(std::floor(umin_q)) - 8, 0, static_cast<int32_t>(width) - 1));
+    x_hi = static_cast<uint32_t>(std::clamp(static_cast<int32_t>(std::ceil(umax_q)) + 8,  0, static_cast<int32_t>(width) - 1));
+    y_lo = static_cast<uint32_t>(std::clamp(static_cast<int32_t>(std::floor(vmin_q)) - 8, 0, static_cast<int32_t>(height) - 1));
+    y_hi = static_cast<uint32_t>(std::clamp(static_cast<int32_t>(std::ceil(vmax_q)) + 8,  0, static_cast<int32_t>(height) - 1));
+  }
+  auto *lin_plane = reinterpret_cast<uint16_t *>(receiver->caracal_ws);
+  build_linearized_camera_plane(
+      pixels, pixfmt, width, stride_bytes,
+      y_lo, y_hi, x_lo, x_hi, lut_r, lut_g, lut_b, lin_plane);
+
   const bool supersample_2x2 = (reg.cam_px_per_disp_px > 1.35);
+  const uint32_t total_tile_samples = supersample_2x2 ? 16384u : 4096u;
   for (uint32_t tidx = 0u; tidx < kContinuousActiveTiles; ++tidx) {
     const auto &ti = kContMap.active[tidx];
     const double x0 = static_cast<double>(kContinuousMarginPx + static_cast<uint32_t>(ti.tx) * 64u);
@@ -2464,7 +2750,8 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
     }
 
     int16_t *dst = st->tile_in_q12 + static_cast<size_t>(tidx) * 4096u;
-    bool glare = false;
+    bool off_cam = false;
+    uint32_t glare_cnt = 0u;
 
     for (uint32_t by = 0u; by < 8u; ++by) {
       for (uint32_t bx = 0u; bx < 8u; ++bx) {
@@ -2483,9 +2770,10 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
             double u = ul, v = vl;
             for (uint32_t sx = 0u; sx < 8u; ++sx, u += du, v += dv) {
               int32_t q = 0;
-              if (sample_luma_q12_lut(pixels, pixfmt, width, height, stride_bytes, lut_r, lut_g, lut_b, u, v, &q)) {
-                glare = true;
-              }
+              bool oob = false, pgl = false;
+              sample_luma_q12_plane(lin_plane, width, height, u, v, &q, &oob, &pgl);
+              if (oob) off_cam = true;
+              if (pgl) ++glare_cnt;
               drow[sx] = static_cast<int16_t>(q);
             }
           } else {
@@ -2498,11 +2786,11 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
                 for (int qx = 0; qx < 2; ++qx) {
                   const double tx_f = (static_cast<double>(sx) + (qx ? 0.25 : -0.25)) * 0.125;
                   int32_t q = 0;
-                  if (sample_luma_q12_lut(
-                          pixels, pixfmt, width, height, stride_bytes, lut_r, lut_g, lut_b,
-                          ul + (ur - ul) * tx_f, vl + (vr - vl) * tx_f, &q)) {
-                    glare = true;
-                  }
+                  bool oob = false, pgl = false;
+                  sample_luma_q12_plane(
+                      lin_plane, width, height, ul + (ur - ul) * tx_f, vl + (vr - vl) * tx_f, &q, &oob, &pgl);
+                  if (oob) off_cam = true;
+                  if (pgl) ++glare_cnt;
                   acc_q += q;
                 }
               }
@@ -2512,7 +2800,7 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
         }
       }
     }
-    st->tile_glare[tidx] = glare ? 1u : 0u;
+    st->tile_glare[tidx] = (off_cam || (glare_cnt * 20u >= total_tile_samples * 11u)) ? 1u : 0u;
   }
 
   // 4. Execute SIMD bottom-up 6-level 4,095-DoF DPW-Tree demodulator across all 296 64x64 super-cells!
@@ -2525,7 +2813,6 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
   // 5. Demodulate & decode first-half refresh `order[0]`, then apply temporal LCD/VA DFE before `order[1]`!
   double snr_db_acc = 0.0;
   uint32_t snr_cnt = 0u;
-  double ph_gain[2] = {0.0, 0.0};
 
   uint32_t order[2] = {0u, 1u};
   if (hyps[0].valid && hyps[1].valid && static_cast<int32_t>(hyps[1].fseq - hyps[0].fseq) < 0) {
@@ -2533,12 +2820,17 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
     order[1] = 0u;
   }
 
+  const double blend_alpha_hdr =
+      (hyps[0].valid && hyps[1].valid && (hyps[0].rms + hyps[1].rms) > 1e-3)
+          ? (hyps[order[1]].rms / (hyps[0].rms + hyps[1].rms))
+          : 0.50;
+
   const bool is_adjacent_pair =
       hyps[0].valid && hyps[1].valid && (hyps[order[1]].fseq == hyps[order[0]].fseq + 1u);
   double active_u_r = 0.0, active_u_f = 0.0, active_c_p = 0.0;
   if (is_adjacent_pair) {
     double obs_ur = 0.0, obs_uf = 0.0, obs_cp = 0.0;
-    estimate_lcd_step_taus(hyps[order[0]].fseq, y_step0, y_step1, &obs_ur, &obs_uf, &obs_cp);
+    estimate_lcd_step_taus(hyps[order[0]].fseq, y_step0, y_step1, blend_alpha_hdr, &obs_ur, &obs_uf, &obs_cp);
     if (st->has_lcd_ema) {
       st->ema_u_r = 0.60 * st->ema_u_r + 0.40 * obs_ur;
       st->ema_u_f = 0.60 * st->ema_u_f + 0.40 * obs_uf;
@@ -2556,14 +2848,13 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
     stats.estimated_ghost_beta = active_c_p;
   }
 
-  st->sic_pass_active = false;
   const uint32_t ph0 = order[0];
   const uint32_t ph1 = order[1];
 
   // Pass 1: Demodulate first-half refresh (`order[0]`) directly on raw `dpw_tree64_q12(tile_in_q12)`!
   if (hyps[ph0].valid) {
     process_continuous_phase_hypothesis(
-        receiver, st, reg, hyps[ph0], ph0, &stats, &snr_db_acc, &snr_cnt, &ph_gain[ph0]);
+        receiver, st, reg, hyps[ph0], ph0, &stats, &snr_db_acc, &snr_cnt);
   }
 
   // Pass 2: Demodulate second-half refresh (`order[1]`), running temporal LCD DFE / 2-slope VA-LCD RC inverse!
@@ -2575,11 +2866,16 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
       stats.strips_dfgc_applied++;
     }
     process_continuous_phase_hypothesis(
-        receiver, st, reg, hyps[ph1], ph1, &stats, &snr_db_acc, &snr_cnt, &ph_gain[ph1]);
+        receiver, st, reg, hyps[ph1], ph1, &stats, &snr_db_acc, &snr_cnt);
   }
 
   // Update receiver optical telemetry & return-beacon feedback recommender
   receiver->last_rx_locked = true;
+  if (stats.strips_decoded_this_frame > 0u) {
+    receiver->zero_decode_streak = 0u;
+  } else {
+    receiver->zero_decode_streak++;
+  }
   receiver->last_cam_px_per_disp_px = reg.cam_px_per_disp_px;
   receiver->last_measured_px_per_cell = reg.measured_px_per_cell;
   const double mean_snr_db = (snr_cnt > 0u) ? (snr_db_acc / static_cast<double>(snr_cnt)) : 0.0;
@@ -2610,6 +2906,7 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
   stats.transfer_complete = receiver->transfer_complete ? 1u : 0u;
 
   if (out_stats != nullptr) *out_stats = stats;
+  if (receiver->corrupt_payload) return AIRGAP_ERR_CORRUPT_PAYLOAD;
   return receiver->transfer_complete ? AIRGAP_COMPLETE : AIRGAP_NEED_MORE;
 }
 

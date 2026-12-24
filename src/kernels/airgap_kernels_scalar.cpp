@@ -159,7 +159,7 @@ static const KernelTable kScalarTable = {
     &dpw_tree64_batch_scalar,
 };
 
-#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+#if defined(AIRGAP_HAS_AVX2)
 static bool cpu_has_avx2() noexcept {
 #if defined(__GNUC__) || defined(__clang__)
   __builtin_cpu_init();
@@ -168,7 +168,9 @@ static bool cpu_has_avx2() noexcept {
   return false;
 #endif
 }
+#endif
 
+#if defined(AIRGAP_HAS_AVX512BW)
 static bool cpu_has_avx512bw() noexcept {
 #if defined(__GNUC__) || defined(__clang__)
   __builtin_cpu_init();

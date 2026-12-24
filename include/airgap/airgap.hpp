@@ -14,6 +14,29 @@
 
 namespace airgap {
 
+template <typename T>
+struct Result {
+  airgap_status_t status = AIRGAP_OK;
+  T value{};
+
+  [[nodiscard]] constexpr bool ok() const noexcept { return status == AIRGAP_OK; }
+  [[nodiscard]] constexpr explicit operator bool() const noexcept { return ok(); }
+};
+
+[[nodiscard]] inline Result<size_t> sender_workspace_bytes(
+    const airgap_config_t &cfg, size_t payload_bytes) noexcept {
+  size_t bytes = 0u;
+  const airgap_status_t st = airgap_sender_workspace_size(&cfg, payload_bytes, &bytes);
+  return {st, bytes};
+}
+
+[[nodiscard]] inline Result<size_t> receiver_workspace_bytes(
+    const airgap_config_t &cfg) noexcept {
+  size_t bytes = 0u;
+  const airgap_status_t st = airgap_receiver_workspace_size(&cfg, &bytes);
+  return {st, bytes};
+}
+
 inline airgap_config_t default_config(
     airgap_preset_t preset = AIRGAP_PRESET_BALANCED,
     airgap_backend_t backend = AIRGAP_BACKEND_AUTO,
