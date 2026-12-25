@@ -1,6 +1,6 @@
-# `airgap_bounds` — Zero-Mathlib Lean 4 Formal Verification Suite for `AIRGAP_1.0` & `AIRGAP_2.0` (`DPW-Tree`)
+# `airgap_bounds` — Zero-Mathlib Lean 4 Proofs for `purrfec-airgap`
 
-`airgap_bounds` is a self-contained, **Zero-Mathlib (`Init`-only)** Lean 4 (`leanprover/lean4:v4.35.0-rc2`) formal proof package verifying all **11** foundational reflection-parity 2D Walsh modulation (`01..04`, `AIRGAP_1.0`) and scale-continuous $`V_{0,0}`$ even-envelope `4,095`-DoF `60 Hz` `DPW-Tree`, rolling-shutter row-tear immunity, Klein-parity pair-straddle header sync, minimax LP duality, slow-LCD 1-tap DFE ghost cancellation, and 5-knot piecewise-linear radiometric inversion theorems (`05..11`, `AIRGAP_2.0`) underlying `purrfec-airgap`.
+`airgap_bounds` is a self-contained, **Zero-Mathlib (`Init`-only)** Lean 4 (`leanprover/lean4:v4.35.0-rc2`) formal proof package verifying all **11** foundational reflection-parity 2D Walsh modulation (`01..04`, discrete reflection-parity grids) and scale-continuous $`V_{0,0}`$ even-envelope `4,095`-DoF `60 Hz` `DPW-Tree`, rolling-shutter row-tear immunity, Klein-parity pair-straddle header sync, minimax LP duality, slow-LCD 1-tap DFE ghost cancellation, and 5-knot piecewise-linear radiometric inversion theorems (`05..11`) underlying `purrfec-airgap` (`AIRGAP_1.0` ABI).
 
 Every theorem is checked over exact integer arithmetic (`Int`, zero floating-point approximations) with **`0` external dependencies** (`packages = []` in [lake-manifest.json](lake-manifest.json)), **`0` `sorry`**, **`0` custom axioms** (only Lean's standard kernel foundations `{propext, Quot.sound, Classical.choice}`), and **`0` compiler-trust reductions** (`0` `native_decide` / `Lean.ofReduceBool` / `Lean.trustCompiler`), and is independently verified across four independent proof kernels (`lean`, `leanchecker`, `nanoda_bin`, and `con-ron --verified`).
 
@@ -76,7 +76,7 @@ proving exact zero second-order intermodulation cross-talk under simultaneous le
 ## 4. Reproducing All Verification Gates
 
 ```bash
-# 1. Strict warning-as-error build + 6-invariant compile-time AxiomAudit (4/4 witnesses)
+# 1. Strict warning-as-error build + 6-invariant compile-time AxiomAudit (11/11 witnesses)
 lake build AirgapBounds Challenge Solution AxiomAudit -KleanArgs=-DwarningAsError=true
 
 # 2. Standalone Lean kernel & leanchecker environment replay

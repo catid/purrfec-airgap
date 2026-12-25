@@ -1,16 +1,16 @@
-# `purrfec-airgap` Benchmarks & Optical Channel Torture Results (`v2.2.0`)
+# `purrfec-airgap` Benchmark & Optical Channel Report
 
-All numbers below are verified single-thread (`1T`) measurements from [`tools/airgap_cli.cpp`](../tools/airgap_cli.cpp) (`airgap_cli bench`), [`tests/airgap_channel_sim.cpp`](../tests/airgap_channel_sim.cpp), and [`tests/audit_airgap.py`](../tests/audit_airgap.py) with **`0` hot-path heap allocations** (`-Wl,--wrap=malloc`), **`0 B` `.bss` mutable globals**, and **`-fno-exceptions -fno-rtti -fno-lto`**.
+All measurements below come from [`tools/airgap_cli.cpp`](../tools/airgap_cli.cpp) (`airgap_cli bench`), [`tests/airgap_channel_sim.cpp`](../tests/airgap_channel_sim.cpp), and [`tests/audit_airgap.py`](../tests/audit_airgap.py) with **`0` hot-path heap allocations** (`-Wl,--wrap=malloc`), **`0 B` `.bss` mutable globals**, and **`-fno-exceptions -fno-rtti -fno-lto`**.
 
 ---
 
-## 1. Flagship `60 Hz` `DPW-Tree` & Multi-Resolution Cell Grids (`1664 x 960` Canvas)
+## 1. Preset Capacities & Cell Grids (`1664 x 960` Canvas)
 
-**`AIRGAP_PRESET_CONTINUOUS` (`4`)** is a unified `6`-octave `4,095`-DoF Klein-parity Dyadic Parity-Walsh Tree (`278` active `64 x 64` super-cells = `256` payload + `22` 2D pilot super-cells, framed by `10` multi-scale `CARACAL_FAR` anchors) alongside `100%` backward-compatible support for all four discrete cell grids (`IDs 64..319` in the Bottom-Left `CARACAL_FAR` corner anchor):
+`AIRGAP_PRESET_CONTINUOUS` (`4`) embeds a six-octave `4,095`-DoF Klein-parity Dyadic Parity-Walsh Tree (`278` active `64 x 64` super-cells = `256` payload + `22` 2D pilot super-cells, framed by `10` multi-scale `CARACAL_FAR` anchors) alongside four auto-detected discrete cell grids:
 
 | Preset | Orthogonal Refreshes $`K`$ | Spatial Hierarchy / Color | Inner `Bobcat` Soft FEC | Unit / Strip Payload | Frame Payload | Max Display Goodput (`60 / 120 Hz`) |
 | :--- | :-: | :---: | :--- | ---: | ---: | ---: |
-| **`Continuous`** *(Flagship)* | `2` (`60 Hz`) | `278` $`64 \times 64`$ `DPW-Tree` (`6` octaves, Mono `Y`) | `LDPC 1/2` (`L0..3`) + 2D-Staggered `TPC` (`L4`) + `Soft RS1B` (`L5`) | `112 B` ($`\le 4\text{ MiB}`$) / `496 B` | **`52,710 B`** avg (`70,112` Even / `35,308` Odd) | **`3.16 / 6.33 MB/s`** (`25.3 / 50.6 Mbps`) |
+| **`Continuous`** *(Default)* | `2` (`60 Hz`) | `278` $`64 \times 64`$ `DPW-Tree` (`6` octaves, Mono `Y`) | `LDPC 1/2` (`L0..3`) + 2D-Staggered `TPC` (`L4`) + `Soft RS1B` (`L5`) | `112 B` ($`\le 4\text{ MiB}`$) / `496 B` | **`52,710 B`** avg (`70,112` Even / `35,308` Odd) | **`3.16 / 6.33 MB/s`** (`25.3 / 50.6 Mbps`) |
 | `Safe` | `3` | Discrete $`8 \times 8`$ Walsh (Mono `Y`) | `BOBCAT_LDPC_C2_1024_2048` (`4` words, rate `1/2`) | `496 B` | `3,968 B` (`Dense`) / `992 B` (`Wide`) | **`0.24 / 0.48 MB/s`** (`0.06 / 0.12 MB/s` `Wide`) |
 | `Balanced` | `2` | Discrete $`8 \times 8`$ Walsh (`YCoCg-R`) | `BOBCAT_TPC_128X128_CRC32C` (`1` block, rate `0.78`) | `1,576 B` | `12,608 B` (`Dense`) | **`0.76 / 1.51 MB/s`** (`6.1 / 12.1 Mbps`) |
 | `Turbo` | `2` | Discrete $`8 \times 8`$ Walsh (`YCoCg-R`) | `BOBCAT_CODEC_RS1B` `(255, 223)` `BOBCAT_RS_GMD_CHASE` | `3,552 B` | `28,416 B` (`Dense`) | **`1.70 / 3.41 MB/s`** (`13.6 / 27.3 Mbps`) |
@@ -37,32 +37,32 @@ End-to-end `256 KiB` transfer benchmark (`airgap_cli bench`, full `1664 x 960` `
 
 ---
 
-## 3. 12-Scenario Deterministic Ray-Traced Optical Torture Suite (`64/64` Blind `16:1` + `VA-LCD`)
+## 3. 12-Scenario Optical Channel Simulation (`64/64` Blind `16:1` + `VA-LCD`)
 
-[`tests/airgap_channel_sim.cpp`](../tests/airgap_channel_sim.cpp) models physical CMOS pixel-aperture `2D` summed-area-table (`SAT`) photon integration, `60 Hz` pair exposure blending, CMOS rolling-shutter scanline tearing, symmetric IPS and asymmetric **`VA-LCD` ($`\tau_r = 4\text{ ms},\, \tau_f = 18\text{ ms}`$)** liquid-crystal transitions across both aligned (`straddle = 0`) and cross-pair (`straddle = 1`) captures, 2D Gaussian defocus PSF, mismatched display/ISP gamma curves ($`2.6`$ vs $`1.8`$), `45 deg` 3D perspective trapezoid foreshortening + Brown-Conrady radial barrel distortion, `254 DN` specular glare, `30`–`90` frames of structured $`H_0`$ clutter, and a **`64`-condition blind `16:1` scale matrix** (`100%` `SHA-256` file recovery and `0` false fountain accepts required on every scenario):
+[`tests/airgap_channel_sim.cpp`](../tests/airgap_channel_sim.cpp) simulates CMOS pixel-aperture `2D` summed-area-table (`SAT`) photon integration, `60 Hz` pair exposure blending, CMOS rolling-shutter scanline tearing, symmetric IPS and asymmetric **`VA-LCD` ($`\tau_r = 4\text{ ms},\, \tau_f = 18\text{ ms}`$)** liquid-crystal transitions across aligned (`straddle = 0`) and cross-pair (`straddle = 1`) captures, 2D Gaussian defocus PSF, mismatched display/ISP gamma curves ($`2.6`$ vs $`1.8`$), `45 deg` 3D perspective foreshortening + Brown-Conrady barrel distortion, `254 DN` specular glare, `30`–`90` frames of structured $`H_0`$ clutter, and a **`64`-condition blind `16:1` scale matrix** (`100%` `SHA-256` file recovery and `0` false fountain accepts required on every scenario):
 
 | Scenario | Mode / Grid & File | Physical Impairments Simulated | Captures Used | Verified Units | MRC / DFGC Ops | Self-Calibrated Metric | Result |
 | :--- | :---: | :--- | ---: | ---: | ---: | ---: | :---: |
 | `Control-0` *(Naive `K = 1`)* | `Dense` · `Naive` (`48 KiB`) | `50/50` 2-frame exposure blend (`16.7 ms` shutter) | `12` | **`0`** (`0%`) | `0 / 0` | $`\hat{k}_1 = +0.000`$ | **100% Fail** *(Expected)* |
 | `Scenario-1` | `Dense` · `Balanced` (`64 KiB`) | `50/50` uniform 2-frame exposure blend (`step = 2.0`) | **`3`** | **`42`** (`14.0`/cap) | `0 / 28` | $`\hat{k}_1 = +0.000`$ | **`PASS` (`SHA-256`)** |
-| `Scenario-2` | `Dense` · `Safe` (`24 KiB`) | `33/33/33` 3-frame dim-room shutter blend | **`4`** | **`54`** (`13.5`/cap) | `8 / 0` | $`\hat{k}_1 = +0.000`$ | **`PASS` (`SHA-256`)** |
+| `Scenario-2` | `Dense` · `Safe` (`24 KiB`) | `33/33/33` 3-frame dim-room shutter blend | **`11`** | **`58`** | `69 / 0` | $`\hat{k}_1 = +0.000`$ | **`PASS` (`SHA-256`)** |
 | `Scenario-3` | `Dense` · `Balanced` (`64 KiB`) | `22 ms` CMOS rolling-shutter tear + `24 px` pan shear | **`5`** | **`42`** | `4 / 30` | $`\hat{k}_1 = +0.000`$ | **`PASS` (`SHA-256`)** |
-| `Scenario-4` | `Dense` · `Balanced` (`64 KiB`) | `15 ms` exponential LCD ghost ($`\beta = 0.16`$) + async shutter | **`8`** | **`44`** | `8 / 35` | $`\hat{k}_1 = +0.000`$ | **`PASS` (`SHA-256`)** |
-| `Scenario-5` | `Dense` · `Safe` (`24 KiB`) | Heavy 2D optical defocus blur (`FWHM = 2.7` display px) | **`16`** | **`51`** | `11 / 0` | $`\hat{k}_1 = +0.000`$ | **`PASS` (`SHA-256`)** |
+| `Scenario-4` | `Dense` · `Balanced` (`64 KiB`) | `15 ms` exponential LCD ghost ($`\beta = 0.16`$) + async shutter | **`8`** | **`45`** | `3 / 33` | $`\hat{k}_1 = +0.000`$ | **`PASS` (`SHA-256`)** |
+| `Scenario-5` | `Dense` · `Safe` (`24 KiB`) | Heavy 2D optical defocus blur (`FWHM = 2.7` display px) | **`25`** | **`51`** | `34 / 0` | $`\hat{k}_1 = +0.000`$ | **`PASS` (`SHA-256`)** |
 | `Scenario-6` | `Dense` · `Balanced` (`64 KiB`) | Display $`\gamma = 2.4`$ vs ISP $`\gamma = 1.9`$ + `50/50` blend | **`4`** | **`42`** (`10.5`/cap) | `2 / 28` | $`\hat{k}_1 = +0.000`$ | **`PASS` (`SHA-256`)** |
-| `Scenario-7` | `Dense` · `Balanced` (`64 KiB`) | `45 deg` 3D perspective tilt + $`k_1 = -0.26`$ barrel + `254 DN` glare | **`38`** | **`42`** | `293 / 96` | **`-0.261`** | **`PASS` (`SHA-256`)** |
-| `Scenario-8` | `Dense` · `Turbo` (`128 KiB`) | `90`-frame (`1.5 s`) blackout + $`H_0`$ clutter + `254 DN` glare | **`103`** (`13` live) | **`38`** | `0 / 25` | $`\hat{k}_1 = +0.000`$ | **`PASS` (`SHA-256`)** |
+| `Scenario-7` | `Dense` · `Balanced` (`64 KiB`) | `45 deg` 3D perspective tilt + $`k_1 = -0.26`$ barrel + `254 DN` glare | **`33`** | **`43`** | `206 / 88` | **`-0.260`** | **`PASS` (`SHA-256`)** |
+| `Scenario-8` | `Dense` · `Turbo` (`128 KiB`) | `90`-frame (`1.5 s`) blackout + $`H_0`$ clutter + `254 DN` glare | **`98`** (`8` live) | **`37`** | `0 / 20` | $`\hat{k}_1 = +0.000`$ | **`PASS` (`SHA-256`)** |
 | `Control-9` *(`Dense` @ `720p`)* | `Dense` · `Safe` (`6 KiB`) | `720p` (`1280 x 720`) @ `1.85x` (`2.78x` pixel scale) + `35%` blend | `10` | **`0`** (`0%`) | `0 / 0` | $`\hat{k}_1 = +0.000`$ | **100% Aliased** *(Expected)* |
 | `Scenario-9` | `Coarse` · `Safe` (`6 KiB`) | `720p` (`1280 x 720`) @ `1.85x` (`2.78x` pixel scale) + `35%` blend | **`12`** | **`13`** | `0 / 0` | $`\hat{k}_1 = +0.000`$ | **`PASS` (`SHA-256`)** |
 | `Scenario-10` | `Adaptive` (`48 KiB`) | Live 2-laptop return beacon (`Wide -> Coarse -> Dense -> Med + ACK`) | **`20`** | Continuous `496 B` fountain | — | `auto_stop = 1` | **`PASS` (Auto-Stop)** |
-| **`Scenario-11A` (`straddle=0`)** | **`Continuous` (`48 KiB`)** | **Asymmetric `VA-LCD` ($`\tau_r = 4\text{ ms},\, \tau_f = 18\text{ ms}`$) aligned pairs** | **`5`** | **`61`** | `dfgc = 4` | $`\hat{c}_P = 0.261`$ | **`PASS` (`SHA-256`)** |
-| **`Scenario-11A` (`straddle=1`)** | **`Continuous` (`48 KiB`)** | **Asymmetric `VA-LCD` ($`\tau_r = 4\text{ ms},\, \tau_f = 18\text{ ms}`$) straddled pairs** | **`7`** | **`97`** | `dfgc = 7` | $`\hat{c}_P = 0.262`$ | **`PASS` (`SHA-256`)** |
-| **`Scenario-11B`** | **`Continuous` (`64 KiB`)** | **`4.3x` far -> `30`-frame $`H_0`$ clutter -> `2.1x` mid -> `1.0x` close (`0` feedback)** | **`44`** (`14` live) | `5` far -> `24` mid -> `100%` | **`0 / 30` $`H_0`$ FA** | `112 B` fountain | **`PASS` (`SHA-256`)** |
-| **`Scenario-12` (`64` runs)** | **`Continuous` (`16:1` blind)** | **`16` log scales $`[0.125\times, 2.0\times]`$ $`\times`$ `4` stress modes (Nominal, $`\gamma=2.6/1.8`$+`12%` veil, Defocus $`\sigma=1.35`$+`25%` veil, `45 deg` 3D Tilt)** | **`64 / 64`** | **`100%` blind lock** | `0.0003 .. 0.492 MB/s` | **`1,640:1` span** | **`64 / 64 PASS`** |
+| **`Scenario-11A` (`straddle=0`)** | **`Continuous` (`48 KiB`)** | **Asymmetric `VA-LCD` ($`\tau_r = 4\text{ ms},\, \tau_f = 18\text{ ms}`$) aligned pairs** | **`6`** | **`63`** | `dfgc = 5` | $`\hat{c}_P = 0.227`$ | **`PASS` (`SHA-256`)** |
+| **`Scenario-11A` (`straddle=1`)** | **`Continuous` (`48 KiB`)** | **Asymmetric `VA-LCD` ($`\tau_r = 4\text{ ms},\, \tau_f = 18\text{ ms}`$) straddled pairs** | **`7`** | **`95`** | `dfgc = 7` | $`\hat{c}_P = 0.263`$ | **`PASS` (`SHA-256`)** |
+| **`Scenario-11B`** | **`Continuous` (`64 KiB`)** | **`4.3x` far -> `30`-frame $`H_0`$ clutter -> `2.1x` mid -> `1.0x` close (`0` feedback)** | **`45`** (`15` live) | `5` far -> `24` mid -> `100%` | **`0 / 30` $`H_0`$ FA** | `112 B` fountain | **`PASS` (`SHA-256`)** |
+| **`Scenario-12` (`64` runs)** | **`Continuous` (`16:1` blind)** | **`16` log scales $`[0.125\times, 2.0\times]`$ $`\times`$ `4` stress modes (Nominal, $`\gamma=2.6/1.8`$+`12%` veil, Defocus $`\sigma=1.35`$+`25%` veil, `45 deg` 3D Tilt)** | **`64 / 64`** | **`100%` blind lock** | `0.0002 .. 0.492 MB/s` | **`2,460:1` span** | **`64 / 64 PASS`** |
 
 ---
 
-## 4. Binary Hygiene, Stack & Freestanding WASM Footprint
+## 4. Binary Footprint & WebAssembly Sizes
 
 | Target / Artifact | Max `.su` Stack Frame | `.bss` Mutable Globals | Host Imports | Exports | Binary Size |
 | :--- | ---: | ---: | ---: | ---: | ---: |
