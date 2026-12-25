@@ -28,9 +28,10 @@ const GRID_NAMES = {
 
 const MAX_CAMERA_AXIS = 1920;
 const FAST_MOBILE_AXIS = 1280;
+const ROI_MAX_AXIS = 1344;
 const MAX_TRANSFER_BYTES = 33554432;
 const LOCK_MODE_NAMES = ["None", "1-Anchor Close-Up", "2-Anchor Partial", "Multi-Anchor Lock", "4-Edge Border"];
-const ANCHOR_LABELS = ["TL", "TR", "BR", "BL", "CL", "CR"];
+const ANCHOR_LABELS = ["TL", "TR", "BR", "BL", "CL", "CR", "CT", "CB", "QL", "QR"];
 
 // Minimal valid WASM SIMD128 probe (v128.const 0; drop)
 const WASM_SIMD128_PROBE = new Uint8Array([
@@ -72,6 +73,8 @@ let rxEmaGrabMs = 0;
 let rxEmaWasmMs = 0;
 let rxZeroLockStreak = 0;
 let rxUseFullAxis = false;
+let rxRoi = null;
+let rxRoiUnlockStreak = 0;
 let lastDiagSnapshot = null;
 let rxBeaconVisible = false;
 let rxBeaconImg = null;
@@ -89,6 +92,74 @@ function setCamHud(text) {
 
 function hexShort(u8) {
   return Array.from(u8.slice(0, 8), (b) => b.toString(16).padStart(2, "0")).join("") + "…";
+}
+
+function fitManifestFilename(rawName) {
+  const clean = String(rawName || "payload.bin").trim() || "payload.bin";
+  if (clean === "secret-photo.jpg") return "secretphoto.jpg";
+  if (clean.length <= 15) return clean;
+  const dot = clean.lastIndexOf(".");
+  if (dot > 0 && clean.length - dot <= 6) {
+    const ext = clean.slice(dot);
+    const stem = clean.slice(0, Math.max(1, 15 - ext.length));
+    return stem + ext;
+  }
+  return clean.slice(0, 15);
+}
+
+function detectImageMime(bytes, filename) {
+  if (bytes instanceof Uint8Array && bytes.byteLength >= 4) {
+    if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return "image/jpeg";
+    if (bytes.byteLength >= 8 &&
+        bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47 &&
+        bytes[4] === 0x0d && bytes[5] === 0x0a && bytes[6] === 0x1a && bytes[7] === 0x0a) {
+      return "image/png";
+    }
+    if (bytes.byteLength >= 6 &&
+        bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x38) {
+      return "image/gif";
+    }
+    if (bytes.byteLength >= 12 &&
+        bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46 &&
+        bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50) {
+      return "image/webp";
+    }
+  }
+  const low = String(filename || "").toLowerCase();
+  if (low.endsWith(".jpg") || low.endsWith(".jpeg")) return "image/jpeg";
+  if (low.endsWith(".png")) return "image/png";
+  if (low.endsWith(".gif")) return "image/gif";
+  if (low.endsWith(".webp")) return "image/webp";
+  return null;
+}
+
+function ensureImageExtension(filename, mime) {
+  const base = String(filename || "recovered.bin");
+  if (/\.(jpe?g|png|gif|webp)$/i.test(base)) return base;
+  const extMap = { "image/jpeg": ".jpg", "image/png": ".png", "image/gif": ".gif", "image/webp": ".webp" };
+  return base + (extMap[mime] || "");
+}
+
+function stopCamera(hudText = "Stopped") {
+  ++rxCamGen;
+  rxRunning = false;
+  rxRoi = null;
+  rxRoiUnlockStreak = 0;
+  camStream?.getTracks().forEach((t) => t.stop());
+  camStream = null;
+  el("camStartBtn").disabled = !airgapMod;
+  el("camStopBtn").disabled = true;
+  if (hudText) setCamHud(hudText);
+}
+
+function clearRxImagePreview() {
+  const img = el("rxPreviewImg");
+  if (img) {
+    img.classList.add("hidden");
+    img.removeAttribute("src");
+  }
+  el("rxCanvas")?.classList.remove("hidden");
+  el("rxOverlay")?.classList.remove("hidden");
 }
 
 function resolveConcreteGrid(grid, preset) {
@@ -268,7 +339,7 @@ function txLoop(nowMs) {
     requestAnimationFrame(txLoop);
     return;
   }
-  const targetFps = Number(el("fpsSelect").value) || 60;
+  const targetFps = Number(el("fpsSelect").value) || 30;
   const stepMs = 1000 / targetFps;
   if (txNextTickMs <= 0) {
     txNextTickMs = nowMs;
@@ -325,7 +396,7 @@ function updateReceiverHud(st, frameW, frameH) {
     : 0;
   el("rxProgress").value = permille;
   const diag = receiver ? receiver.diagnostics() : null;
-  const maxAnc = st.detectedPreset === AirgapPreset.CONTINUOUS ? 6 : 4;
+  const maxAnc = st.detectedPreset === AirgapPreset.CONTINUOUS ? 10 : 4;
   const lockTag = diag ? (LOCK_MODE_NAMES[diag.lockMode] || "Locked") : "";
   el("rxGeom").textContent = st.detectedPreset === AirgapPreset.CONTINUOUS
     ? `${st.anchorsDetected} / ${maxAnc} · ${lockTag}`
@@ -370,7 +441,7 @@ function updateReceiverHud(st, frameW, frameH) {
     lastDiagSnapshot = {
       ts: new Date().toISOString(),
       ua: navigator.userAgent,
-      cam: { frameW, frameH, fps: Number(rxEmaFps.toFixed(1)), grabMs: Number(rxEmaGrabMs.toFixed(2)), wasmMs: Number(rxEmaWasmMs.toFixed(2)) },
+      cam: { frameW, frameH, roi: rxRoi?.active ? { sx: rxRoi.sx, sy: rxRoi.sy, sw: rxRoi.sw, sh: rxRoi.sh } : null, fps: Number(rxEmaFps.toFixed(1)), grabMs: Number(rxEmaGrabMs.toFixed(2)), wasmMs: Number(rxEmaWasmMs.toFixed(2)) },
       progress: { uniqueBlocks: st.uniqueBlocksCollected, blocksNeeded: st.blocksNeeded, complete: st.transferComplete },
       channel: {
         pxPerTile: Number(st.measuredPxPerCell.toFixed(2)),
@@ -411,18 +482,98 @@ function updateReceiverHud(st, frameW, frameH) {
   if (st.status === AirgapStatus.COMPLETE) {
     const man = receiver.manifest();
     const payload = receiver.copyPayload();
+    const imgMime = detectImageMime(payload, man.filename || "");
+    const dlName = imgMime
+      ? ensureImageExtension(man.filename || "decoded-image", imgMime)
+      : (man.filename || "recovered.bin");
     if (rxDownloadUrl) URL.revokeObjectURL(rxDownloadUrl);
-    rxDownloadUrl = URL.createObjectURL(new Blob([payload], { type: "application/octet-stream" }));
+    rxDownloadUrl = URL.createObjectURL(new Blob([payload], { type: imgMime || "application/octet-stream" }));
     const link = el("rxDownloadLink");
     link.href = rxDownloadUrl;
-    link.download = man.filename || "recovered.bin";
+    link.download = dlName;
     el("rxVerifiedLabel").textContent =
-      `Verified ${man.filename} (${payload.byteLength} B · SHA-256 ${hexShort(man.sha256)})`;
+      `Verified ${dlName} (${payload.byteLength} B · SHA-256 ${hexShort(man.sha256)})`;
     el("rxDownloadBox").classList.remove("hidden");
-    rxRunning = false;
-    el("camStartBtn").disabled = false;
-    el("camStopBtn").disabled = true;
+    if (camStream || rxRunning) {
+      stopCamera(imgMime ? "Complete · Image Decoded" : "Complete");
+    } else {
+      rxRunning = false;
+      el("camStartBtn").disabled = !airgapMod;
+      el("camStopBtn").disabled = true;
+    }
+    if (imgMime) {
+      const pimg = el("rxPreviewImg");
+      if (pimg) {
+        pimg.src = rxDownloadUrl;
+        el("rxCanvas")?.classList.add("hidden");
+        el("rxOverlay")?.classList.add("hidden");
+        pimg.classList.remove("hidden");
+      }
+    }
   }
+}
+
+function updateNativeDisplayRoi(st, vw, vh, sx, sy, sw, sh, cw, ch) {
+  if (st.anchorsDetected === 0 && st.measuredPxPerCell <= 0) {
+    rxRoiUnlockStreak += 1;
+    if (rxRoiUnlockStreak >= 2) {
+      rxRoi = null;
+    }
+    return;
+  }
+  rxRoiUnlockStreak = 0;
+  if (st.anchorsDetected < 2 || !st.cornersXY || st.cornersXY.length < 8) return;
+
+  let uMin = Infinity, uMax = -Infinity, vMin = Infinity, vMax = -Infinity;
+  for (let c = 0; c < 4; c++) {
+    const uc = st.cornersXY[c * 2];
+    const vc = st.cornersXY[c * 2 + 1];
+    if (!Number.isFinite(uc) || !Number.isFinite(vc)) return;
+    const vu = sx + uc * (sw / cw);
+    const vv = sy + vc * (sh / ch);
+    if (vu < uMin) uMin = vu;
+    if (vu > uMax) uMax = vu;
+    if (vv < vMin) vMin = vv;
+    if (vv > vMax) vMax = vv;
+  }
+
+  const visX0 = Math.max(0, uMin);
+  const visY0 = Math.max(0, vMin);
+  const visX1 = Math.min(vw, uMax);
+  const visY1 = Math.min(vh, vMax);
+  const visW = visX1 - visX0;
+  const visH = visY1 - visY0;
+  if (visW < 120 || visH < 90) return;
+
+  const pad = Math.max(56, 0.18 * Math.max(visW, visH));
+  const nx0 = Math.max(0, Math.floor((visX0 - pad) / 8) * 8);
+  const ny0 = Math.max(0, Math.floor((visY0 - pad) / 8) * 8);
+  const nx1 = Math.min(vw, Math.ceil((visX1 + pad) / 8) * 8);
+  const ny1 = Math.min(vh, Math.ceil((visY1 + pad) / 8) * 8);
+  const nsw = Math.max(240, nx1 - nx0);
+  const nsh = Math.max(180, ny1 - ny0);
+
+  // Only activate native ROI crop when display + 18% margin occupies < 76% of the sensor frame
+  // (e.g. portrait 1080x1920 iPhone viewing landscape monitor -> crops 1080x680 at 1:1 native pixels!).
+  if (nsw * nsh >= 0.76 * vw * vh) {
+    rxRoi = null;
+    return;
+  }
+
+  if (rxRoi && rxRoi.active && rxRoi.vw === vw && rxRoi.vh === vh) {
+    const mx = 0.04 * rxRoi.sw;
+    const my = 0.04 * rxRoi.sh;
+    const insideDeadband =
+      visX0 >= rxRoi.sx + mx &&
+      visX1 <= rxRoi.sx + rxRoi.sw - mx &&
+      visY0 >= rxRoi.sy + my &&
+      visY1 <= rxRoi.sy + rxRoi.sh - my;
+    const areaRatio = (nsw * nsh) / Math.max(1, rxRoi.sw * rxRoi.sh);
+    if (insideDeadband && areaRatio >= 0.70 && areaRatio <= 1.38) {
+      return;
+    }
+  }
+  rxRoi = { active: true, vw, vh, sx: nx0, sy: ny0, sw: Math.min(vw - nx0, nsw), sh: Math.min(vh - ny0, nsh) };
 }
 
 function rxCameraLoop(nowMs) {
@@ -432,10 +583,20 @@ function rxCameraLoop(nowMs) {
     if (video.readyState >= 2 && video.videoWidth > 0 && video.videoHeight > 0) {
       const vw = video.videoWidth;
       const vh = video.videoHeight;
-      const targetAxis = rxUseFullAxis ? MAX_CAMERA_AXIS : FAST_MOBILE_AXIS;
-      const scale = Math.min(1, targetAxis / Math.max(vw, vh));
-      const cw = Math.max(160, Math.round(vw * scale));
-      const ch = Math.max(120, Math.round(vh * scale));
+      if (rxRoi && (rxRoi.vw !== vw || rxRoi.vh !== vh)) {
+        rxRoi = null;
+      }
+      const useRoi = Boolean(rxRoi && rxRoi.active);
+      const sx = useRoi ? rxRoi.sx : 0;
+      const sy = useRoi ? rxRoi.sy : 0;
+      const sw = useRoi ? rxRoi.sw : vw;
+      const sh = useRoi ? rxRoi.sh : vh;
+      const targetAxis = useRoi
+        ? ROI_MAX_AXIS
+        : (rxUseFullAxis ? MAX_CAMERA_AXIS : FAST_MOBILE_AXIS);
+      const scale = Math.min(1, targetAxis / Math.max(sw, sh));
+      const cw = Math.max(160, Math.round(sw * scale));
+      const ch = Math.max(120, Math.round(sh * scale));
       if (!receiver || cw > rxCapW || ch > rxCapH) {
         ensureReceiver(MAX_CAMERA_AXIS, MAX_CAMERA_AXIS);
       }
@@ -447,7 +608,7 @@ function rxCameraLoop(nowMs) {
       }
       const tGrab0 = performance.now();
       const ctx = cnv.getContext("2d", { willReadFrequently: true });
-      ctx.drawImage(video, 0, 0, cw, ch);
+      ctx.drawImage(video, sx, sy, sw, sh, 0, 0, cw, ch);
       const img = ctx.getImageData(0, 0, cw, ch);
       const tGrab1 = performance.now();
       const u8 = new Uint8Array(img.data.buffer, img.data.byteOffset, img.data.byteLength);
@@ -459,18 +620,22 @@ function rxCameraLoop(nowMs) {
       rxEmaGrabMs = rxEmaGrabMs > 0 ? (0.80 * rxEmaGrabMs + 0.20 * grabMs) : grabMs;
       rxEmaWasmMs = rxEmaWasmMs > 0 ? (0.80 * rxEmaWasmMs + 0.20 * wasmMs) : wasmMs;
 
-      // Auto-step to full 1920 axis only when searching for a tiny across-the-room screen (< 17 px/tile);
-      // stay at fast 1280 axis for close/medium mobile scans (2.25x faster iOS GPU getImageData + 45-60 fps!).
-      if (st.anchorsDetected === 0 && st.measuredPxPerCell <= 0) {
-        rxZeroLockStreak += 1;
-        if (rxZeroLockStreak >= 18) rxUseFullAxis = true;
+      updateNativeDisplayRoi(st, vw, vh, sx, sy, sw, sh, cw, ch);
+
+      if (!rxRoi?.active) {
+        if (st.anchorsDetected === 0 && st.measuredPxPerCell <= 0) {
+          rxZeroLockStreak += 1;
+          if (rxZeroLockStreak >= 18) rxUseFullAxis = true;
+        } else {
+          rxZeroLockStreak = 0;
+          if (!rxUseFullAxis && st.measuredPxPerCell > 0 && st.measuredPxPerCell < 17.0) {
+            rxUseFullAxis = true;
+          } else if (rxUseFullAxis && st.measuredPxPerCell >= 30.0) {
+            rxUseFullAxis = false;
+          }
+        }
       } else {
         rxZeroLockStreak = 0;
-        if (!rxUseFullAxis && st.measuredPxPerCell > 0 && st.measuredPxPerCell < 17.0) {
-          rxUseFullAxis = true;
-        } else if (rxUseFullAxis && st.measuredPxPerCell >= 30.0) {
-          rxUseFullAxis = false;
-        }
       }
 
       const tNow = typeof nowMs === "number" ? nowMs : performance.now();
@@ -479,7 +644,9 @@ function rxCameraLoop(nowMs) {
         rxEmaFps = rxEmaFps > 0 ? (0.85 * rxEmaFps + 0.15 * instFps) : instFps;
       }
       rxLastFrameMs = tNow;
-      const dimLabel = (vw === cw && vh === ch) ? `${cw}×${ch}` : `${vw}×${vh}→${cw}×${ch}`;
+      const dimLabel = useRoi
+        ? `${vw}×${vh} [ROI ${cw}×${ch}]`
+        : ((vw === cw && vh === ch) ? `${cw}×${ch}` : `${vw}×${vh}→${cw}×${ch}`);
       setCamHud(`${dimLabel} · ${rxEmaFps.toFixed(1)} fps`);
 
       updateReceiverHud(st, cw, ch);
@@ -513,14 +680,23 @@ el("fileInput").addEventListener("change", async (ev) => {
   const myGen = ++fileLoadGen;
   const buf = new Uint8Array(await f.arrayBuffer());
   if (myGen !== fileLoadGen) return;
-  loadPayloadBytes(buf, f.name.slice(0, 15));
+  loadPayloadBytes(buf, fitManifestFilename(f.name));
 });
 
-el("demoFileBtn").addEventListener("click", () => {
-  ++fileLoadGen;
-  const demo = new Uint8Array(65536);
-  for (let i = 0; i < demo.length; i++) demo[i] = (i * 131 + 17) & 0xff;
-  loadPayloadBytes(demo, "selftest.bin");
+el("demoFileBtn").addEventListener("click", async () => {
+  const myGen = ++fileLoadGen;
+  try {
+    const resp = await fetch(new URL("./secret-photo.jpg", import.meta.url));
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    const buf = new Uint8Array(await resp.arrayBuffer());
+    if (myGen !== fileLoadGen) return;
+    loadPayloadBytes(buf, fitManifestFilename("secret-photo.jpg"));
+  } catch {
+    if (myGen !== fileLoadGen) return;
+    const demo = new Uint8Array(65536);
+    for (let i = 0; i < demo.length; i++) demo[i] = (i * 131 + 17) & 0xff;
+    loadPayloadBytes(demo, "selftest.bin");
+  }
 });
 
 el("presetSelect").addEventListener("change", () => {
@@ -591,6 +767,9 @@ el("fullscreenBtn").addEventListener("click", () => {
 
 el("camStartBtn").addEventListener("click", async () => {
   const myGen = ++rxCamGen;
+  clearRxImagePreview();
+  rxRoi = null;
+  rxRoiUnlockStreak = 0;
   el("camStartBtn").disabled = true;
   el("camStopBtn").disabled = false;
   setCamHud("Opening camera…");
@@ -602,7 +781,7 @@ el("camStartBtn").addEventListener("click", async () => {
         facingMode: { ideal: "environment" },
         width: { ideal: 1920 },
         height: { ideal: 1080 },
-        frameRate: { ideal: 60 },
+        frameRate: { ideal: 60, max: 60 },
       },
       audio: false,
     });
@@ -638,13 +817,7 @@ el("camStartBtn").addEventListener("click", async () => {
 });
 
 el("camStopBtn").addEventListener("click", () => {
-  ++rxCamGen;
-  rxRunning = false;
-  camStream?.getTracks().forEach((t) => t.stop());
-  camStream = null;
-  el("camStartBtn").disabled = false;
-  el("camStopBtn").disabled = true;
-  setCamHud("Stopped");
+  stopCamera("Stopped");
 });
 
 el("rxBeaconToggleBtn").addEventListener("click", () => {
@@ -660,9 +833,12 @@ el("rxBeaconToggleBtn").addEventListener("click", () => {
 });
 
 el("rxResetBtn").addEventListener("click", () => {
+  clearRxImagePreview();
   receiver?.reset();
   rxZeroLockStreak = 0;
   rxUseFullAxis = false;
+  rxRoi = null;
+  rxRoiUnlockStreak = 0;
   el("rxDownloadBox").classList.add("hidden");
   el("rxProgress").value = 0;
   refreshRxBeaconCanvas();
@@ -696,17 +872,24 @@ el("copyDiagBtn").addEventListener("click", async (ev) => {
 
 el("loopbackBtn").addEventListener("click", () => {
   if (!airgapMod) return;
-  const demo = new Uint8Array(24576);
-  crypto.getRandomValues(demo);
+  stopCamera("");
+  clearRxImagePreview();
+  let lbBytes = currentPayload;
+  let lbName = currentPayload ? currentFilename : "loopback.bin";
+  if (!lbBytes || lbBytes.byteLength === 0 || lbBytes.byteLength > 262144) {
+    lbBytes = new Uint8Array(24576);
+    crypto.getRandomValues(lbBytes);
+    lbName = "loopback.bin";
+  }
   const selectedGrid = Number(el("gridSelect").value) >>> 0;
   const selectedPreset = Number(el("presetSelect").value) >>> 0;
-  const lbSender = airgapMod.createSender(demo, {
+  const lbSender = airgapMod.createSender(lbBytes, {
     preset: selectedPreset,
     grid: selectedGrid,
     flags: AirgapFlags.ADAPTIVE_STREAM,
     maxCameraWidth: 640,
     maxCameraHeight: 320,
-    filename: "loopback.bin",
+    filename: lbName,
   });
   ensureReceiver(AIRGAP_DEFAULT_WIDTH, AIRGAP_DEFAULT_HEIGHT);
   el("rxDownloadBox").classList.add("hidden");
@@ -720,7 +903,7 @@ el("loopbackBtn").addEventListener("click", () => {
   const bcnRgba = new Uint8Array(640 * 320 * 4);
 
   try {
-    for (let f = 0; f < 64; f++) {
+    for (let f = 0; f < 128; f++) {
       lbSender.renderFrame(f, rgba, AirgapPixelFormat.RGBA8);
       ctx.putImageData(img, 0, 0);
       const st = receiver.ingestFrame(rgba, AIRGAP_DEFAULT_WIDTH, AIRGAP_DEFAULT_HEIGHT, AirgapPixelFormat.RGBA8);

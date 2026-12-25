@@ -122,6 +122,7 @@ struct alignas(64) airgap_sender_t {
   airgap::internal::FrameScheduleEntry frame_ring[16];
   uint8_t corner_anchors[4][airgap::internal::kMaxAnchorPixels * airgap::internal::kMaxAnchorPixels];
   uint8_t interior_anchors[2][airgap::internal::kContinuousInteriorAnchorPx * airgap::internal::kContinuousInteriorAnchorPx];
+  uint8_t micro_anchors[4][airgap::internal::kContinuousMicroAnchorPx * airgap::internal::kContinuousMicroAnchorPx];
   alignas(64) uint8_t strip_msg_buf[airgap::internal::kMaxInnerDataBytes + 64u];
   alignas(64) uint8_t strip_cw_buf[airgap::internal::kMaxWireBytesPerStrip + 64u];
   alignas(64) uint8_t strip_interleaved_buf[airgap::internal::kMaxWireBytesPerStrip + 64u];

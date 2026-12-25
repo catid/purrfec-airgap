@@ -323,7 +323,7 @@ async function main() {
       ensure(doneSimd && doneScal, `CONTINUOUS(straddle=${straddle}) failed to complete`);
       const dSimd = rxSimd.diagnostics();
       const dScal = rxScal.diagnostics();
-      ensure(dSimd.framesLocked > 0 && dSimd.cornerMask === 0x3f && dSimd.activeResampleGrid === 64,
+      ensure(dSimd.framesLocked > 0 && dSimd.cornerMask === 0x3ff && dSimd.activeResampleGrid === 64,
              `Unexpected diagnostics on Continuous loopback: ${JSON.stringify(dSimd)}`);
       ensure(JSON.stringify(dSimd.levelDecodedTotal) === JSON.stringify(dScal.levelDecodedTotal),
              "Continuous diagnostics SIMD128 != Scalar");

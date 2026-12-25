@@ -1,4 +1,4 @@
-# Mathematical Foundations of `purrfec-airgap` (`AIRGAP_1.0` & `v2.1` `DPW-Tree`)
+# Mathematical Foundations of `purrfec-airgap` (`AIRGAP_1.0` & `v2.2` `DPW-Tree`)
 
 `purrfec-airgap` transmits arbitrary binary files across a display-to-camera optical air gap (**zero radio/wired channel**, supporting pure 1-way operation and an optional 2-laptop optical return beacon) by diagonalizing the physical impairments of real screens and cameras directly in linear photon space.
 
@@ -43,7 +43,7 @@ Tensor products $`W_{u, v} = w_u \otimes w_v`$ partition the cell space into fou
 
 ## 3. Scale-Continuous `60 Hz` `4,095`-DoF `DPW-Tree` (Theorems `05`–`10`)
 
-To eliminate fixed-grid Nyquist cliffs across a **`16:1` (`0.125x` to `2.0x`)** camera scale span while supporting **any-crop partial-view lock** (`1..6` anchors, including `0/4` outer corners) and **`60 FPS` rolling-shutter tear stitching**, `AIRGAP_PRESET_CONTINUOUS` tiles the interior of the `1664 x 960` canvas with `282` active $`64 \times 64`$ super-cells (`256` payload + `26` row-distributed pilot super-cells, `2` per row across all `13` rows, `0.00 dB` pilot amplitude tax on data super-cells) alongside `4` outer $`180 \times 180`$ and `2` interior $`128 \times 128`$ `CARACAL_FAR` anchors.
+To eliminate fixed-grid Nyquist cliffs across a **`16:1` (`0.125x` to `3.6x+`)** camera scale and close-up zoom span while supporting **any-crop partial-view lock** (`1..10` anchors, including `0` outer corners and `0` Golay bars via pilot auto-sync) and **2D diagonal rolling-shutter tear stitching**, `AIRGAP_PRESET_CONTINUOUS` tiles the interior of the `1664 x 960` canvas with `278` active $`64 \times 64`$ super-cells (`256` payload + `22` 2D-distributed pilot super-cells, `0.00 dB` pilot amplitude tax on data super-cells) alongside `10` `CARACAL_FAR` anchors (`4` outer $`180 \times 180`$, `2` interior $`128 \times 128`$, and `4` close-up $`64 \times 64`$ micro-anchors).
 
 1. **Six-Octave Dyadic Basis & Row-Ramp Orthogonality (`08`):**
    Across levels $`\ell \in \{0, 1, 2, 3, 4, 5\}`$ with half-block pitch $`p_\ell = 32 \cdot 2^{-\ell} \in \{32, 16, 8, 4, 2, 1\}\text{ px}`$ and $`M_\ell = 2^\ell`$ squares per axis ($`\sum_{\ell=0}^5 4^\ell = 1,365`$ dyadic squares):

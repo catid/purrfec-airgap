@@ -1288,7 +1288,7 @@ airgap_status_t airgap_receiver_ingest_frame(
   receiver->diag.corner_mask = reg.corner_mask;
   receiver->diag.lock_mode = reg.lock_mode;
   receiver->diag.reproj_rms_px = reg.reproj_rms_px;
-  if (reg.anchors_detected >= 2u) {
+  if ((reg.corner_mask & 0xFu) == 0xFu) {
     receiver->last_good_k1 = reg.radial_k1;
     receiver->has_last_good_k1 = true;
   }

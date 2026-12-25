@@ -1,10 +1,10 @@
-# `purrfec-airgap` — Scale-Continuous 60 Hz `DPW-Tree` & Duplex Optical Fountain Bridge (`v2.1.0`)
+# `purrfec-airgap` — Scale-Continuous 60 Hz `DPW-Tree` & Duplex Optical Fountain Bridge (`v2.2.0`)
 
 `purrfec-airgap` moves arbitrary files across a strict physical air gap — from any computer monitor to any smartphone, webcam, or facing laptop — using **light alone**, with **zero Wi-Fi/Bluetooth/USB** and **zero heap allocations** in the hot loop.
 
 Standard animated QR codes and color-tile streams treat a camera frame like a clean digital screenshot. On real displays and cameras, a `16.7 ms` exposure averages two consecutive `60 Hz` refreshes together (`0.5 * (+1) + 0.5 * (-1) = 0`), slow VA-LCD panels smear falling transitions over `18 ms`, uncalibrated monitor/ISP gamma curves cross-couple channels, and walking across a room shrinks pixels by `16x` — causing fixed-grid animated barcodes to stall or hit a hard Nyquist cliff.
 
-`purrfec-airgap` `v2.1.0` turns those physical failures into orthogonal algebra. Its flagship **`AIRGAP_PRESET_CONTINUOUS`** (`60 Hz` **`4,095`-DoF Dyadic Parity-Walsh Tree**, `DPW-Tree`) embeds six nested spatial octaves inside `282` active `64 x 64` super-cells (`256` payload + `26` row-distributed pilot super-cells), delivering **`3.16 MB/s @ 60 Hz`** (`256 KiB` in **`5` frames**) close up while degrading gracefully with **zero distance cliff** across a **`16:1` (`0.125x` to `2.0x`)** blind camera scale range — and decoding cleanly at **native `60 FPS`** across smartphone rolling-shutter tears or **any partial screen crop** (even dead-center with `0/4` outer corners in view) — while retaining `100%` compatibility with the `29`-symbol `AIRGAP_1.0` C99 ABI, all four discrete cell grids (`69x40` to `208x120`), and the two-laptop optical return beacon.
+`purrfec-airgap` `v2.2.0` turns those physical failures into orthogonal algebra. Its flagship **`AIRGAP_PRESET_CONTINUOUS`** (`60 Hz` **`4,095`-DoF Dyadic Parity-Walsh Tree**, `DPW-Tree`) embeds six nested spatial octaves inside `278` active `64 x 64` super-cells (`256` payload + `22` 2D-distributed pilot super-cells) framed by `10` multi-scale `CARACAL_FAR` anchors (`4` outer `180x180`, `2` mid `128x128`, and `4` close-up `64x64` micro-anchors), delivering **`3.16 MB/s @ 60 Hz`** (`256 KiB` in **`5` frames**) while degrading gracefully with **zero distance cliff** across a **`16:1` (`0.125x` to `3.6x+`)** camera scale and close-up zoom range — decoding cleanly across **2D portrait/landscape CMOS rolling-shutter tears**, **native-resolution locked display ROI crops**, and **any partial screen crop** (even dead-center or close-up with `0` outer corners and `0` Golay bars in view) — while retaining `100%` compatibility with the `29`-symbol `AIRGAP_1.0` C99 ABI, all four discrete cell grids (`69x40` to `208x120`), and the two-laptop optical return beacon.
 
 ---
 
@@ -39,7 +39,7 @@ Standard animated QR codes and color-tile streams treat a camera frame like a cl
 
 | Preset | Orthogonal Refreshes | Spatial Hierarchy / Color | Inner `Bobcat` Soft FEC | Frame Capacity | Max Goodput (`60 / 120 Hz`) |
 | :--- | :-: | :---: | :--- | ---: | ---: |
-| **`Continuous`** *(v2.1 Flagship)* | `K = 2` (`60 Hz`) | `282` `64x64` `DPW-Tree` (`6` octaves, Mono `Y`) | `LDPC` (`L0..3`) + `TPC` (`L4`) + `Soft RS1B` (`L5`) | **`52,710 B`** avg (`68.5` / `36.9 KiB`) | **`3.16 / 6.33 MB/s`** (`16:1` cliff-free) |
+| **`Continuous`** *(v2.2 Flagship)* | `K = 2` (`60 Hz`) | `278` `64x64` `DPW-Tree` (`6` octaves, Mono `Y`) | `LDPC` (`L0..3`) + 2D-Staggered `TPC` (`L4`) + `Soft RS1B` (`L5`) | **`52,710 B`** avg (`68.5` / `36.9 KiB`) | **`3.16 / 6.33 MB/s`** (`16:1` cliff-free) |
 | **`Safe`** | `K = 3` | Discrete `8x8` Walsh (Mono `Y`) | `LDPC` `(2048, 1024)` rate `1/2` | `3,968 B` (`Dense`) / `992 B` (`Wide`) | `0.24 / 0.48 MB/s` (`Dense`) |
 | **`Balanced`** | `K = 2` | Discrete `8x8` Walsh (`YCoCg-R`) | `TPC` `128x128` + `CRC-32C` | `12,608 B` (`Dense`) | `0.76 / 1.51 MB/s` |
 | **`Turbo`** | `K = 2` | Discrete `8x8` Walsh (`YCoCg-R`) | `Soft RS(255, 223)` `GMD-Chase` | `28,416 B` (`Dense`) | `1.70 / 3.41 MB/s` |

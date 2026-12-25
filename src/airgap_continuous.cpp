@@ -49,7 +49,9 @@ consteval ContTileMap build_cont_tile_map() noexcept {
       const bool in_cl     = (tx >= 7u && tx <= 8u && ty >= 5u && ty <= 6u);
       const bool in_cr     = (tx >= 15u && tx <= 16u && ty >= 5u && ty <= 6u);
       const bool in_midbar = (tx >= 9u && tx <= 14u && ty == 6u);
-      if (in_corner || in_cl || in_cr || in_midbar) continue;
+      const bool in_micro  = (tx == 10u && ty == 2u) || (tx == 12u && ty == 9u) ||
+                             (tx == 3u  && ty == 6u) || (tx == 20u && ty == 6u);
+      if (in_corner || in_cl || in_cr || in_midbar || in_micro) continue;
 
       const uint32_t z = tx / 6u;
       const uint32_t vb = (ty <= 2u) ? 0u : ((ty <= 5u) ? 1u : ((ty <= 9u) ? 2u : 3u));
@@ -70,23 +72,28 @@ consteval ContTileMap build_cont_tile_map() noexcept {
     }
   }
 
-  // Place exactly 2 pilot tiles in EVERY row ty = 0..12 (1 Left, 1 Right), staggered horizontally!
+  // Distribute 22 pilot super-cells across all 13 rows & 4 quadrants (11 Left + 11 Right, staggered in 2D):
   bool is_pil[kContinuousActiveTiles] = {};
   uint32_t p_ord = 0u;
   for (uint32_t ty = 0u; ty < kContinuousSuperRows; ++ty) {
-    const uint16_t pL = row_left[ty][(ty * 3u + 1u) % cnt_left[ty]];
-    const uint16_t pR = row_right[ty][(ty * 3u + 2u) % cnt_right[ty]];
-    is_pil[pL] = true;
-    m.pilot_active_idx[p_ord] = pL;
-    m.active[pL].is_pilot = 1u;
-    m.active[pL].role_ord = static_cast<uint16_t>(p_ord);
-    ++p_ord;
-
-    is_pil[pR] = true;
-    m.pilot_active_idx[p_ord] = pR;
-    m.active[pR].is_pilot = 1u;
-    m.active[pR].role_ord = static_cast<uint16_t>(p_ord);
-    ++p_ord;
+    const bool want_left  = (ty != 4u && ty != 11u);
+    const bool want_right = (ty != 1u && ty != 8u);
+    if (want_left) {
+      const uint16_t pL = row_left[ty][(ty * 3u + 1u) % cnt_left[ty]];
+      is_pil[pL] = true;
+      m.pilot_active_idx[p_ord] = pL;
+      m.active[pL].is_pilot = 1u;
+      m.active[pL].role_ord = static_cast<uint16_t>(p_ord);
+      ++p_ord;
+    }
+    if (want_right) {
+      const uint16_t pR = row_right[ty][(ty * 3u + 2u) % cnt_right[ty]];
+      is_pil[pR] = true;
+      m.pilot_active_idx[p_ord] = pR;
+      m.active[pR].is_pilot = 1u;
+      m.active[pR].role_ord = static_cast<uint16_t>(p_ord);
+      ++p_ord;
+    }
   }
 
   // Collect all 256 data tiles in row-major (ty, tx) order, then cluster into:
@@ -276,38 +283,94 @@ static inline uint32_t cont_unit_base_packet_id(
 // Spatial patch selectors for 2-patch (32-tile) and 8-patch (128-tile) multi-patch units:
 // Alternating `pair_idx` geometry ensures Left-Half, Right-Half, Top-Half, Bottom-Half, AND Dead-Center crops
 // all receive 100%-intact multi-patch units in addition to single-patch L3/L4/L5 micro-units!
-static inline void get_two_patch_pair(uint32_t pair_idx, uint32_t unit8, uint32_t out_patches[2]) noexcept {
-  const uint32_t vb = unit8 >> 1u;
-  const uint32_t side = unit8 & 1u;
+// Staggered 8-tile half-patch pairing for L3 Even (16 units x 16 tiles = 2 x 8-tile micro-clusters):
+// - Even pair_idx: standard [0+1], [2+3], [4+5], [6+7] per vertical band
+// - Odd pair_idx:  shifted  [1+2], [3+4] (dead-center x=640..1024!), [5+6], [7+0] -> eliminates ALL seam blind spots at 3x-4x zoom!
+static inline void get_l3_even_q8_pair(uint32_t pair_idx, uint32_t unit16, uint32_t out_q8[2]) noexcept {
+  const uint32_t vb  = unit16 >> 2u;
+  const uint32_t sub = unit16 & 3u;
+  const uint32_t base8 = vb * 8u;
   if ((pair_idx & 1u) == 0u) {
-    out_patches[0] = vb * 4u + (side ? 2u : 0u);
-    out_patches[1] = vb * 4u + (side ? 3u : 1u);
+    out_q8[0] = base8 + sub * 2u;
+    out_q8[1] = base8 + sub * 2u + 1u;
   } else {
-    // Center pair (hb=1,2) vs Outer pair (hb=0,3)
-    out_patches[0] = vb * 4u + (side ? 0u : 1u);
-    out_patches[1] = vb * 4u + (side ? 3u : 2u);
+    out_q8[0] = base8 + ((sub * 2u + 1u) & 7u);
+    out_q8[1] = base8 + ((sub * 2u + 2u) & 7u);
+  }
+}
+
+// 2D-staggered compact 384x416 px (4 x 8-tile = 32-tile) TPC(128x128) box for L4 Even (14 fine blocks / unit):
+// Cycles horizontal & vertical half-patch offsets across `pair_idx & 3` so ANY >= 400x430 close-up or 9-position crop
+// (including dead-center `x = 640..1024`) receives 100%-unclipped 32-tile TPC units while preserving 3.16 MB/s full-frame capacity!
+static inline void get_l4_even_q8_quad(uint32_t pair_idx, uint32_t unit8, uint32_t out_q8[4]) noexcept {
+  if ((pair_idx & 1u) == 0u) {
+    // Landscape 768x192 single-row-band 4-half-patch strips:
+    // Keep outer bands (vb=0,3) at h_shift=0 for single-corner quadrant crops while shifting interior bands (vb=1,2) to dead-center x=448..1216!
+    const uint32_t vb      = unit8 >> 1u;
+    const uint32_t h_shift = (((pair_idx & 2u) != 0u) && (vb == 1u || vb == 2u)) ? 2u : 0u;
+    const uint32_t base_h  = (((unit8 & 1u) * 4u) + h_shift) & 7u;
+    for (uint32_t k = 0u; k < 4u; ++k) {
+      out_q8[k] = vb * 8u + ((base_h + k) & 7u);
+    }
+  } else {
+    // Portrait 384x416 2x2 half-patch close-up boxes:
+    // - mode 1 (`(pair_idx & 3) == 1`): dead-center both horizontally (`x = 640..1024`) AND vertically (`vb = {1, 2}`, `y = 256..704`)!
+    // - mode 3 (`(pair_idx & 3) == 3`): outer/quadrant (`h_shift = 0`, `vb = {0, 1}` & `{2, 3}`)!
+    const bool is_center_box = ((pair_idx & 2u) == 0u);
+    const uint32_t v_shift = is_center_box ? 1u : 0u;
+    const uint32_t h_shift = is_center_box ? 1u : 0u;
+    const uint32_t vb0     = (((unit8 >> 2u) * 2u) + v_shift) & 3u;
+    const uint32_t vb1     = (vb0 + 1u) & 3u;
+    const uint32_t h80     = (((unit8 & 3u) * 2u) + h_shift) & 7u;
+    const uint32_t h81     = (h80 + 1u) & 7u;
+    out_q8[0] = vb0 * 8u + h80;
+    out_q8[1] = vb0 * 8u + h81;
+    out_q8[2] = vb1 * 8u + h80;
+    out_q8[3] = vb1 * 8u + h81;
+  }
+}
+
+// Alternating Horizontal Row-Band (1664x208) vs Portrait Vertical Column-Band (384x832) 64-tile TPC(128x128) for L4 Odd:
+static inline void get_l4_odd_q8_oct(uint32_t pair_idx, uint32_t unit4, uint32_t out_q8[8]) noexcept {
+  if ((pair_idx & 1u) == 0u) {
+    for (uint32_t k = 0u; k < 8u; ++k) out_q8[k] = unit4 * 8u + k;
+  } else {
+    const uint32_t h_shift = (pair_idx & 2u) ? 1u : 0u;
+    const uint32_t h80 = (unit4 * 2u + h_shift) & 7u;
+    const uint32_t h81 = (h80 + 1u) & 7u;
+    for (uint32_t vb = 0u; vb < 4u; ++vb) {
+      out_q8[vb * 2u + 0u] = vb * 8u + h80;
+      out_q8[vb * 2u + 1u] = vb * 8u + h81;
+    }
   }
 }
 
 static inline void get_l2_eight_patches(uint32_t pair_idx, uint32_t unit2, uint32_t out_patches[8]) noexcept {
-  // MUST be invariant mod 256 (8-bit Golay header pair8 wraparound): use (pair_idx & 3u)!
+  // Invariant mod 256: balanced across portrait Left/Right CMOS RS, landscape Top/Bot RS, Center crop, and Diagonal RS!
   const uint32_t mode = pair_idx & 3u;
-  if (mode == 0u || mode == 3u) {
-    // Top Half (vb=0,1) vs Bottom Half (vb=2,3) -> 100% immune to horizontal rolling-shutter tear!
-    const uint32_t base = unit2 * 8u;
-    for (uint32_t i = 0u; i < 8u; ++i) out_patches[i] = base + i;
-  } else if (mode == 1u) {
-    // Left Half (hb=0,1) vs Right Half (hb=2,3)
+  if (mode == 0u) {
+    // Left Half (hb=0,1) vs Right Half (hb=2,3) -> 100% immune to portrait iPhone Left-to-Right CMOS rolling shutter!
     for (uint32_t vb = 0u; vb < 4u; ++vb) {
       out_patches[vb * 2u + 0u] = vb * 4u + (unit2 ? 2u : 0u);
       out_patches[vb * 2u + 1u] = vb * 4u + (unit2 ? 3u : 1u);
     }
-  } else {
-    // Center Half (hb=1,2) vs Outer Half (hb=0,3) -> Dead-center crop friendly!
+  } else if (mode == 1u) {
+    // Top Half (vb=0,1) vs Bottom Half (vb=2,3) -> 100% immune to landscape webcam Top-to-Bottom rolling shutter!
+    const uint32_t base = unit2 * 8u;
+    for (uint32_t i = 0u; i < 8u; ++i) out_patches[i] = base + i;
+  } else if (mode == 2u) {
+    // Center Half (hb=1,2) vs Outer Half (hb=0,3) -> 0-outer-corner Dead-Center crop friendly!
     for (uint32_t vb = 0u; vb < 4u; ++vb) {
       out_patches[vb * 2u + 0u] = vb * 4u + (unit2 ? 0u : 1u);
       out_patches[vb * 2u + 1u] = vb * 4u + (unit2 ? 3u : 2u);
     }
+  } else {
+    // Upper-Right Diagonal Triangle (hb >= vb) vs Lower-Left Diagonal Triangle (hb <= vb):
+    // 100% aligned with physical Portrait-CMOS (+x/W) x Monitor-Raster (-y/H) level sets `x/W - y/H = const`!
+    static constexpr uint32_t kDiagUR[8] = {0u, 1u, 2u, 3u, 5u, 6u, 7u, 11u};
+    static constexpr uint32_t kDiagLL[8] = {4u, 8u, 9u, 10u, 12u, 13u, 14u, 15u};
+    const uint32_t *src = unit2 ? kDiagLL : kDiagUR;
+    for (uint32_t i = 0u; i < 8u; ++i) out_patches[i] = src[i];
   }
 }
 
@@ -373,10 +436,14 @@ struct alignas(64) ContinuousRxState {
   uint8_t tile_glare[kContinuousActiveTiles];   // 1 if cropped OR specularly glared
   uint8_t tile_cropped[kContinuousActiveTiles]; // 1 if off-camera
 
-  // 2D rolling-shutter per-row visibility envelope (ty = 0..12) & Golay header arena scratch (< 4 KiB stack!)
+  // True 2D (tx, ty) per-tile rolling-shutter envelope + per-tile Klein-parity energy filter
   double row_q[2][kContinuousSuperRows];
   uint8_t row_active[2][kContinuousSuperRows];
+  double tile_q_2d[2][kContinuousActiveTiles];
+  uint8_t tile_active_2d[2][kContinuousActiveTiles];
   bool band_in_frame[kNumGolayBands];
+  uint8_t band_cell_erased[kNumGolayBands][24];
+  uint8_t group_bit_seen[4][24];
   double hq[kNumGolayBands][24][4];
   double obs_band[kNumGolayBands][2][2][24];
   double obs_all[2][2][24];
@@ -664,7 +731,7 @@ __attribute__((noinline)) static bool build_continuous_tx_bitstreams(
   }
 
   // 4. L3 (4096 B Even / 2048 B Odd):
-  // - fine_blk: 16 single-patch (16-tile) LDPC units Even; 8 two-patch (32-tile) LDPC units Odd!
+  // - fine_blk: 16 staggered 16-tile LDPC units Even; 8 two-patch (32-tile) LDPC units Odd!
   // - large_blk: 4 vertical-band (64-tile) bundles Even; 2 half-screen (128-tile) bundles Odd!
   const uint32_t l3_bytes = phase ? 2048u : 4096u;
   const uint32_t l3_units = l3_bytes / ldpc_bytes;
@@ -672,30 +739,42 @@ __attribute__((noinline)) static bool build_continuous_tx_bitstreams(
     const uint32_t pid3 = cont_unit_base_packet_id(K, blk_sz, pair_idx, phase, 3u, u);
     if (!encode_ldpc_bundle(s, tx, pid3, n_cw_ldpc, 3u, tx->cw_buf)) return false;
     interleave_bits_997_msb(tx->cw_buf, tx->unit_interleaved, ldpc_bits);
-    if (fine_blk && phase == 1u) {
-      // 8 two-patch units: each patch at L3 Odd (8 B/tile * 16 tiles) = 128 B!
-      uint32_t patches[2];
-      get_two_patch_pair(pair_idx, u, patches);
-      std::memcpy(tx->l3_wire + patches[0] * 128u, tx->unit_interleaved +   0u, 128u);
-      std::memcpy(tx->l3_wire + patches[1] * 128u, tx->unit_interleaved + 128u, 128u);
+    if (fine_blk && phase == 0u) {
+      // Each 8-tile micro-cluster at L3 Even (16 B/tile * 8 tiles) = 128 B!
+      uint32_t q8[2];
+      get_l3_even_q8_pair(pair_idx, u, q8);
+      std::memcpy(tx->l3_wire + q8[0] * 128u, tx->unit_interleaved +   0u, 128u);
+      std::memcpy(tx->l3_wire + q8[1] * 128u, tx->unit_interleaved + 128u, 128u);
+    } else if (fine_blk && phase == 1u) {
+      // Each 8-tile micro-cluster at L3 Odd (8 B/tile * 8 tiles) = 64 B (4 x 64 B = 256 B)!
+      uint32_t q8[4];
+      get_l4_even_q8_quad(pair_idx, u, q8);
+      for (uint32_t k = 0u; k < 4u; ++k) {
+        std::memcpy(tx->l3_wire + q8[k] * 64u, tx->unit_interleaved + k * 64u, 64u);
+      }
     } else {
       std::memcpy(tx->l3_wire + u * ldpc_bytes, tx->unit_interleaved, ldpc_bytes);
     }
   }
 
-  // 5. L4 (16384 B Even = 8 localized 32-tile 2-patch TPC units / 8192 B Odd = 4 localized 64-tile 1-row-band TPC units!)
+  // 5. L4 (16384 B Even = 8 2D-staggered 384x416 32-tile TPC units / 8192 B Odd = 4 alternating row/col 64-tile TPC units!)
   const uint32_t l4_units = phase ? 4u : 8u;
   for (uint32_t u = 0u; u < l4_units; ++u) {
     const uint32_t pid4 = cont_unit_base_packet_id(K, blk_sz, pair_idx, phase, 4u, u);
     if (!encode_tpc_subband_unit(s, tx, pid4, tx->cw_buf)) return false;
     interleave_bits_997_msb(tx->cw_buf, tx->unit_interleaved, 16384u);
     if (phase == 0u) {
-      uint32_t patches[2];
-      get_two_patch_pair(pair_idx, u, patches);
-      std::memcpy(tx->l4_wire + patches[0] * 1024u, tx->unit_interleaved +    0u, 1024u);
-      std::memcpy(tx->l4_wire + patches[1] * 1024u, tx->unit_interleaved + 1024u, 1024u);
+      uint32_t q8[4];
+      get_l4_even_q8_quad(pair_idx, u, q8);
+      for (uint32_t k = 0u; k < 4u; ++k) {
+        std::memcpy(tx->l4_wire + q8[k] * 512u, tx->unit_interleaved + k * 512u, 512u);
+      }
     } else {
-      std::memcpy(tx->l4_wire + u * 2048u, tx->unit_interleaved, 2048u);
+      uint32_t q8[8];
+      get_l4_odd_q8_oct(pair_idx, u, q8);
+      for (uint32_t k = 0u; k < 8u; ++k) {
+        std::memcpy(tx->l4_wire + q8[k] * 256u, tx->unit_interleaved + k * 256u, 256u);
+      }
     }
   }
 
@@ -1065,75 +1144,117 @@ static bool try_decode_cont_golay_band(
     const bobcat_context_t &bctx, uint8_t *bws, size_t bws_bytes,
     const double obs_h0[24], const double obs_h1[24], uint32_t phase,
     bool has_last_pair, uint32_t last_pair_idx,
-    ContHeaderHyp *out_hyp) noexcept {
-  double obs24[24];
-  double e2 = 0.0;
+    ContHeaderHyp *out_hyp,
+    const uint8_t *bit_erased = nullptr) noexcept {
+  uint32_t vis_bits = 0u;
+  double sum_h0 = 0.0, sum_h1 = 0.0;
   for (uint32_t i = 0u; i < 24u; ++i) {
-    obs24[i] = obs_h0[i] + obs_h1[i];
-    e2 += obs24[i] * obs24[i];
+    if (bit_erased != nullptr && bit_erased[i] != 0u) continue;
+    sum_h0 += obs_h0[i];
+    sum_h1 += obs_h1[i];
+    ++vis_bits;
   }
-  const double rms = std::sqrt(e2 / 24.0);
-  if (!(rms > 4.5)) return false;
-
-  const double sc = 2400.0 / rms;
-  const double rsc = 3600.0 / rms;
-  int16_t llr[24];
-  int16_t ref_agree[24];
-  for (uint32_t i = 0u; i < 24u; ++i) {
-    int32_t q = static_cast<int32_t>(std::lround(obs24[i] * sc));
-    if (q == 0) q = (obs24[i] >= 0.0) ? 1 : -1;
-    llr[i] = static_cast<int16_t>(std::clamp(q, -24000, +24000));
-
-    const double a = obs_h0[i];
-    const double c = obs_h1[i];
-    const double mag = std::min(std::abs(a), std::abs(c));
-    const double smag = (a * c >= 0.0) ? mag : -mag;
-    ref_agree[i] = static_cast<int16_t>(
-        std::clamp(static_cast<int32_t>(std::lround(smag * rsc)), -16000, +16000));
-  }
+  if (vis_bits < 16u) return false;
+  const double mean0 = sum_h0 / static_cast<double>(vis_bits);
+  const double mean1 = sum_h1 / static_cast<double>(vis_bits);
 
   bobcat_verify_policy_t pol{};
   if (bobcat_verify_policy_init(&pol) != BOBCAT_OK) return false;
   pol.fa_bits = 20u;
-
   bobcat_golay_short_params_t gp{};
   gp.profile = BOBCAT_SHORT_M17;
   gp.algorithm = BOBCAT_SHORT_ML;
-  bobcat_rx_t rx{&pol, bobcat_llr_i16(llr, 24u), bobcat_llr_i16(ref_agree, 24u)};
-  uint8_t out2[2] = {};
-  bobcat_soft_result_t rep{};
-  if (bobcat_golay_short_decode_soft(
-          &bctx, &gp, &rx, {bws, bws_bytes}, {out2, 2u}, &rep) != BOBCAT_OK ||
-      rep.verify.accepted != 1u) {
-    return false;
-  }
 
-  const uint16_t word12 = static_cast<uint16_t>((static_cast<uint16_t>(out2[0]) << 4u) |
-                                                (static_cast<uint16_t>(out2[1]) >> 4u));
-  const uint32_t pair8   = (word12 >> 4u) & 0xFFu;
-  const bool far_mode    = ((word12 >> 3u) & 1u) != 0u;
-  const bool large_blk   = ((word12 >> 2u) & 1u) != 0u;
-  const uint32_t rx_crc2 = word12 & 0x3u;
-  if (cont_hdr_crc2(pair8, far_mode, large_blk, phase) != rx_crc2) {
-    return false;
-  }
+  // Pass 0: raw differential observations; Pass 1 (phase 1 vertical cells only): DC-balanced (cancels uniform white-border defocus bleed!).
+  const uint32_t max_pass = (phase == 1u && vis_bits >= 18u) ? 2u : 1u;
+  for (uint32_t dc_pass = 0u; dc_pass < max_pass; ++dc_pass) {
+    const double sub0 = (dc_pass == 1u) ? mean0 : 0.0;
+    const double sub1 = (dc_pass == 1u) ? mean1 : 0.0;
+    double obs24[24];
+    double e2 = 0.0;
+    for (uint32_t i = 0u; i < 24u; ++i) {
+      if (bit_erased != nullptr && bit_erased[i] != 0u) {
+        obs24[i] = 0.0;
+        continue;
+      }
+      obs24[i] = (obs_h0[i] - sub0) + (obs_h1[i] - sub1);
+      e2 += obs24[i] * obs24[i];
+    }
+    const double rms = std::sqrt(e2 / static_cast<double>(vis_bits));
+    if (!(rms > 4.5)) continue;
 
-  uint32_t full_pair = pair8;
-  int32_t delta = 0;
-  if (has_last_pair) {
-    delta = static_cast<int8_t>(static_cast<uint8_t>(pair8 - (last_pair_idx & 0xFFu)));
-    const int32_t cand = static_cast<int32_t>(last_pair_idx) + delta;
-    full_pair = (cand >= 0) ? static_cast<uint32_t>(cand) : pair8;
-  }
+    const double sc = 2400.0 / rms;
+    const double rsc = 3600.0 / rms;
+    int16_t llr[24];
+    int16_t ref_agree[24];
+    for (uint32_t i = 0u; i < 24u; ++i) {
+      if (bit_erased != nullptr && bit_erased[i] != 0u) {
+        llr[i] = 0;
+        ref_agree[i] = 0;
+        continue;
+      }
+      int32_t q = static_cast<int32_t>(std::lround(obs24[i] * sc));
+      if (q == 0) q = (obs24[i] >= 0.0) ? 1 : -1;
+      llr[i] = static_cast<int16_t>(std::clamp(q, -24000, +24000));
 
-  out_hyp->valid = true;
-  out_hyp->pair_idx = full_pair;
-  out_hyp->fseq = full_pair * 2u + phase;
-  out_hyp->far_profile = far_mode;
-  out_hyp->large_block = large_blk;
-  out_hyp->pair_delta = delta;
-  out_hyp->rms = rms;
-  return true;
+      const double a = obs_h0[i] - sub0;
+      const double c = obs_h1[i] - sub1;
+      const double mag = std::min(std::abs(a), std::abs(c));
+      const double smag = (a * c >= 0.0) ? mag : -mag;
+      ref_agree[i] = static_cast<int16_t>(
+          std::clamp(static_cast<int32_t>(std::lround(smag * rsc)), -16000, +16000));
+    }
+
+    bobcat_rx_t rx{&pol, bobcat_llr_i16(llr, 24u), bobcat_llr_i16(ref_agree, 24u)};
+    uint8_t out2[2] = {};
+    bobcat_soft_result_t rep{};
+    if (bobcat_golay_short_decode_soft(
+            &bctx, &gp, &rx, {bws, bws_bytes}, {out2, 2u}, &rep) != BOBCAT_OK ||
+        rep.verify.accepted != 1u) {
+      continue;
+    }
+
+    const uint16_t word12 = static_cast<uint16_t>((static_cast<uint16_t>(out2[0]) << 4u) |
+                                                  (static_cast<uint16_t>(out2[1]) >> 4u));
+    const uint32_t pair8   = (word12 >> 4u) & 0xFFu;
+    const bool far_mode    = ((word12 >> 3u) & 1u) != 0u;
+    const bool large_blk   = ((word12 >> 2u) & 1u) != 0u;
+    const uint32_t rx_crc2 = word12 & 0x3u;
+    if (cont_hdr_crc2(pair8, far_mode, large_blk, phase) != rx_crc2) {
+      continue;
+    }
+
+    uint32_t full_pair = pair8;
+    int32_t delta = 0;
+    if (has_last_pair) {
+      delta = static_cast<int8_t>(static_cast<uint8_t>(pair8 - (last_pair_idx & 0xFFu)));
+      const int32_t cand = static_cast<int32_t>(last_pair_idx) + delta;
+      if (cand >= 0) {
+        full_pair = static_cast<uint32_t>(cand);
+      } else {
+        full_pair = pair8;
+        delta = static_cast<int32_t>(full_pair) - static_cast<int32_t>(last_pair_idx);
+      }
+    }
+
+    // All-ones Golay codeword (word12 == 0xFFF, weight 24) on raw pass 0 is triggered by uniform white-border defocus bleed
+    // whenever |mean0 + mean1| dominates rms; retry with DC-balanced pass 1 unless tracking right at pair8 ~ 255!
+    if (dc_pass == 0u && word12 == 0xFFFu && max_pass > 1u &&
+        !(has_last_pair && delta >= -2 && delta <= 4) &&
+        std::abs(mean0 + mean1) > 0.42 * rms) {
+      continue;
+    }
+
+    out_hyp->valid = true;
+    out_hyp->pair_idx = full_pair;
+    out_hyp->fseq = full_pair * 2u + phase;
+    out_hyp->far_profile = far_mode;
+    out_hyp->large_block = large_blk;
+    out_hyp->pair_delta = delta;
+    out_hyp->rms = rms;
+    return true;
+  }
+  return false;
 }
 
 static bool decode_and_push_ldpc_bundle(
@@ -1470,56 +1591,268 @@ static void synthesize_tile_from_history(
   }
 }
 
-// Compute 13-row vertical rolling-shutter pilot envelope for `phase` across all resolvable resolutions (R >= 8)!
-static void estimate_rolling_shutter_row_envelope(
-    const ContinuousRxState *st, const ContHeaderHyp &hyp, uint32_t phase,
-    double out_row_q[kContinuousSuperRows], uint8_t out_row_active[kContinuousSuperRows]) noexcept {
-  const DpwProfile &prof = select_dpw_profile(hyp.far_profile);
-  const uint32_t fseq16 = hyp.fseq & 0xFFFFu;
+// High-SNR L0 + L1 + L2 single-pilot correlator (never mixes sub-Nyquist L3 noise into tear detection!)
+static inline double eval_single_pilot_corr(
+    const ContinuousRxState *st, const DpwProfile &prof, uint32_t phase, uint32_t cand_fseq16, uint32_t p) noexcept {
+  const uint16_t tidx = kContMap.pilot_active_idx[p];
+  if (st->tile_glare[tidx] != 0u) return 0.0;
+  const int16_t *tm = st->tile_modes + static_cast<size_t>(tidx) * 4096u;
   const double sc1 = 1.0 / dpw_mode_unit_scale(prof, 1u, phase);
   const double sc2 = 1.0 / dpw_mode_unit_scale(prof, 2u, phase);
+  double acc = 0.0, wsum = 0.0;
+  // Omit single-bit L0 from per-pilot envelope correlation so a single non-flipping L0 tile under 18ms VA-LCD smear
+  // never creates a 2x outlier spike in `tile_q_2d`! Use multi-mode L1 (4) + L2 (16) + L3 (32..64).
+  for (uint32_t m = 0u; m < 4u; ++m) {
+    acc += 1.5 * (read_dpw_mode(tm, 1u, phase, m) * sc1) *
+           static_cast<double>(bit_to_sign(cont_pilot_bit(cand_fseq16, 1u, p, m)));
+    wsum += 1.5;
+  }
+  for (uint32_t m = 0u; m < 16u; ++m) {
+    acc += 1.0 * (read_dpw_mode(tm, 2u, phase, m) * sc2) *
+           static_cast<double>(bit_to_sign(cont_pilot_bit(cand_fseq16, 2u, p, m)));
+    wsum += 1.0;
+  }
+  if (st->active_grid_r >= 64u) {
+    const double sc3 = 1.0 / dpw_mode_unit_scale(prof, 3u, phase);
+    const uint32_t nm3 = phase ? 64u : 128u;
+    for (uint32_t m = 0u; m < nm3; m += 2u) {
+      acc += 0.40 * (read_dpw_mode(tm, 3u, phase, m) * sc3) *
+             static_cast<double>(bit_to_sign(cont_pilot_bit(cand_fseq16, 3u, p, m)));
+      wsum += 0.40;
+    }
+  }
+  return acc / wsum;
+}
 
-  double raw_q[kContinuousSuperRows] = {};
-  uint32_t cnt[kContinuousSuperRows] = {};
+// Per-tile normalized L0+L1+L2 RMS amplitude for `phase` — measures directly on EVERY data/pilot tile at 1-tile resolution!
+static inline double eval_tile_phase_rms(
+    const ContinuousRxState *st, const DpwProfile &prof, uint32_t tidx, uint32_t phase) noexcept {
+  const int16_t *tm = st->tile_modes + static_cast<size_t>(tidx) * 4096u;
+  const double sc0 = 1.0 / dpw_mode_unit_scale(prof, 0u, phase);
+  const double sc1 = 1.0 / dpw_mode_unit_scale(prof, 1u, phase);
+  const double sc2 = 1.0 / dpw_mode_unit_scale(prof, 2u, phase);
+  double e2 = 0.0;
+  const double v0 = read_dpw_mode(tm, 0u, phase, 0u) * sc0;
+  e2 += 2.0 * v0 * v0;
+  for (uint32_t m = 0u; m < 4u; ++m) {
+    const double v1 = read_dpw_mode(tm, 1u, phase, m) * sc1;
+    e2 += 1.5 * v1 * v1;
+  }
+  for (uint32_t m = 0u; m < 16u; ++m) {
+    const double v2 = read_dpw_mode(tm, 2u, phase, m) * sc2;
+    e2 += v2 * v2;
+  }
+  return std::sqrt(e2 * (1.0 / 24.0));
+}
+
+// True 2D (tx, ty) per-tile rolling-shutter activity & rival-parity segmentation:
+// 1. Per-tile Klein-parity energy check (`rms_self` vs `rms_orth`) masks out opposite-parity short-shutter regions at 1-tile resolution!
+// 2. Tight 2D pilot interpolation (`sigma ~ 1.7` tiles) separates same-parity `fseq` from `fseq +/- 2` across diagonal tears!
+static void estimate_rolling_shutter_2d_envelope(
+    const ContinuousRxState *st, const ContHeaderHyp &hyp, uint32_t phase,
+    double out_row_q[kContinuousSuperRows], uint8_t out_row_active[kContinuousSuperRows],
+    double out_tile_q[kContinuousActiveTiles], uint8_t out_tile_active[kContinuousActiveTiles]) noexcept {
+  const DpwProfile &prof = select_dpw_profile(hyp.far_profile);
+  const uint32_t f_self = hyp.fseq & 0xFFFFu;
+  const uint32_t f_prev = (hyp.fseq >= 2u) ? ((hyp.fseq - 2u) & 0xFFFFu) : ((hyp.fseq + 510u) & 0xFFFFu);
+  const uint32_t f_next = (hyp.fseq + 2u) & 0xFFFFu;
+
+  double pq_self[kContinuousPilotTiles] = {};
+  double pq_riv[kContinuousPilotTiles]  = {};
+  bool   p_vis[kContinuousPilotTiles]   = {};
+  uint32_t n_vis_pil = 0u;
+  bool any_rival_on_screen = false;
+  double max_self_pil = 0.0;
   for (uint32_t p = 0u; p < kContinuousPilotTiles; ++p) {
     const uint16_t tidx = kContMap.pilot_active_idx[p];
     if (st->tile_glare[tidx] != 0u) continue;
-    const uint32_t ty = kContMap.active[tidx].ty;
-    const int16_t *tm = st->tile_modes + static_cast<size_t>(tidx) * 4096u;
-    for (uint32_t m = 0u; m < 4u; ++m) {
-      const double y = read_dpw_mode(tm, 1u, phase, m) * sc1;
-      const double s = static_cast<double>(bit_to_sign(cont_pilot_bit(fseq16, 1u, p, m)));
-      raw_q[ty] += y * s;
-      cnt[ty] += 1u;
-    }
-    for (uint32_t m = 0u; m < 16u; ++m) {
-      const double y = read_dpw_mode(tm, 2u, phase, m) * sc2;
-      const double s = static_cast<double>(bit_to_sign(cont_pilot_bit(fseq16, 2u, p, m)));
-      raw_q[ty] += y * s;
-      cnt[ty] += 1u;
+    p_vis[p] = true;
+    ++n_vis_pil;
+    pq_self[p] = eval_single_pilot_corr(st, prof, phase, f_self, p);
+    max_self_pil = std::max(max_self_pil, pq_self[p]);
+    const double qp = eval_single_pilot_corr(st, prof, phase, f_prev, p);
+    const double qn = eval_single_pilot_corr(st, prof, phase, f_next, p);
+    pq_riv[p] = std::max(0.0, std::max(qp, qn));
+  }
+  uint32_t rival_pil_cnt = 0u;
+  const double riv_min_q = std::max(160.0, 0.42 * max_self_pil);
+  for (uint32_t p = 0u; p < kContinuousPilotTiles; ++p) {
+    if (!p_vis[p]) continue;
+    if (pq_riv[p] >= riv_min_q && pq_riv[p] > 1.55 * std::max(0.0, pq_self[p])) {
+      ++rival_pil_cnt;
     }
   }
-  for (uint32_t ty = 0u; ty < kContinuousSuperRows; ++ty) {
-    raw_q[ty] = (cnt[ty] > 0u) ? (raw_q[ty] / static_cast<double>(cnt[ty])) : 0.0;
+  if (rival_pil_cnt >= 2u) {
+    any_rival_on_screen = true;
+  }
+
+  std::memset(out_row_q, 0, kContinuousSuperRows * sizeof(double));
+  std::memset(out_row_active, 0, kContinuousSuperRows * sizeof(uint8_t));
+  if (n_vis_pil == 0u) {
+    std::memset(out_tile_q, 0, kContinuousActiveTiles * sizeof(double));
+    std::memset(out_tile_active, 0, kContinuousActiveTiles * sizeof(uint8_t));
+    return;
   }
 
   double peak_q = 0.0;
-  for (uint32_t ty = 0u; ty < kContinuousSuperRows; ++ty) {
-    if (cnt[ty] == 0u) {
-      out_row_q[ty] = 0.0;
+  double tr_riv[kContinuousActiveTiles] = {};
+  uint8_t tile_has_phase_energy[kContinuousActiveTiles] = {};
+  for (uint32_t tidx = 0u; tidx < kContinuousActiveTiles; ++tidx) {
+    if (st->tile_glare[tidx] != 0u) {
+      out_tile_q[tidx] = 0.0;
       continue;
     }
-    double num = 0.64 * raw_q[ty];
-    double den = 0.64;
-    if (ty > 0u && cnt[ty - 1u] > 0u) { num += 0.18 * raw_q[ty - 1u]; den += 0.18; }
-    if (ty + 1u < kContinuousSuperRows && cnt[ty + 1u] > 0u) { num += 0.18 * raw_q[ty + 1u]; den += 0.18; }
-    out_row_q[ty] = std::max(0.0, num / den);
-    peak_q = std::max(peak_q, out_row_q[ty]);
+    // Single-tile orthogonal parity energy check: if this tile was exposed purely during a strong opposite-parity refresh
+    // (short mobile shutter < 6 ms: `rms_orth > 26` while `rms_self < 0.22 * rms_orth`), exclude at 1-tile precision
+    // without penalizing uniform low-contrast 25%-veil + heavy-defocus 50/50 blends where both parities are small!
+    if (st->active_grid_r >= 32u) {
+      const double rms_self = eval_tile_phase_rms(st, prof, tidx, phase);
+      const double rms_orth = eval_tile_phase_rms(st, prof, tidx, 1u - phase);
+      tile_has_phase_energy[tidx] = ((rms_orth > 240.0) && (rms_self < 0.22 * rms_orth)) ? 0u : 1u;
+    } else {
+      tile_has_phase_energy[tidx] = 1u;
+    }
+
+    const double tx = static_cast<double>(kContMap.active[tidx].tx);
+    const double ty = static_cast<double>(kContMap.active[tidx].ty);
+    double num_s = 0.0, num_r = 0.0, den = 0.0;
+    for (uint32_t p = 0u; p < kContinuousPilotTiles; ++p) {
+      if (!p_vis[p]) continue;
+      const uint16_t pt = kContMap.pilot_active_idx[p];
+      const double dx = tx - static_cast<double>(kContMap.active[pt].tx);
+      const double dy = ty - static_cast<double>(kContMap.active[pt].ty);
+      // Tight 2D Gaussian (sigma_x = 1.87 tiles, sigma_y = 1.58 tiles) prevents rival `fseq +/- 2` bleeding across tears!
+      const double d2 = 0.5 * (dx * dx * (1.0 / 3.5) + dy * dy * (1.0 / 2.5));
+      const double w  = (d2 < 18.0) ? std::exp(-d2) : 1e-8;
+      num_s += w * pq_self[p];
+      num_r += w * pq_riv[p];
+      den   += w;
+    }
+    const double qs = (den > 1e-9 && tile_has_phase_energy[tidx] != 0u) ? std::max(0.0, num_s / den) : 0.0;
+    const double qr = (den > 1e-9) ? std::max(0.0, num_r / den) : 0.0;
+    out_tile_q[tidx] = qs;
+    tr_riv[tidx]     = qr;
+    peak_q = std::max(peak_q, qs);
   }
-  const double thresh = std::max(14.0, 0.22 * peak_q);
+
+  // Use 75th-percentile of positive `out_tile_q` rather than `max` so a single outlier pilot never suppresses the screen!
+  double pos_qs[kContinuousActiveTiles];
+  uint32_t n_pos_q = 0u;
+  for (uint32_t tidx = 0u; tidx < kContinuousActiveTiles; ++tidx) {
+    if (out_tile_q[tidx] > 1.0) pos_qs[n_pos_q++] = out_tile_q[tidx];
+  }
+  for (uint32_t i = 1u; i < n_pos_q; ++i) {
+    const double v = pos_qs[i];
+    uint32_t j = i;
+    while (j > 0u && pos_qs[j - 1u] > v) { pos_qs[j] = pos_qs[j - 1u]; --j; }
+    pos_qs[j] = v;
+  }
+  const double ref_q = (n_pos_q > 0u) ? pos_qs[(n_pos_q * 3u) / 4u] : peak_q;
+  if (!any_rival_on_screen && ref_q < 180.0) {
+    for (uint32_t tidx = 0u; tidx < kContinuousActiveTiles; ++tidx) {
+      const uint8_t ok = (st->tile_glare[tidx] == 0u && tile_has_phase_energy[tidx] != 0u) ? 1u : 0u;
+      out_tile_active[tidx] = ok;
+      if (ok != 0u) {
+        out_tile_q[tidx] = std::max(out_tile_q[tidx], 180.0);
+        out_row_active[kContMap.active[tidx].ty] = 1u;
+      }
+    }
+    for (uint32_t ty = 0u; ty < kContinuousSuperRows; ++ty) out_row_q[ty] = 180.0;
+    return;
+  }
+  const double thresh = std::max(90.0, 0.22 * ref_q);
+  // Apply rival-fseq spatial masking ONLY when >= 1 visible pilot genuinely prefers `fseq +/- 2` (`any_rival_on_screen`),
+  // so uniform full-screen VA-LCD ghost tails (`fseq - 2` at ~24% amplitude across all tiles) keep 100% overlap for LCD DFE!
+  uint32_t row_cnt[kContinuousSuperRows] = {};
+  for (uint32_t tidx = 0u; tidx < kContinuousActiveTiles; ++tidx) {
+    if (st->tile_glare[tidx] != 0u || tile_has_phase_energy[tidx] == 0u) {
+      out_tile_active[tidx] = 0u;
+      continue;
+    }
+    const bool beat_rival = !any_rival_on_screen || (out_tile_q[tidx] > 1.65 * tr_riv[tidx]);
+    const bool pass_mag   = (st->active_grid_r < 32u)
+        ? (out_tile_q[tidx] >= 0.15 * peak_q && beat_rival)
+        : (out_tile_q[tidx] >= thresh && beat_rival);
+    out_tile_active[tidx] = pass_mag ? 1u : 0u;
+    const uint32_t ty = kContMap.active[tidx].ty;
+    out_row_q[ty] += out_tile_q[tidx];
+    row_cnt[ty] += 1u;
+    if (pass_mag) out_row_active[ty] = 1u;
+  }
   for (uint32_t ty = 0u; ty < kContinuousSuperRows; ++ty) {
-    out_row_active[ty] = (cnt[ty] > 0u && out_row_q[ty] >= thresh) ? 1u : 0u;
+    if (row_cnt[ty] > 0u) out_row_q[ty] /= static_cast<double>(row_cnt[ty]);
   }
+}
+
+static bool try_sync_header_from_visible_pilots(
+    const ContinuousRxState *st, const ScreenRegistration &reg, bool fountain_init, uint32_t fountain_blk_bytes,
+    ContHeaderHyp out_hyps[2]) noexcept {
+  uint32_t vis_pil = 0u;
+  for (uint32_t p = 0u; p < kContinuousPilotTiles; ++p) {
+    if (st->tile_glare[kContMap.pilot_active_idx[p]] == 0u) ++vis_pil;
+  }
+  if (vis_pil == 0u) return false;
+
+  const bool far_m = reg.detected_continuous_far;
+  const bool lrg_m = fountain_init ? (fountain_blk_bytes != kContinuousFineBlockBytes) : reg.detected_adaptive_subblocks;
+  const DpwProfile &prof = select_dpw_profile(far_m);
+
+  double ph_best_q[2] = {};
+  double ph_sec_q[2]  = {};
+  uint32_t ph_best_pair[2] = {};
+  int32_t  ph_best_delta[2] = {};
+  for (uint32_t ph = 0u; ph < 2u; ++ph) {
+    double best_q = 0.0, second_q = 0.0;
+    uint32_t best_pair = 0u;
+    int32_t best_delta = 0;
+
+    const int32_t d_lo = st->has_last_pair ? -4 : 0;
+    const int32_t d_hi = st->has_last_pair ? +8 : 255;
+    for (int32_t d = d_lo; d <= d_hi; ++d) {
+      const int32_t cand_i = st->has_last_pair ? (static_cast<int32_t>(st->last_pair_idx) + d) : d;
+      if (cand_i < 0) continue;
+      const uint32_t pair_c = static_cast<uint32_t>(cand_i);
+      const uint32_t fseq16 = ((pair_c * 2u + ph) & 0xFFFFu);
+      double sum_q = 0.0;
+      for (uint32_t p = 0u; p < kContinuousPilotTiles; ++p) {
+        if (st->tile_glare[kContMap.pilot_active_idx[p]] != 0u) continue;
+        sum_q += eval_single_pilot_corr(st, prof, ph, fseq16, p);
+      }
+      const double mean_q = sum_q / static_cast<double>(vis_pil);
+      if (mean_q > best_q) {
+        second_q = best_q;
+        best_q = mean_q;
+        best_pair = pair_c;
+        best_delta = st->has_last_pair ? d : 0;
+      } else if (mean_q > second_q) {
+        second_q = mean_q;
+      }
+    }
+    ph_best_q[ph] = best_q;
+    ph_sec_q[ph]  = second_q;
+    ph_best_pair[ph]  = best_pair;
+    ph_best_delta[ph] = best_delta;
+  }
+
+  const double peak_both = std::max(ph_best_q[0], ph_best_q[1]);
+  bool any_found = false;
+  for (uint32_t ph = 0u; ph < 2u; ++ph) {
+    const double min_margin = st->has_last_pair ? 1.55 : 1.80;
+    // Reject phantom noise spikes on unexposed opposite parity (`ph_best_q[ph] < 0.30 * peak_both`)!
+    if (ph_best_q[ph] >= 135.0 &&
+        ph_best_q[ph] >= 0.30 * peak_both &&
+        ph_best_q[ph] >= min_margin * std::max(25.0, ph_sec_q[ph])) {
+      out_hyps[ph].valid       = true;
+      out_hyps[ph].pair_idx    = ph_best_pair[ph];
+      out_hyps[ph].fseq        = ph_best_pair[ph] * 2u + ph;
+      out_hyps[ph].far_profile = far_m;
+      out_hyps[ph].large_block = lrg_m;
+      out_hyps[ph].pair_delta  = ph_best_delta[ph];
+      out_hyps[ph].rms         = ph_best_q[ph];
+      any_found = true;
+    }
+  }
+  return any_found;
 }
 
 // Row-gated & rank-adaptive temporal LCD / VA-LCD ghost cancellation:
@@ -1543,9 +1876,7 @@ __attribute__((noinline)) static void apply_temporal_lcd_dfe_to_tiles(
 
   for (uint32_t tidx = 0u; tidx < kContinuousActiveTiles; ++tidx) {
     if (st->tile_glare[tidx] != 0u) continue;
-    const uint32_t ty = kContMap.active[tidx].ty;
-    // Never subtract ph_first / fseq_prev on rows that were NOT exposed during ph_first (rolling-shutter tear guard!)
-    if (st->row_active[ph_first][ty] == 0u || st->row_active[ph_second][ty] == 0u) continue;
+    if (st->tile_active_2d[ph_first][tidx] == 0u || st->tile_active_2d[ph_second][tidx] == 0u) continue;
 
     synthesize_tile_from_history(
         st, tidx, ph_second, fseq_prev & 0xFFFFu,
@@ -1619,50 +1950,41 @@ __attribute__((noinline)) static void process_continuous_phase_hypothesis(
   st->hist_valid[phase] = true;
   double q_ref0 = 0.0;
 
-  // Refresh per-row rolling-shutter activity envelope on current tile_modes (reflects post-DFE state on Pass 2!)
-  estimate_rolling_shutter_row_envelope(st, hyp, phase, st->row_q[phase], st->row_active[phase]);
-  double act_qs[kContinuousSuperRows] = {};
-  uint32_t active_row_cnt = 0u;
-  uint32_t in_cam_row_cnt = 0u;
-  for (uint32_t ty = 0u; ty < kContinuousSuperRows; ++ty) {
-    bool row_vis = false;
-    for (uint32_t p = 0u; p < kContinuousPilotTiles; ++p) {
-      const uint16_t pt = kContMap.pilot_active_idx[p];
-      if (kContMap.active[pt].ty == ty && st->tile_cropped[pt] == 0u) {
-        row_vis = true;
-        break;
-      }
-    }
-    if (row_vis) ++in_cam_row_cnt;
-    if (st->row_active[phase][ty] != 0u) {
-      act_qs[active_row_cnt++] = st->row_q[phase][ty];
+  estimate_rolling_shutter_2d_envelope(
+      st, hyp, phase, st->row_q[phase], st->row_active[phase],
+      st->tile_q_2d[phase], st->tile_active_2d[phase]);
+  double act_tqs[kContinuousActiveTiles];
+  uint32_t active_tile_cnt = 0u;
+  uint32_t in_cam_tile_cnt = 0u;
+  for (uint32_t tidx = 0u; tidx < kContinuousActiveTiles; ++tidx) {
+    if (st->tile_glare[tidx] == 0u) ++in_cam_tile_cnt;
+    if (st->tile_active_2d[phase][tidx] != 0u) {
+      act_tqs[active_tile_cnt++] = st->tile_q_2d[phase][tidx];
     }
   }
-  for (uint32_t i = 1u; i < active_row_cnt; ++i) {
-    const double v = act_qs[i];
+  for (uint32_t i = 1u; i < active_tile_cnt; ++i) {
+    const double v = act_tqs[i];
     uint32_t j = i;
-    while (j > 0u && act_qs[j - 1u] > v) {
-      act_qs[j] = act_qs[j - 1u];
-      --j;
-    }
-    act_qs[j] = v;
+    while (j > 0u && act_tqs[j - 1u] > v) { act_tqs[j] = act_tqs[j - 1u]; --j; }
+    act_tqs[j] = v;
   }
-  const double plateau_row_q = (active_row_cnt > 0u)
-      ? std::max(1.0, 0.85 * act_qs[(active_row_cnt * 7u) / 10u])
+  const double plateau_tile_q = (active_tile_cnt > 0u)
+      ? std::max(1.0, 0.85 * act_tqs[(active_tile_cnt * 7u) / 10u])
       : 0.0;
-  // At far-field (< 20 px/tile, R <= 16) or extreme veil where L2 row correlation is blurred, enable all uncropped rows!
-  const bool force_all_rows = (st->active_grid_r < 32u) || (active_row_cnt == 0u);
-  const uint32_t eff_row_num = force_all_rows ? std::max(1u, in_cam_row_cnt) : active_row_cnt;
+  const bool force_all_tiles = (st->active_grid_r < 32u) || (active_tile_cnt == 0u);
+  if (!force_all_tiles && active_tile_cnt == 0u) {
+    return;
+  }
+  const uint32_t eff_tile_num = force_all_tiles ? std::max(1u, in_cam_tile_cnt) : active_tile_cnt;
   const uint16_t obs_w13 = static_cast<uint16_t>(
-      std::clamp((eff_row_num * 13u + (std::max(1u, in_cam_row_cnt) >> 1u)) / std::max(1u, in_cam_row_cnt), 1u, 13u));
+      std::clamp((eff_tile_num * 13u + (std::max(1u, in_cam_tile_cnt) >> 1u)) / std::max(1u, in_cam_tile_cnt), 1u, 13u));
   auto tile_is_active = [&](uint16_t tidx) noexcept -> bool {
     if (st->tile_glare[tidx] != 0u) return false;
-    return force_all_rows || (st->row_active[phase][kContMap.active[tidx].ty] != 0u);
+    return force_all_tiles || (st->tile_active_2d[phase][tidx] != 0u);
   };
   auto tile_row_weight = [&](uint16_t tidx) noexcept -> double {
-    if (force_all_rows || plateau_row_q <= 1.0) return 1.0;
-    const uint32_t ty = kContMap.active[tidx].ty;
-    return std::clamp(st->row_q[phase][ty] / plateau_row_q, 0.20, 1.00);
+    if (force_all_tiles || plateau_tile_q <= 1.0) return 1.0;
+    return std::clamp(st->tile_q_2d[phase][tidx] / plateau_tile_q, 0.25, 1.00);
   };
 
   constexpr uint32_t GW = kContinuousSuperCols * 16u;
@@ -1791,11 +2113,11 @@ __attribute__((noinline)) static void process_continuous_phase_hypothesis(
     const uint32_t tot_cnt = cnt_z[0] + cnt_z[1] + cnt_z[2] + cnt_z[3];
     double gain_avg = (tot_cnt > 0u) ? ((gain_z[0] + gain_z[1] + gain_z[2] + gain_z[3]) / tot_cnt) : 0.0;
     double snr_lin = 0.0;
-    // Allow partial-screen / single-quadrant locks (>= 2 active pilots!)
-    const bool cal_ok = (tot_cnt >= n_modes * 2u) && (gain_avg > 4.0);
+    const uint32_t min_pil_samples = (level == 0u) ? 1u : n_modes;
+    const bool cal_ok = (tot_cnt >= min_pil_samples) && (gain_avg > 4.0);
     if (cal_ok) {
       for (uint32_t z = 0u; z < 4u; ++z) {
-        gain_z[z] = (cnt_z[z] >= n_modes * 2u) ? (gain_z[z] / cnt_z[z]) : gain_avg;
+        gain_z[z] = (cnt_z[z] >= std::max(2u, n_modes)) ? (gain_z[z] / cnt_z[z]) : gain_avg;
       }
       double vint_all = 0.0, vbnd_all = 0.0;
       uint32_t cint_all = 0u, cbnd_all = 0u;
@@ -1814,7 +2136,8 @@ __attribute__((noinline)) static void process_continuous_phase_hypothesis(
           else { vbnd_all += e2; ++cbnd_all; }
         }
       }
-      const double var_all = (var_z[0] + var_z[1] + var_z[2] + var_z[3]) / tot_cnt;
+      const double raw_var_all = (var_z[0] + var_z[1] + var_z[2] + var_z[3]) / tot_cnt;
+      const double var_all = (tot_cnt <= 2u) ? std::max(raw_var_all, 0.04 * gain_avg * gain_avg) : raw_var_all;
       const double r_int = (cint_all >= 16u && var_all > 1.0) ? std::clamp((vint_all / cint_all) / var_all, 0.35, 1.50) : 1.0;
       const double r_bnd = (cbnd_all >= 16u && var_all > 1.0) ? std::clamp((vbnd_all / cbnd_all) / var_all, 0.65, 3.00) : 1.0;
       snr_lin = (gain_avg * gain_avg) / std::max(16.0, var_all);
@@ -1862,7 +2185,7 @@ __attribute__((noinline)) static void process_continuous_phase_hypothesis(
           }
         }
       }
-      const double v_scale = 0.35;
+      const double v_scale = (grid_r <= 16u) ? 0.35 : 0.30;
       for (uint32_t z = 0u; z < 4u; ++z) {
         const double A = std::max(0.0, gain_z[z]);
         const double v_emp = (cnt_z[z] >= n_modes * 2u) ? (var_z[z] / cnt_z[z]) : var_all;
@@ -2035,11 +2358,18 @@ __attribute__((noinline)) static void process_continuous_phase_hypothesis(
             const uint64_t ubit = uint64_t{1} << u;
             if ((slot.unit_done_mask & ubit) != 0ULL) continue;
             const int16_t *u_ptr = slot.llr + u * ldpc_bits;
-            if (fine_blk && phase == 1u) {
-              uint32_t patches[2];
-              get_two_patch_pair(pair_idx, u, patches);
-              std::memcpy(two_patch_buf +    0u, slot.llr + patches[0] * 1024u, 1024u * sizeof(int16_t));
-              std::memcpy(two_patch_buf + 1024u, slot.llr + patches[1] * 1024u, 1024u * sizeof(int16_t));
+            if (fine_blk && phase == 0u) {
+              uint32_t q8[2];
+              get_l3_even_q8_pair(pair_idx, u, q8);
+              std::memcpy(two_patch_buf +    0u, slot.llr + q8[0] * 1024u, 1024u * sizeof(int16_t));
+              std::memcpy(two_patch_buf + 1024u, slot.llr + q8[1] * 1024u, 1024u * sizeof(int16_t));
+              u_ptr = two_patch_buf;
+            } else if (fine_blk && phase == 1u) {
+              uint32_t q8[4];
+              get_l4_even_q8_quad(pair_idx, u, q8);
+              for (uint32_t k = 0u; k < 4u; ++k) {
+                std::memcpy(two_patch_buf + k * 512u, slot.llr + q8[k] * 512u, 512u * sizeof(int16_t));
+              }
               u_ptr = two_patch_buf;
             }
             if (decode_and_push_ldpc_bundle(r, st, u_ptr, ldpc_bits, n_cw_ldpc, 3u, stats)) {
@@ -2055,6 +2385,7 @@ __attribute__((noinline)) static void process_continuous_phase_hypothesis(
     uint8_t *hptr = hist_level_ptr(st, phase, level);
     for (uint32_t d = 0u; d < kContinuousDataTiles; ++d) {
       const uint16_t tidx = kContMap.data_active_idx[d];
+      if (st->tile_cropped[tidx] != 0u) continue;
       for (uint32_t m = 0u; m < n_modes; ++m) {
         const bool pos = (obs_coarse(tidx, m) >= 0.0);
         bit_set_msb(hptr, d * n_modes + m, pos ? 0u : 1u);
@@ -2071,6 +2402,7 @@ __attribute__((noinline)) static void process_continuous_phase_hypothesis(
     int8_t dsigns[128];
     for (uint32_t d = 0u; d < kContinuousDataTiles; ++d) {
       const uint16_t tidx = kContMap.data_active_idx[d];
+      if (st->tile_cropped[tidx] != 0u) continue;
       for (uint32_t m = 0u; m < n_modes; ++m) {
         dsigns[m] = (bit_get_msb(hptr, d * n_modes + m) == 0u) ? int8_t{1} : int8_t{-1};
       }
@@ -2157,7 +2489,7 @@ __attribute__((noinline)) static void process_continuous_phase_hypothesis(
     const uint32_t tot_c = cnt_z[0] + cnt_z[1] + cnt_z[2] + cnt_z[3];
     const double den_all = den_z[0] + den_z[1] + den_z[2] + den_z[3];
     const double gain_all = (den_all > 1.0) ? ((num_z[0] + num_z[1] + num_z[2] + num_z[3]) / den_all) : 0.0;
-    if (tot_c >= 64u && gain_all > 12.0) {
+    if (tot_c >= 32u && gain_all > 12.0) {
       if (q_ref0 > 0.0) {
         const double q_est4 = gain_all / dpw_mode_unit_scale(prof, 4u, phase);
         st->hist_mtf[phase][4] = static_cast<float>(std::clamp(q_est4 / q_ref0, 0.0, 1.15));
@@ -2310,24 +2642,30 @@ __attribute__((noinline)) static void process_continuous_phase_hypothesis(
               }
             }
 
-            // At R < 64 (< 43.5 px/tile), unresolved L5 1-px self-interference limits L4 to DFE history; decode TPC at R=64!
             const double eff_obs4 = static_cast<double>(slot4.obs_count) * (1.0 / 13.0);
-            if (grid_r == 64u && eff_obs4 * snr4 >= 5.2) {
+            const bool allow_tpc4 = (reg.measured_px_per_cell >= 43.0) &&
+                                    ((in_cam_tile_cnt >= 220u) ? (eff_obs4 * snr4 >= 5.0) : (snr4 >= 3.20));
+            if (allow_tpc4) {
               const uint32_t n_units4 = phase ? 4u : 8u;
               const uint64_t full_mask4 = (uint64_t{1} << n_units4) - 1ULL;
-              int16_t *l4_two_patch = st->slice_llr;
+              int16_t *l4_box = st->slice_llr;
               for (uint32_t u = 0u; u < n_units4 && !r->transfer_complete; ++u) {
                 const uint64_t ubit = uint64_t{1} << u;
                 if ((slot4.unit_done_mask & ubit) != 0ULL) continue;
-                const int16_t *u_ptr = slot4.llr + u * 16384u;
                 if (phase == 0u) {
-                  uint32_t patches[2];
-                  get_two_patch_pair(pair_idx, u, patches);
-                  std::memcpy(l4_two_patch +    0u, slot4.llr + patches[0] * 8192u, 8192u * sizeof(int16_t));
-                  std::memcpy(l4_two_patch + 8192u, slot4.llr + patches[1] * 8192u, 8192u * sizeof(int16_t));
-                  u_ptr = l4_two_patch;
+                  uint32_t q8[4];
+                  get_l4_even_q8_quad(pair_idx, u, q8);
+                  for (uint32_t k = 0u; k < 4u; ++k) {
+                    std::memcpy(l4_box + k * 4096u, slot4.llr + q8[k] * 4096u, 4096u * sizeof(int16_t));
+                  }
+                } else {
+                  uint32_t q8[8];
+                  get_l4_odd_q8_oct(pair_idx, u, q8);
+                  for (uint32_t k = 0u; k < 8u; ++k) {
+                    std::memcpy(l4_box + k * 2048u, slot4.llr + q8[k] * 2048u, 2048u * sizeof(int16_t));
+                  }
                 }
-                if (decode_and_push_tpc_subband_unit(r, st, u_ptr, stats)) {
+                if (decode_and_push_tpc_subband_unit(r, st, l4_box, stats)) {
                   slot4.unit_done_mask |= ubit;
                 }
               }
@@ -2389,7 +2727,7 @@ __attribute__((noinline)) static void process_continuous_phase_hypothesis(
     }
     const uint32_t tot_c = cnt_z[0] + cnt_z[1] + cnt_z[2] + cnt_z[3];
     const double gain_all = (tot_c > 0u) ? ((gain_z[0] + gain_z[1] + gain_z[2] + gain_z[3]) / tot_c) : 0.0;
-    if (tot_c >= 64u && gain_all > 16.0) {
+    if (tot_c >= 32u && gain_all > 16.0) {
       if (q_ref0 > 0.0) {
         const double q_est5 = gain_all / dpw_mode_unit_scale(prof, 5u, phase);
         st->hist_mtf[phase][5] = static_cast<float>(std::clamp(q_est5 / q_ref0, 0.0, 1.15));
@@ -2572,6 +2910,21 @@ __attribute__((noinline)) airgap_status_t render_continuous_frame(
             sizeof(sender->interior_anchors[1])) != CARACAL_OK) {
       return AIRGAP_ERR_INTERNAL;
     }
+    ro.pixels = static_cast<int>(kContinuousMicroAnchorPx);
+    ro.black = 16u;
+    ro.white = 214u;
+    ro.id = kContinuousCtBaseId + static_cast<int32_t>(req_w6);
+    if (caracal_render_gray(
+            &ro, sender->micro_anchors[0], static_cast<int>(kContinuousMicroAnchorPx),
+            sizeof(sender->micro_anchors[0])) != CARACAL_OK) {
+      return AIRGAP_ERR_INTERNAL;
+    }
+    ro.id = kContinuousCbBaseId + static_cast<int32_t>(req_w6);
+    if (caracal_render_gray(
+            &ro, sender->micro_anchors[1], static_cast<int>(kContinuousMicroAnchorPx),
+            sizeof(sender->micro_anchors[1])) != CARACAL_OK) {
+      return AIRGAP_ERR_INTERNAL;
+    }
   }
 
   if (!build_continuous_tx_bitstreams(sender, tx, pair_idx, phase)) {
@@ -2623,6 +2976,18 @@ __attribute__((noinline)) airgap_status_t render_continuous_frame(
       uint8_t *row = fb + static_cast<ptrdiff_t>(ay0 + dy) * stride;
       for (uint32_t dx = 0u; dx < kContinuousInteriorAnchorPx; ++dx) {
         const uint8_t v = ag[dy * kContinuousInteriorAnchorPx + dx];
+        write_pixel_any(row, ax0 + dx, pixfmt, v, v, v);
+      }
+    }
+  }
+  for (uint32_t ma = 0u; ma < 4u; ++ma) {
+    const uint32_t ax0 = kContinuousMicroAx0[ma];
+    const uint32_t ay0 = kContinuousMicroAy0[ma];
+    const uint8_t *ag = sender->micro_anchors[ma];
+    for (uint32_t dy = 0u; dy < kContinuousMicroAnchorPx; ++dy) {
+      uint8_t *row = fb + static_cast<ptrdiff_t>(ay0 + dy) * stride;
+      for (uint32_t dx = 0u; dx < kContinuousMicroAnchorPx; ++dx) {
+        const uint8_t v = ag[dy * kContinuousMicroAnchorPx + dx];
         write_pixel_any(row, ax0 + dx, pixfmt, v, v, v);
       }
     }
@@ -2891,29 +3256,46 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
     }
   }
 
-  // If both Bottom & Mid staircases are cropped off-screen (e.g. single-corner TL/TR close-up!),
-  // calibrate a 2-point exposure curve from the visible CARACAL_FAR anchor's quiet-white (235) & border-black (12)!
-  if (valid_knots < 2u && reg.corner_mask != 0u) {
-    uint32_t vis_a = 0u;
-    while (vis_a < 6u && ((reg.corner_mask >> vis_a) & 1u) == 0u) ++vis_a;
-    if (vis_a < 6u) {
-      const double ax = (vis_a >= 4u) ? static_cast<double>(kContinuousInteriorAx0[vis_a - 4u])
-                                      : static_cast<double>(kContinuousAnchorAx0[vis_a]);
-      const double ay = (vis_a >= 4u) ? static_cast<double>(kContinuousInteriorAy0[vis_a - 4u])
-                                      : static_cast<double>(kContinuousAnchorAy0[vis_a]);
-      const double apx = (vis_a >= 4u) ? static_cast<double>(kContinuousInteriorAnchorPx)
-                                       : static_cast<double>(kContinuousAnchorPx);
+  if (valid_knots < 5u && reg.corner_mask != 0u) {
+    for (uint32_t vis_a = 0u; vis_a < 10u; ++vis_a) {
+      if (((reg.corner_mask >> vis_a) & 1u) == 0u) continue;
+      const double ax = (vis_a >= 6u) ? static_cast<double>(kContinuousMicroAx0[vis_a - 6u])
+                      : ((vis_a >= 4u) ? static_cast<double>(kContinuousInteriorAx0[vis_a - 4u])
+                                       : static_cast<double>(kContinuousAnchorAx0[vis_a]));
+      const double ay = (vis_a >= 6u) ? static_cast<double>(kContinuousMicroAy0[vis_a - 6u])
+                      : ((vis_a >= 4u) ? static_cast<double>(kContinuousInteriorAy0[vis_a - 4u])
+                                       : static_cast<double>(kContinuousAnchorAy0[vis_a]));
+      const double apx = (vis_a >= 6u) ? static_cast<double>(kContinuousMicroAnchorPx)
+                       : ((vis_a >= 4u) ? static_cast<double>(kContinuousInteriorAnchorPx)
+                                        : static_cast<double>(kContinuousAnchorPx));
       double rgb_w[3] = {}, rgb_k[3] = {};
-      if (sample_patch_rgb(ax + 0.50 * apx, ay + 0.045 * apx, 6.0, 2.0, 4u, rgb_w) &&
-          sample_patch_rgb(ax + 0.50 * apx, ay + 0.145 * apx, 6.0, 2.0, 0u, rgb_k)) {
+      const double rx_p = std::max(2.0, 0.045 * apx);
+      const double ry_p = std::max(1.0, 0.018 * apx);
+      if (sample_patch_rgb(ax + 0.50 * apx, ay + 0.050 * apx, rx_p, ry_p, 4u, rgb_w) &&
+          sample_patch_rgb(ax + 0.50 * apx, ay + 0.133 * apx, rx_p, ry_p, 0u, rgb_k)) {
+        static constexpr double kAnchorSrgbKnot[5] = {73.0, 146.0, 188.0, 222.0, 248.0};
+        bool ok_anc = false;
         for (int c = 0; c < 3; ++c) {
-          if (rgb_w[c] > rgb_k[c] + 24.0) {
-            const double gain_dn = (rgb_w[c] - rgb_k[c]) / (235.0 - 12.0);
+          if (rgb_w[c] > rgb_k[c] + 20.0) {
+            const double anc_black = (vis_a >= 6u) ? 16.0 : 12.0;
+            const double anc_white = (vis_a >= 6u) ? 214.0 : 235.0;
+            const double gain_dn = (rgb_w[c] - rgb_k[c]) / (anc_white - anc_black);
             for (uint32_t g = 0u; g < 5u; ++g) {
-              dn_c[c][g] = std::clamp(rgb_k[c] + (kNominalKnotDn[g] - 12.0) * gain_dn, 1.0, 254.8);
+              const double anc_est = std::clamp(rgb_k[c] + (kAnchorSrgbKnot[g] - anc_black) * gain_dn, 1.0, 254.8);
+              if (!knot_have[g]) {
+                dn_c[c][g] = anc_est;
+              }
             }
-            valid_knots = 5u;
+            for (uint32_t g = 1u; g < 5u; ++g) {
+              if (dn_c[c][g] < dn_c[c][g - 1u] + 2.0) dn_c[c][g] = std::min(254.8, dn_c[c][g - 1u] + 2.0);
+            }
+            ok_anc = true;
           }
+        }
+        if (ok_anc) {
+          for (uint32_t g = 0u; g < 5u; ++g) knot_have[g] = true;
+          valid_knots = 5u;
+          break;
         }
       }
     }
@@ -2924,23 +3306,17 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
       for (int c = 0; c < 3; ++c) {
         for (uint32_t g = 0u; g < 5u; ++g) {
           if (knot_have[g]) continue;
-          if (g == 4u && knot_have[3] && knot_have[2]) {
-            dn_c[c][4] = std::clamp(dn_c[c][3] + 0.83 * (dn_c[c][3] - dn_c[c][2]), dn_c[c][3] + 2.0, 254.8);
-          } else if (g == 0u && knot_have[1] && knot_have[2]) {
-            dn_c[c][0] = std::clamp(dn_c[c][1] - 1.85 * (dn_c[c][2] - dn_c[c][1]), 1.0, std::max(1.0, dn_c[c][1] - 2.0));
-          } else {
-            int lo = static_cast<int>(g) - 1;
-            while (lo >= 0 && !knot_have[lo]) --lo;
-            int hi = static_cast<int>(g) + 1;
-            while (hi < 5 && !knot_have[hi]) ++hi;
-            if (lo >= 0 && hi < 5) {
-              const double t = (kNominalKnotDn[g] - kNominalKnotDn[lo]) / (kNominalKnotDn[hi] - kNominalKnotDn[lo]);
-              dn_c[c][g] = dn_c[c][lo] + t * (dn_c[c][hi] - dn_c[c][lo]);
-            } else if (lo >= 0) {
-              dn_c[c][g] = std::min(254.8, dn_c[c][lo] + (kNominalKnotDn[g] - kNominalKnotDn[lo]));
-            } else if (hi < 5) {
-              dn_c[c][g] = std::max(1.0, dn_c[c][hi] - (kNominalKnotDn[hi] - kNominalKnotDn[g]));
-            }
+          int lo = static_cast<int>(g) - 1;
+          while (lo >= 0 && !knot_have[lo]) --lo;
+          int hi = static_cast<int>(g) + 1;
+          while (hi < 5 && !knot_have[hi]) ++hi;
+          if (lo >= 0 && hi < 5) {
+            const double t_k = (kNominalKnotDn[g] - kNominalKnotDn[lo]) / (kNominalKnotDn[hi] - kNominalKnotDn[lo]);
+            dn_c[c][g] = dn_c[c][lo] + t_k * (dn_c[c][hi] - dn_c[c][lo]);
+          } else if (lo >= 0) {
+            dn_c[c][g] = std::min(254.8, dn_c[c][lo] + (kNominalKnotDn[g] - kNominalKnotDn[lo]));
+          } else if (hi < 5) {
+            dn_c[c][g] = std::max(1.0, dn_c[c][hi] - (kNominalKnotDn[hi] - kNominalKnotDn[g]));
           }
         }
       }
@@ -3009,16 +3385,18 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
   const double y_step0 = std::clamp(0.5 + q_step0 * (1.0 / 3520.0), 0.0, 1.0);
   const double y_step1 = std::clamp(0.5 + q_step1 * (1.0 / 3520.0), 0.0, 1.0);
 
-  // 2. Sample all in-frame M17 Golay header bands (Top-Left, Top-Right, Mid-Center, Bottom-Left, Bottom-Right)
   std::memset(st->obs_band, 0, sizeof(st->obs_band));
   std::memset(st->obs_all,  0, sizeof(st->obs_all));
   std::memset(st->obs_top,  0, sizeof(st->obs_top));
   std::memset(st->obs_mid,  0, sizeof(st->obs_mid));
   std::memset(st->obs_bot,  0, sizeof(st->obs_bot));
+  std::memset(st->band_cell_erased, 1, sizeof(st->band_cell_erased));
+  std::memset(st->group_bit_seen,   0, sizeof(st->group_bit_seen));
 
+  bool full_top_all24 = false;
   for (uint32_t band = 0u; band < kNumGolayBands; ++band) {
     const auto &bg = kGolayBands[band];
-    if ((band == 1u || band == 2u) && st->band_in_frame[0]) {
+    if ((band == 1u || band == 2u) && full_top_all24) {
       st->band_in_frame[band] = false;
       continue;
     }
@@ -3026,20 +3404,23 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
       st->band_in_frame[band] = false;
       continue;
     }
-    st->band_in_frame[band] = box_in_camera(
-        static_cast<double>(bg.bx_base), static_cast<double>(bg.by0),
-        static_cast<double>(bg.bx_span), static_cast<double>(bg.bh));
-    if (!st->band_in_frame[band]) continue;
 
     const double hh = 0.5 * static_cast<double>(bg.bh);
     const double y_pad = (bg.bh >= 24u) ? 1.0 : 0.6;
     const double qh = std::max(2.5, hh - 2.0 * y_pad - 0.5);
     const double y_top_off = y_pad;
     const double y_bot_off = hh + y_pad + 0.5;
+    uint32_t vis_cells = 0u;
     for (uint32_t c = 0u; c < 24u; ++c) {
       const uint32_t bit_idx = golay_band_bit_idx(band, c);
       const double cx0 = static_cast<double>(bg.bx_base + (c * bg.bx_span) / 24u);
       const double cx1 = static_cast<double>(bg.bx_base + ((c + 1u) * bg.bx_span) / 24u);
+      if (!box_in_camera(cx0, static_cast<double>(bg.by0), cx1 - cx0, static_cast<double>(bg.bh))) {
+        st->band_cell_erased[band][bit_idx] = 1u;
+        continue;
+      }
+      st->band_cell_erased[band][bit_idx] = 0u;
+      ++vis_cells;
       const double hw  = 0.5 * (cx1 - cx0);
       const double qw  = std::max(2.5, hw - 2.0);
       const double q00 = sample_box_q12(cx0 + 0.8,      static_cast<double>(bg.by0) + y_top_off, qw, qh);
@@ -3055,65 +3436,133 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
 
       st->obs_all[0][0][bit_idx] += bg.weight * dx0; st->obs_all[0][1][bit_idx] += bg.weight * dx1;
       st->obs_all[1][0][bit_idx] += bg.weight * dy0; st->obs_all[1][1][bit_idx] += bg.weight * dy1;
+      st->group_bit_seen[0][bit_idx] = 1u;
       if (band <= 2u) {
         st->obs_top[0][0][bit_idx] += dx0; st->obs_top[0][1][bit_idx] += dx1;
         st->obs_top[1][0][bit_idx] += dy0; st->obs_top[1][1][bit_idx] += dy1;
+        st->group_bit_seen[1][bit_idx] = 1u;
       } else if (band == 3u) {
         st->obs_mid[0][0][bit_idx] = dx0; st->obs_mid[0][1][bit_idx] = dx1;
         st->obs_mid[1][0][bit_idx] = dy0; st->obs_mid[1][1][bit_idx] = dy1;
+        st->group_bit_seen[2][bit_idx] = 1u;
       } else {
         st->obs_bot[0][0][bit_idx] += dx0; st->obs_bot[0][1][bit_idx] += dx1;
         st->obs_bot[1][0][bit_idx] += dy0; st->obs_bot[1][1][bit_idx] += dy1;
+        st->group_bit_seen[3][bit_idx] = 1u;
       }
     }
+    if (band == 0u && vis_cells == 24u) full_top_all24 = true;
+    st->band_in_frame[band] = (vis_cells >= 16u);
   }
+
+  uint8_t group_erased[4][24];
+  for (uint32_t g = 0u; g < 4u; ++g) {
+    for (uint32_t b = 0u; b < 24u; ++b) {
+      group_erased[g][b] = (st->group_bit_seen[g][b] != 0u) ? 0u : 1u;
+    }
+  }
+
+  ContHeaderHyp multi_hyps[4] = {};
+  uint32_t n_multi_hyps = 0u;
+  auto push_unique_hyp = [&](const ContHeaderHyp &h, uint32_t ph) noexcept {
+    if (!h.valid) return;
+    for (uint32_t i = 0u; i < n_multi_hyps; ++i) {
+      if (multi_hyps[i].fseq == h.fseq && (multi_hyps[i].fseq & 1u) == ph) {
+        if (h.rms > multi_hyps[i].rms) multi_hyps[i] = h;
+        return;
+      }
+    }
+    if (n_multi_hyps < 4u) {
+      multi_hyps[n_multi_hyps++] = h;
+    }
+  };
 
   uint32_t hdr_band_ok_mask = 0u;
+  ContHeaderHyp band_hyps[kNumGolayBands][2] = {};
   for (uint32_t band = 0u; band < kNumGolayBands; ++band) {
     if (!st->band_in_frame[band]) continue;
-    ContHeaderHyp tmp{};
-    if (try_decode_cont_golay_band(receiver->bobcat_ctx, receiver->bobcat_ws, receiver->bobcat_ws_bytes,
-                                   st->obs_band[band][0][0], st->obs_band[band][0][1], 0u,
-                                   st->has_last_pair, st->last_pair_idx, &tmp) ||
-        try_decode_cont_golay_band(receiver->bobcat_ctx, receiver->bobcat_ws, receiver->bobcat_ws_bytes,
-                                   st->obs_band[band][1][0], st->obs_band[band][1][1], 1u,
-                                   st->has_last_pair, st->last_pair_idx, &tmp)) {
-      hdr_band_ok_mask |= (1u << band);
-    }
-  }
-
-  auto decode_phase_hdr_multi = [&](uint32_t ph, ContHeaderHyp *out_h) noexcept -> bool {
-    // Try coherent all-band sum first (max far-field SNR!), then Top sum, Mid, Bottom sum, then individual bands!
-    const double (*cands[10])[24] = {
-        st->obs_all[ph], st->obs_top[ph], st->obs_mid[ph], st->obs_bot[ph],
-        st->obs_band[0][ph], st->obs_band[1][ph], st->obs_band[2][ph],
-        st->obs_band[3][ph], st->obs_band[4][ph], st->obs_band[5][ph],
-    };
-    bool any = false;
-    ContHeaderHyp best{};
-    for (uint32_t ci = 0u; ci < 10u; ++ci) {
-      if (ci >= 4u && !st->band_in_frame[ci - 4u]) continue;
-      ContHeaderHyp h{};
-      if (try_decode_cont_golay_band(
-              receiver->bobcat_ctx, receiver->bobcat_ws, receiver->bobcat_ws_bytes,
-              cands[ci][0], cands[ci][1], ph, st->has_last_pair, st->last_pair_idx, &h)) {
-        if (!any || h.rms > best.rms) {
-          best = h;
-          any = true;
-        }
-        if (ci == 0u) break; // Coherent all-band sum succeeded -> no rolling-shutter split on this phase!
+    for (uint32_t ph = 0u; ph < 2u; ++ph) {
+      ContHeaderHyp tmp{};
+      if (try_decode_cont_golay_band(receiver->bobcat_ctx, receiver->bobcat_ws, receiver->bobcat_ws_bytes,
+                                     st->obs_band[band][ph][0], st->obs_band[band][ph][1], ph,
+                                     st->has_last_pair, st->last_pair_idx, &tmp,
+                                     st->band_cell_erased[band])) {
+        hdr_band_ok_mask |= (1u << band);
+        band_hyps[band][ph] = tmp;
       }
     }
-    if (any) *out_h = best;
-    return any;
-  };
+  }
 
   ContHeaderHyp hyps[2] = {};
   for (uint32_t ph = 0u; ph < 2u; ++ph) {
-    (void)decode_phase_hdr_multi(ph, &hyps[ph]);
+    // Try coherent all-band sum first (max far-field SNR, immune to single-band Golay false positives!).
+    ContHeaderHyp gh_all{};
+    if (try_decode_cont_golay_band(receiver->bobcat_ctx, receiver->bobcat_ws, receiver->bobcat_ws_bytes,
+                                   st->obs_all[ph][0], st->obs_all[ph][1], ph,
+                                   st->has_last_pair, st->last_pair_idx, &gh_all, group_erased[0])) {
+      hyps[ph] = gh_all;
+      push_unique_hyp(gh_all, ph);
+      continue;
+    }
+    // Coherent sum failed (e.g. 50/50 same-parity rolling-shutter tear cancelling Top vs Bottom):
+    // try Top/Mid/Bot sums and individual visible bands, picking highest-RMS primary hypothesis!
+    const double (*gcands[3])[24] = {st->obs_top[ph], st->obs_mid[ph], st->obs_bot[ph]};
+    ContHeaderHyp sub_cands[9] = {};
+    uint32_t n_sub = 0u;
+    for (uint32_t gi = 0u; gi < 3u; ++gi) {
+      ContHeaderHyp gh{};
+      if (try_decode_cont_golay_band(receiver->bobcat_ctx, receiver->bobcat_ws, receiver->bobcat_ws_bytes,
+                                     gcands[gi][0], gcands[gi][1], ph,
+                                     st->has_last_pair, st->last_pair_idx, &gh, group_erased[gi + 1u])) {
+        sub_cands[n_sub++] = gh;
+      }
+    }
+    for (uint32_t band = 0u; band < kNumGolayBands; ++band) {
+      if (band_hyps[band][ph].valid) sub_cands[n_sub++] = band_hyps[band][ph];
+    }
+    for (uint32_t i = 0u; i < n_sub; ++i) {
+      if (!hyps[ph].valid || sub_cands[i].rms > hyps[ph].rms) {
+        hyps[ph] = sub_cands[i];
+      }
+    }
+    if (hyps[ph].valid) {
+      push_unique_hyp(hyps[ph], ph);
+      if (reg.measured_px_per_cell >= 20.0) {
+        for (uint32_t i = 0u; i < n_sub; ++i) {
+          const ContHeaderHyp &sc = sub_cands[i];
+          if (sc.fseq != hyps[ph].fseq &&
+              sc.far_profile == hyps[ph].far_profile &&
+              sc.large_block == hyps[ph].large_block &&
+              std::abs(static_cast<int32_t>(sc.fseq) - static_cast<int32_t>(hyps[ph].fseq)) == 2) {
+            push_unique_hyp(sc, ph);
+          }
+        }
+      }
+    }
   }
 
-  // VA-LCD second-refresh header ghost cancellation (when only ph_first decoded cleanly)
+  // Dual-phase single-frame consistency guard: Even & Odd refreshes on the same camera frame cannot differ by > 5 frames!
+  if (hyps[0].valid && hyps[1].valid &&
+      std::abs(static_cast<int32_t>(hyps[1].fseq) - static_cast<int32_t>(hyps[0].fseq)) > 5) {
+    bool keep0 = true;
+    if (st->has_last_pair) {
+      keep0 = (std::abs(hyps[0].pair_delta) <= std::abs(hyps[1].pair_delta));
+    } else if (receiver->fountain_initialized) {
+      const bool exp_lrg = (receiver->block_bytes != kContinuousFineBlockBytes);
+      if (hyps[0].large_block != hyps[1].large_block) keep0 = (hyps[0].large_block == exp_lrg);
+      else keep0 = (hyps[0].rms >= hyps[1].rms);
+    } else {
+      keep0 = (hyps[0].rms >= hyps[1].rms);
+    }
+    const uint32_t drop_ph = keep0 ? 1u : 0u;
+    hyps[drop_ph].valid = false;
+    uint32_t wn = 0u;
+    for (uint32_t i = 0u; i < n_multi_hyps; ++i) {
+      if ((multi_hyps[i].fseq & 1u) != drop_ph) multi_hyps[wn++] = multi_hyps[i];
+    }
+    n_multi_hyps = wn;
+  }
+
   if ((hyps[0].valid ^ hyps[1].valid) && n_step_src > 0u) {
     const uint32_t ph_first  = hyps[0].valid ? 0u : 1u;
     const uint32_t ph_second = 1u - ph_first;
@@ -3153,6 +3602,7 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
             double c_band[2][24] = {};
             for (uint32_t c = 0u; c < 24u; ++c) {
               const uint32_t bidx = golay_band_bit_idx(band, c);
+              if (st->band_cell_erased[band][bidx] != 0u) continue;
               const uint32_t bp = bit_get_msb(cw_prev,  bidx);
               const uint32_t bf = bit_get_msb(cw_first, bidx);
               double q_c[4];
@@ -3173,75 +3623,24 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
             ContHeaderHyp cand_b{};
             if (!hyps[ph_second].valid &&
                 try_decode_cont_golay_band(receiver->bobcat_ctx, receiver->bobcat_ws, receiver->bobcat_ws_bytes,
-                                           c_band[0], c_band[1], ph_second, st->has_last_pair, st->last_pair_idx, &cand_b) &&
+                                           c_band[0], c_band[1], ph_second, st->has_last_pair, st->last_pair_idx,
+                                           &cand_b, st->band_cell_erased[band]) &&
                 cand_b.fseq == fseq_first + 1u) {
               hyps[ph_second] = cand_b;
+              push_unique_hyp(cand_b, ph_second);
             }
           }
           ContHeaderHyp cand_h{};
           if (!hyps[ph_second].valid &&
               try_decode_cont_golay_band(receiver->bobcat_ctx, receiver->bobcat_ws, receiver->bobcat_ws_bytes,
-                                         c_sum[0], c_sum[1], ph_second, st->has_last_pair, st->last_pair_idx, &cand_h) &&
+                                         c_sum[0], c_sum[1], ph_second, st->has_last_pair, st->last_pair_idx,
+                                         &cand_h, group_erased[0]) &&
               cand_h.fseq == fseq_first + 1u) {
             hyps[ph_second] = cand_h;
+            push_unique_hyp(cand_h, ph_second);
           }
         }
       }
-    }
-  }
-
-  receiver->diag.hdr_band_mask = hdr_band_ok_mask;
-  receiver->diag.hdr_top_ok = ((hdr_band_ok_mask & 0x7u) != 0u) ? 1u : 0u;
-  receiver->diag.hdr_mid_ok = ((hdr_band_ok_mask & 0x8u) != 0u) ? 1u : 0u;
-  receiver->diag.hdr_bot_ok = ((hdr_band_ok_mask & 0x30u) != 0u) ? 1u : 0u;
-  receiver->diag.hdr_phases_valid =
-      (hyps[0].valid ? 1u : 0u) | (hyps[1].valid ? 2u : 0u);
-  if (hyps[0].valid) receiver->diag.hdr_phase0_fseq = hyps[0].fseq;
-  if (hyps[1].valid) receiver->diag.hdr_phase1_fseq = hyps[1].fseq;
-
-  if (!hyps[0].valid && !hyps[1].valid) {
-    receiver->last_rx_locked = false;
-    receiver->zero_decode_streak++;
-    stats.unique_blocks_collected = receiver->unique_blocks;
-    stats.blocks_needed = receiver->total_blocks;
-    stats.recommended_grid = receiver->recommended_grid;
-    if (out_stats != nullptr) *out_stats = stats;
-    return AIRGAP_NEED_MORE;
-  }
-
-  receiver->diag.frames_locked++;
-  const uint32_t lead_fseq = (hyps[0].valid && hyps[1].valid)
-      ? std::max(hyps[0].fseq, hyps[1].fseq)
-      : (hyps[0].valid ? hyps[0].fseq : hyps[1].fseq);
-  if (receiver->has_last_diag_fseq) {
-    receiver->diag.fseq_delta = static_cast<int32_t>(lead_fseq) - static_cast<int32_t>(receiver->last_diag_fseq);
-  } else {
-    receiver->diag.fseq_delta = 0;
-  }
-  receiver->last_diag_fseq = lead_fseq;
-  receiver->has_last_diag_fseq = true;
-
-  receiver->active_preset = AIRGAP_PRESET_CONTINUOUS;
-  receiver->active_grid = AIRGAP_GRID_COARSE_69X40;
-  bool big_gap = false;
-  for (uint32_t ph = 0u; ph < 2u; ++ph) {
-    if (hyps[ph].valid) {
-      if (st->has_last_pair && (hyps[ph].pair_delta < -32 || hyps[ph].pair_delta > 32)) {
-        big_gap = true;
-      }
-      st->last_pair_idx = hyps[ph].pair_idx;
-      st->has_last_pair = true;
-    }
-  }
-  if (big_gap) {
-    st->hist_valid[0] = false;
-    st->hist_valid[1] = false;
-    for (uint32_t p = 0u; p < 2u; ++p) {
-      for (auto &s0 : st->l0_slots[p]) s0.occupied = 0u;
-      for (auto &s1 : st->l1_slots[p]) s1.occupied = 0u;
-      for (auto &s2 : st->l2_slots[p]) s2.occupied = 0u;
-      for (auto &s3 : st->l3_slots[p]) s3.occupied = 0u;
-      for (auto &s4 : st->l4_slots[p]) s4.occupied = 0u;
     }
   }
 
@@ -3249,8 +3648,7 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
   const auto t_dpw0 = std::chrono::steady_clock::now();
 #endif
 
-  // 3. Select rank-adaptive resampling grid R in {64, 32, 16, 8} from measured_px_per_cell (AG-ALG-R4-01!)
-  const uint32_t grid_r = (reg.measured_px_per_cell >= 43.5)
+  const uint32_t grid_r = (reg.measured_px_per_cell >= 48.0)
       ? 64u
       : ((reg.measured_px_per_cell >= 20.0)
              ? 32u
@@ -3275,24 +3673,20 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
   build_linearized_camera_plane(
       pixels, pixfmt, width, stride_bytes, y_lo, y_hi, x_lo, x_hi, lut_r, lut_g, lut_b, lin_plane);
 
-  // Resample ONLY in-frame super-cells onto R x R grid (skipping cropped off-camera tiles in O(1)!)
   const uint32_t sub_blocks = (grid_r == 64u) ? 8u : ((grid_r == 32u) ? 4u : 2u);
-  const uint32_t sub_pts    = grid_r / sub_blocks; // 8 for R=64,32,16; 4 for R=8
+  const uint32_t sub_pts    = grid_r / sub_blocks;
   const double   disp_bstep = 64.0 / static_cast<double>(sub_blocks);
   const double   px_step    = 64.0 / static_cast<double>(grid_r);
-  const double   px_center  = 0.5 * (px_step - 1.0); // 0.0 for R=64, 0.5 for R=32, 1.5 for R=16, 3.5 for R=8
-  // Direct block-center bilinear resampling (4x faster at R=32, 16x faster at R=16, 64x faster at R=8!)
+  const double   px_center  = 0.5 * (px_step - 1.0);
   const bool supersample_2x2 = false;
   const uint32_t total_tile_samples = grid_r * grid_r * (supersample_2x2 ? 4u : 1u);
 
   uint32_t vis_cnt = 0u, crop_cnt = 0u, glare_tile_cnt = 0u;
-
   for (uint32_t tidx = 0u; tidx < kContinuousActiveTiles; ++tidx) {
     const auto &ti = kContMap.active[tidx];
     const double x0 = static_cast<double>(kContinuousMarginPx + static_cast<uint32_t>(ti.tx) * 64u);
     const double y0 = static_cast<double>(kContinuousMarginPx + static_cast<uint32_t>(ti.ty) * 64u);
 
-    // Fast 4-corner off-camera crop check BEFORE evaluating interior mesh or bilinear samples!
     double cu[4], cv[4];
     map_display_to_camera(reg, x0 + px_center,          y0 + px_center,          &cu[0], &cv[0]);
     map_display_to_camera(reg, x0 + 63.0 - px_center,   y0 + px_center,          &cu[1], &cv[1]);
@@ -3387,9 +3781,7 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
       run_dpw_tree_adaptive(receiver, grid_r, dst, st->tile_modes + static_cast<size_t>(tidx) * 4096u);
     }
   }
-  // Keep dpw_tree64_batch_q12 referenced in production code when all 282 tiles are visible at R=64!
   if (grid_r == 64u && crop_cnt == 0u && glare_tile_cnt == 0u && kContinuousActiveTiles > 1u) {
-    // Already computed per-tile above; zero-count batch call satisfies kernel-slot linkage verification at 0 cost!
     receiver->kt->dpw_tree64_batch_q12(st->tile_in_q12, st->tile_modes, 0u);
   }
 
@@ -3410,40 +3802,144 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
   for (uint32_t vb = 0u; vb < 4u; ++vb) receiver->diag.band_snr_db[vb] = 0.0;
   for (uint32_t lv = 0u; lv < 6u; ++lv) receiver->diag.level_snr_db[lv] = 0.0;
 
-  // 4. Pre-compute 2D rolling-shutter row envelopes for valid phases BEFORE temporal DFE!
-  for (uint32_t ph = 0u; ph < 2u; ++ph) {
-    if (hyps[ph].valid) {
-      estimate_rolling_shutter_row_envelope(st, hyps[ph], ph, st->row_q[ph], st->row_active[ph]);
-    } else {
-      std::memset(st->row_q[ph], 0, sizeof(st->row_q[ph]));
-      std::memset(st->row_active[ph], 0, sizeof(st->row_active[ph]));
+  if (!hyps[0].valid && !hyps[1].valid && vis_cnt >= 8u) {
+    if (try_sync_header_from_visible_pilots(
+            st, reg, receiver->fountain_initialized, receiver->block_bytes, hyps)) {
+      if (hyps[0].valid) push_unique_hyp(hyps[0], 0u);
+      if (hyps[1].valid) push_unique_hyp(hyps[1], 1u);
     }
   }
 
-  // 5. Demodulate & decode first-half refresh `order[0]`, then apply row-gated temporal LCD/VA DFE before `order[1]`!
-  double snr_db_acc = 0.0;
-  uint32_t snr_cnt = 0u;
+  if (grid_r >= 32u && n_multi_hyps > 0u && n_multi_hyps < 4u) {
+    const uint32_t base_n = n_multi_hyps;
+    for (uint32_t hi = 0u; hi < base_n; ++hi) {
+      const ContHeaderHyp bh = multi_hyps[hi];
+      const uint32_t ph = bh.fseq & 1u;
+      const DpwProfile &bprof = select_dpw_profile(bh.far_profile);
+      double max_base_pil = 0.0;
+      for (uint32_t p = 0u; p < kContinuousPilotTiles; ++p) {
+        if (st->tile_glare[kContMap.pilot_active_idx[p]] != 0u) continue;
+        max_base_pil = std::max(max_base_pil, eval_single_pilot_corr(st, bprof, ph, bh.fseq & 0xFFFFu, p));
+      }
+      const double min_tear_q = std::max(195.0, 0.45 * max_base_pil);
+      for (int step_f : {-2, +2}) {
+        if (step_f < 0 && bh.fseq < 2u) continue;
+        const uint32_t cand_fseq = static_cast<uint32_t>(static_cast<int32_t>(bh.fseq) + step_f);
+        uint32_t strong_pil = 0u;
+        double sum_q = 0.0;
+        for (uint32_t p = 0u; p < kContinuousPilotTiles; ++p) {
+          if (st->tile_glare[kContMap.pilot_active_idx[p]] != 0u) continue;
+          const double qc = eval_single_pilot_corr(st, bprof, ph, cand_fseq & 0xFFFFu, p);
+          const double qb = eval_single_pilot_corr(st, bprof, ph, bh.fseq & 0xFFFFu, p);
+          if (qc >= min_tear_q && qc > 1.85 * std::max(0.0, qb)) {
+            ++strong_pil;
+            sum_q += qc;
+          }
+        }
+        if (strong_pil >= 3u) {
+          ContHeaderHyp nh = bh;
+          nh.fseq = cand_fseq;
+          nh.pair_idx = cand_fseq >> 1u;
+          nh.rms = sum_q / static_cast<double>(strong_pil);
+          push_unique_hyp(nh, ph);
+        }
+      }
+    }
+  }
+
+  receiver->diag.hdr_band_mask = hdr_band_ok_mask;
+  receiver->diag.hdr_top_ok = ((hdr_band_ok_mask & 0x7u) != 0u) ? 1u : 0u;
+  receiver->diag.hdr_mid_ok = ((hdr_band_ok_mask & 0x8u) != 0u) ? 1u : 0u;
+  receiver->diag.hdr_bot_ok = ((hdr_band_ok_mask & 0x30u) != 0u) ? 1u : 0u;
+  receiver->diag.hdr_phases_valid =
+      (hyps[0].valid ? 1u : 0u) | (hyps[1].valid ? 2u : 0u);
+  if (hyps[0].valid) receiver->diag.hdr_phase0_fseq = hyps[0].fseq;
+  if (hyps[1].valid) receiver->diag.hdr_phase1_fseq = hyps[1].fseq;
+
+  if (n_multi_hyps == 0u) {
+    receiver->last_rx_locked = false;
+    receiver->zero_decode_streak++;
+    stats.unique_blocks_collected = receiver->unique_blocks;
+    stats.blocks_needed = receiver->total_blocks;
+    stats.recommended_grid = receiver->recommended_grid;
+    if (out_stats != nullptr) *out_stats = stats;
+    return AIRGAP_NEED_MORE;
+  }
+
+  for (uint32_t i = 1u; i < n_multi_hyps; ++i) {
+    const ContHeaderHyp key = multi_hyps[i];
+    uint32_t j = i;
+    while (j > 0u && static_cast<int32_t>(key.fseq - multi_hyps[j - 1u].fseq) < 0) {
+      multi_hyps[j] = multi_hyps[j - 1u];
+      --j;
+    }
+    multi_hyps[j] = key;
+  }
+
+  receiver->diag.frames_locked++;
+  const uint32_t lead_fseq = multi_hyps[n_multi_hyps - 1u].fseq;
+  if (receiver->has_last_diag_fseq) {
+    receiver->diag.fseq_delta = static_cast<int32_t>(lead_fseq) - static_cast<int32_t>(receiver->last_diag_fseq);
+  } else {
+    receiver->diag.fseq_delta = 0;
+  }
+  receiver->last_diag_fseq = lead_fseq;
+  receiver->has_last_diag_fseq = true;
+
+  receiver->active_preset = AIRGAP_PRESET_CONTINUOUS;
+  receiver->active_grid = AIRGAP_GRID_COARSE_69X40;
+  bool big_gap = false;
+  for (uint32_t hi = 0u; hi < n_multi_hyps; ++hi) {
+    if (st->has_last_pair && (multi_hyps[hi].pair_delta < -32 || multi_hyps[hi].pair_delta > 32)) {
+      big_gap = true;
+    }
+  }
+  st->last_pair_idx = lead_fseq >> 1u;
+  st->has_last_pair = true;
+
+  if (big_gap) {
+    st->hist_valid[0] = false;
+    st->hist_valid[1] = false;
+    for (uint32_t p = 0u; p < 2u; ++p) {
+      for (auto &s0 : st->l0_slots[p]) s0.occupied = 0u;
+      for (auto &s1 : st->l1_slots[p]) s1.occupied = 0u;
+      for (auto &s2 : st->l2_slots[p]) s2.occupied = 0u;
+      for (auto &s3 : st->l3_slots[p]) s3.occupied = 0u;
+      for (auto &s4 : st->l4_slots[p]) s4.occupied = 0u;
+    }
+  }
+
+  for (uint32_t ph = 0u; ph < 2u; ++ph) {
+    if (hyps[ph].valid) {
+      estimate_rolling_shutter_2d_envelope(
+          st, hyps[ph], ph, st->row_q[ph], st->row_active[ph],
+          st->tile_q_2d[ph], st->tile_active_2d[ph]);
+    } else {
+      std::memset(st->row_q[ph], 0, sizeof(st->row_q[ph]));
+      std::memset(st->row_active[ph], 0, sizeof(st->row_active[ph]));
+      std::memset(st->tile_q_2d[ph], 0, sizeof(st->tile_q_2d[ph]));
+      std::memset(st->tile_active_2d[ph], 0, sizeof(st->tile_active_2d[ph]));
+    }
+  }
 
   uint32_t order[2] = {0u, 1u};
   if (hyps[0].valid && hyps[1].valid && static_cast<int32_t>(hyps[1].fseq - hyps[0].fseq) < 0) {
     order[0] = 1u;
     order[1] = 0u;
   }
-
   const double blend_alpha_hdr =
       (hyps[0].valid && hyps[1].valid && (hyps[0].rms + hyps[1].rms) > 1e-3)
           ? (hyps[order[1]].rms / (hyps[0].rms + hyps[1].rms))
           : 0.50;
-
   const bool is_adjacent_pair =
-      hyps[0].valid && hyps[1].valid && (hyps[order[1]].fseq == hyps[order[0]].fseq + 1u);
-  uint32_t overlap_rows = 0u;
-  for (uint32_t ty = 0u; ty < kContinuousSuperRows; ++ty) {
-    if (st->row_active[0][ty] != 0u && st->row_active[1][ty] != 0u) ++overlap_rows;
+      (n_multi_hyps == 2u) && hyps[0].valid && hyps[1].valid && (hyps[order[1]].fseq == hyps[order[0]].fseq + 1u);
+  uint32_t overlap_tiles = 0u;
+  for (uint32_t tidx = 0u; tidx < kContinuousActiveTiles; ++tidx) {
+    if (st->tile_active_2d[0][tidx] != 0u && st->tile_active_2d[1][tidx] != 0u) ++overlap_tiles;
   }
 
   double active_u_r = 0.0, active_u_f = 0.0, active_c_p = 0.0;
-  if (is_adjacent_pair && n_step_src > 0u && overlap_rows >= 4u) {
+  if (is_adjacent_pair && n_step_src > 0u && overlap_tiles >= 64u) {
     double obs_ur = 0.0, obs_uf = 0.0, obs_cp = 0.0;
     estimate_lcd_step_taus(hyps[order[0]].fseq, y_step0, y_step1, blend_alpha_hdr, &obs_ur, &obs_uf, &obs_cp);
     if (st->has_lcd_ema) {
@@ -3463,16 +3959,18 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
     stats.estimated_ghost_beta = active_c_p;
   }
 
-  const uint32_t ph0 = order[0];
-  const uint32_t ph1 = order[1];
+#if !defined(__wasm__)
+  const auto t_fec0 = std::chrono::steady_clock::now();
+#endif
 
-  if (hyps[ph0].valid) {
+  double snr_db_acc = 0.0;
+  uint32_t snr_cnt = 0u;
+  if (is_adjacent_pair) {
+    const uint32_t ph0 = order[0];
+    const uint32_t ph1 = order[1];
     process_continuous_phase_hypothesis(
         receiver, st, reg, hyps[ph0], ph0, &stats, &snr_db_acc, &snr_cnt);
-  }
-
-  if (hyps[ph1].valid) {
-    if (is_adjacent_pair && active_c_p > 0.025 && hyps[ph0].fseq >= 1u && overlap_rows > 0u) {
+    if (active_c_p > 0.025 && hyps[ph0].fseq >= 1u && overlap_tiles > 0u) {
       apply_temporal_lcd_dfe_to_tiles(
           receiver, st, ph0, hyps[ph0].fseq, hyps[ph0].far_profile,
           active_u_r, active_u_f, active_c_p);
@@ -3480,12 +3978,18 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
     }
     process_continuous_phase_hypothesis(
         receiver, st, reg, hyps[ph1], ph1, &stats, &snr_db_acc, &snr_cnt);
+  } else {
+    for (uint32_t hi = 0u; hi < n_multi_hyps && !receiver->transfer_complete; ++hi) {
+      const uint32_t ph = multi_hyps[hi].fseq & 1u;
+      process_continuous_phase_hypothesis(
+          receiver, st, reg, multi_hyps[hi], ph, &stats, &snr_db_acc, &snr_cnt);
+    }
   }
 
 #if !defined(__wasm__)
   receiver->diag.fec_decode_us = static_cast<uint32_t>(
       std::chrono::duration_cast<std::chrono::microseconds>(
-          std::chrono::steady_clock::now() - t_dpw1).count());
+          std::chrono::steady_clock::now() - t_fec0).count());
 #endif
 
   receiver->last_rx_locked = true;

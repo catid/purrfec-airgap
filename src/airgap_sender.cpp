@@ -208,6 +208,27 @@ static bool refresh_sender_anchors(airgap_sender_t *s) noexcept {
         return false;
       }
     }
+    const int32_t mic_ids[4] = {
+        kContinuousCtBaseId + static_cast<int32_t>(s->mode_word7),
+        kContinuousCbBaseId + static_cast<int32_t>(s->mode_word7),
+        kContinuousQlId,
+        kContinuousQrId,
+    };
+    for (uint32_t ma = 0u; ma < 4u; ++ma) {
+      caracal_render_options_t ro{};
+      caracal_render_options_init(&ro);
+      ro.profile = CARACAL_FAR;
+      ro.id = mic_ids[ma];
+      ro.pixels = static_cast<int>(kContinuousMicroAnchorPx);
+      ro.black = 16u;
+      ro.white = 214u;
+      ro.quiet = 0.125;
+      if (caracal_render_gray(
+              &ro, s->micro_anchors[ma], static_cast<int>(kContinuousMicroAnchorPx),
+              sizeof(s->micro_anchors[ma])) != CARACAL_OK) {
+        return false;
+      }
+    }
   }
   return true;
 }

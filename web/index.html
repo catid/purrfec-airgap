@@ -8,7 +8,7 @@
 </head>
 <body>
   <header>
-    <h1>purrfec-airgap <span class="subtitle">v2.1.0 Any-Crop &amp; 60 Hz Rolling-Shutter &amp; Duplex Optical Bridge</span></h1>
+    <h1>purrfec-airgap <span class="subtitle">v2.2.0 Close-Up, Native-ROI &amp; 2D Rolling-Shutter Optical Bridge</span></h1>
     <div>
       <span id="wasmBadge" class="badge">Loading Freestanding WASM…</span>
     </div>
@@ -26,7 +26,7 @@
           Choose File…
           <input id="fileInput" type="file" hidden />
         </label>
-        <button id="demoFileBtn" type="button">Load 64 KiB Self-Test</button>
+        <button id="demoFileBtn" type="button">Load Secret Photo</button>
         <select id="presetSelect" aria-label="Modulation preset">
           <option value="4" selected>Continuous (60 Hz DPW-Tree · 16× Cliff-Free)</option>
           <option value="0">Safe (K=3 Mono + LDPC 1/2)</option>
@@ -42,8 +42,8 @@
         </select>
         <select id="fpsSelect" aria-label="Target refresh rate">
           <option value="20">20 FPS</option>
-          <option value="30">30 FPS</option>
-          <option value="60" selected>60 FPS</option>
+          <option value="30" selected>30 FPS (Phone Default)</option>
+          <option value="60">60 FPS</option>
           <option value="120">120 FPS</option>
         </select>
         <button id="txToggleBtn" class="primary" type="button" disabled>Start Optical Fountain</button>
@@ -81,6 +81,7 @@
         <video id="camVideo" autoplay playsinline muted class="sr-video"></video>
         <canvas id="rxCanvas" width="1664" height="960"></canvas>
         <canvas id="rxOverlay" width="1664" height="960"></canvas>
+        <img id="rxPreviewImg" class="rx-preview-img hidden" alt="Decoded image" />
       </div>
 
       <div id="rxBeaconPanel" class="beacon-panel hidden">
@@ -110,7 +111,7 @@
 
       <details id="rxDiagDetails" class="diag-panel" open>
         <summary class="diag-summary">
-          <span>Live Field Diagnostics (6-Anchor Partial Lock · Rolling-Shutter · Octaves)</span>
+          <span>Live Field Diagnostics (10-Anchor Close-Up · 2D Rolling-Shutter · Octaves)</span>
           <button id="copyDiagBtn" type="button" class="diag-copy-btn">Copy Diagnostics</button>
         </summary>
         <div class="diag-rows">
