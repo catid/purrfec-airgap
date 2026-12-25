@@ -62,6 +62,46 @@ export declare const AirgapPixelFormat: {
   readonly GRAY8: 3;
 };
 
+export declare const AirgapLockMode: {
+  readonly NONE: 0;
+  readonly ONE_ANCHOR: 1;
+  readonly TWO_ANCHOR: 2;
+  readonly MULTI_ANCHOR: 3;
+  readonly BORDER: 4;
+};
+
+export interface AirgapReceiverDiagnostics {
+  cornerMask: number;
+  lockMode: number;
+  reprojRmsPx: number;
+  tilesTotal: number;
+  tilesVisible: number;
+  tilesCropped: number;
+  tilesGlared: number;
+  hdrBandMask: number;
+  hdrTopOk: boolean;
+  hdrMidOk: boolean;
+  hdrBotOk: boolean;
+  hdrPhasesValid: number;
+  hdrPhase0Fseq: number;
+  hdrPhase1Fseq: number;
+  fseqDelta: number;
+  activeResampleGrid: number;
+  stairMinDn: number;
+  stairMaxDn: number;
+  glarePct: number;
+  bandSnrDb: number[];
+  levelSnrDb: number[];
+  levelDecodedFrame: number[];
+  levelDecodedTotal: number[];
+  levelRejectedTotal: number[];
+  caracalUs: number;
+  resampleDpwUs: number;
+  fecDecodeUs: number;
+  framesIngested: number;
+  framesLocked: number;
+}
+
 export interface AirgapPresetInfo {
   preset: number;
   phaseCount: number;
@@ -195,6 +235,7 @@ export interface AirgapWasmExports {
   airgap_receiver_manifest(receiverPtr: number, outManifestPtr: number): number;
   airgap_receiver_copy_payload(receiverPtr: number, outPayloadPtr: number, capacityBytes: number, outBytesPtr: number): number;
   airgap_receiver_feedback(receiverPtr: number, outBeaconPtr: number): number;
+  airgap_receiver_diagnostics(receiverPtr: number, outDiagPtr: number): number;
   airgap_beacon_render(beaconPtr: number, pixfmt: number, width: number, height: number, pixelsOutPtr: number, strideBytes: number, bufferBytes: number): number;
 }
 
@@ -233,6 +274,7 @@ export declare class AirgapReceiver {
   reset(): void;
   ingestFrame(pixels: Uint8Array, width: number, height: number, pixfmt?: number, strideBytes?: number): AirgapFrameStats;
   feedback(): AirgapBeaconState;
+  diagnostics(): AirgapReceiverDiagnostics;
   manifest(): AirgapManifest;
   copyPayload(): Uint8Array;
   destroy(): void;

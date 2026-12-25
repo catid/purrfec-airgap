@@ -272,7 +272,7 @@ AIRGAP_API airgap_status_t airgap_sender_ingest_beacon(
     size_t stride_bytes,
     airgap_sender_feedback_result_t *out_result);
 
-/* 21-28. Zero-allocation caller-arena camera receiver + return-beacon emitter */
+/* 21-29. Zero-allocation caller-arena camera receiver + return-beacon emitter */
 AIRGAP_API airgap_status_t airgap_receiver_workspace_size(
     const airgap_config_t *cfg, size_t *out_bytes);
 AIRGAP_API airgap_status_t airgap_receiver_init(
@@ -296,9 +296,59 @@ AIRGAP_API airgap_status_t airgap_receiver_copy_payload(
     void *out_payload,
     size_t capacity_bytes,
     size_t *out_bytes);
+/* Lock modes reported in airgap_receiver_diagnostics_t::lock_mode */
+typedef enum airgap_lock_mode_e {
+  AIRGAP_LOCK_NONE      = 0,
+  AIRGAP_LOCK_1_ANCHOR  = 1,
+  AIRGAP_LOCK_2_ANCHOR  = 2,
+  AIRGAP_LOCK_MULTI_ANC = 3,
+  AIRGAP_LOCK_BORDER    = 4
+} airgap_lock_mode_t;
+
+/* Live zero-allocation field diagnostics & rolling-shutter / partial-view telemetry (256 B) */
+typedef struct airgap_receiver_diagnostics_s {
+  uint32_t corner_mask;           /* 6-bit anchor mask: bit 0=TL, 1=TR, 2=BR, 3=BL, 4=CL, 5=CR */
+  uint32_t lock_mode;             /* airgap_lock_mode_t (0..4) */
+  double   reproj_rms_px;         /* Subpixel homography reprojection RMSE (camera px) */
+  uint32_t tiles_total;           /* Total super-cells or cells in active mode (282 Continuous) */
+  uint32_t tiles_visible;         /* In-frame unglared super-cells / cells */
+  uint32_t tiles_cropped;         /* Off-camera cropped super-cells / cells */
+  uint32_t tiles_glared;          /* Specular-glare erased super-cells / cells */
+
+  uint32_t hdr_band_mask;         /* Decoded Golay header bands: 0=TopL,1=TopR,2=Mid,3=BotL,4=BotR */
+  uint8_t  hdr_top_ok;            /* 1 if Top-Left or Top-Right Golay header decoded */
+  uint8_t  hdr_mid_ok;            /* 1 if Mid-Center interior Golay header decoded */
+  uint8_t  hdr_bot_ok;            /* 1 if Bottom-Left or Bottom-Right Golay header decoded */
+  uint8_t  hdr_phases_valid;      /* Bit 0 = phase 0 valid, Bit 1 = phase 1 valid */
+  uint32_t hdr_phase0_fseq;       /* Decoded display frame_seq for even refresh (phase 0) */
+  uint32_t hdr_phase1_fseq;       /* Decoded display frame_seq for odd refresh (phase 1) */
+  int32_t  fseq_delta;            /* Display frame_seq delta since previous locked camera frame */
+  uint32_t active_resample_grid;  /* Rank-adaptive tile grid: 64, 32, 16, or 8 (0 for discrete) */
+
+  double   stair_min_dn;          /* Measured 5-knot staircase dark knot DN (0..255) */
+  double   stair_max_dn;          /* Measured 5-knot staircase bright knot DN (0..255) */
+  double   glare_pct;             /* Percentage of visible tiles flagged with specular glare */
+
+  double   band_snr_db[4];        /* 4 vertical row-band Pilot SNRs (Top..Bottom) exposing tears */
+  double   level_snr_db[6];       /* Per-octave L0..L5 Pilot SNR (dB) on latest frame */
+  uint32_t level_decoded_frame[6];/* Micro-units decoded per octave L0..L5 on latest frame */
+  uint32_t level_decoded_total[6];/* Cumulative micro-units decoded per octave L0..L5 */
+  uint32_t level_rejected_total[6];/* Cumulative VTC/CRC rejections per octave L0..L5 */
+
+  uint32_t caracal_us;            /* Native Caracal + homography registration time (us; 0 on WASM) */
+  uint32_t resample_dpw_us;       /* Native ROI linearize + tile resample + DPW time (us) */
+  uint32_t fec_decode_us;         /* Native Bobcat + Wirehair FEC decode time (us) */
+  uint32_t frames_ingested;       /* Total camera frames passed to airgap_receiver_ingest_frame */
+  uint32_t frames_locked;         /* Total camera frames achieving screen geometric + header lock */
+  uint32_t reserved0;             /* Explicit 8-byte struct tail alignment -> exact 256 B */
+} airgap_receiver_diagnostics_t;
+
 AIRGAP_API airgap_status_t airgap_receiver_feedback(
     const airgap_receiver_t *receiver,
     airgap_beacon_state_t *out_beacon);
+AIRGAP_API airgap_status_t airgap_receiver_diagnostics(
+    const airgap_receiver_t *receiver,
+    airgap_receiver_diagnostics_t *out_diag);
 AIRGAP_API airgap_status_t airgap_beacon_render(
     const airgap_beacon_state_t *beacon,
     uint32_t pixfmt,

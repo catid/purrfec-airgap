@@ -25,4 +25,5 @@ _airgap_receiver_ingest_frame
 _airgap_receiver_manifest
 _airgap_receiver_copy_payload
 _airgap_receiver_feedback
+_airgap_receiver_diagnostics
 _airgap_beacon_render

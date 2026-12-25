@@ -27,6 +27,7 @@ AIRGAP_1.0 {
     airgap_receiver_manifest;
     airgap_receiver_copy_payload;
     airgap_receiver_feedback;
+    airgap_receiver_diagnostics;
     airgap_beacon_render;
   local:
     *;

@@ -1,4 +1,4 @@
-# Mathematical Foundations of `purrfec-airgap` (`AIRGAP_1.0` & `v2.0` `DPW-Tree`)
+# Mathematical Foundations of `purrfec-airgap` (`AIRGAP_1.0` & `v2.1` `DPW-Tree`)
 
 `purrfec-airgap` transmits arbitrary binary files across a display-to-camera optical air gap (**zero radio/wired channel**, supporting pure 1-way operation and an optional 2-laptop optical return beacon) by diagonalizing the physical impairments of real screens and cameras directly in linear photon space.
 
@@ -43,7 +43,7 @@ Tensor products $`W_{u, v} = w_u \otimes w_v`$ partition the cell space into fou
 
 ## 3. Scale-Continuous `60 Hz` `4,095`-DoF `DPW-Tree` (Theorems `05`–`10`)
 
-To eliminate fixed-grid Nyquist cliffs across a **`16:1` (`0.125x` to `2.0x`)** camera scale span, `AIRGAP_PRESET_CONTINUOUS` tiles the interior of the `1664 x 960` canvas with `296` active $`64 \times 64`$ super-cells (`256` payload + `40` dedicated pilot super-cells, `0.00 dB` pilot amplitude tax on data super-cells).
+To eliminate fixed-grid Nyquist cliffs across a **`16:1` (`0.125x` to `2.0x`)** camera scale span while supporting **any-crop partial-view lock** (`1..6` anchors, including `0/4` outer corners) and **`60 FPS` rolling-shutter tear stitching**, `AIRGAP_PRESET_CONTINUOUS` tiles the interior of the `1664 x 960` canvas with `282` active $`64 \times 64`$ super-cells (`256` payload + `26` row-distributed pilot super-cells, `2` per row across all `13` rows, `0.00 dB` pilot amplitude tax on data super-cells) alongside `4` outer $`180 \times 180`$ and `2` interior $`128 \times 128`$ `CARACAL_FAR` anchors.
 
 1. **Six-Octave Dyadic Basis & Row-Ramp Orthogonality (`08`):**
    Across levels $`\ell \in \{0, 1, 2, 3, 4, 5\}`$ with half-block pitch $`p_\ell = 32 \cdot 2^{-\ell} \in \{32, 16, 8, 4, 2, 1\}\text{ px}`$ and $`M_\ell = 2^\ell`$ squares per axis ($`\sum_{\ell=0}^5 4^\ell = 1,365`$ dyadic squares):
@@ -60,8 +60,8 @@ X(x, y) = C_4(b) + \bigl(1 - \lvert C_4(b)\rvert\bigr)\,\bigl(w_{f,0}\,F_4(x, y)
 
    Because $`\lvert -u \rvert = \lvert u \rvert`$, $`1 - \lvert C_4 \rvert \in V_{0,0}`$ even when $`C_4 \in V_{1,0}`$ or $`V_{0,1}`$; by graded multiplication $`V_{0,0} \cdot V_a \subseteq V_a`$, envelope modulation **preserves exact `60 Hz` Even/Odd orthogonality** (Theorem `05`). The default unified profile (`add_l0_28_l123`) uses additive coarse weights $`w_c = \{0.310, 0.150, 0.110, 0.090\}`$ ($`\sum w_c = 0.66`$, guaranteeing $`1 - \lvert C_4\rvert \ge 0.34 \gt 0`$) and fine split $`w_f = \{0.48, 0.52\}`$ (`L4` `TPC 128x128` + `L5` `Soft RS(255,223)`), while `AIRGAP_FLAG_CONTINUOUS_FAR` selects the constant-$`\gamma_c = 0.72`$ concave split $`\Delta_\ell(C) = 2 g_\ell \gamma_c (1 - C^2/\gamma_c^2)`$ (Theorems `06`–`07`), certified near minimax optimality via `Q24` LP weak duality (Theorem `10`).
 
-3. **Straddle-Invariant Klein-Parity Golay Headers (`09`):**
-   Dual `24`-cell `M17(24, 12)` Golay bands (`Top` + permuted `Bottom`, `8`-bit `pair_idx`, `far` bit, `CRC-3`) encode Even headers with left-minus-right halves and Odd headers with top-minus-bottom halves, recovering both $`(b_{\mathrm{even}}, b_{\mathrm{odd}})`$ identically on aligned $`(2t, 2t+1)`$ and straddled $`(2t+1, 2t+2)`$ `30 fps` captures.
+3. **Straddle-Invariant `6`-Band Klein-Parity Golay Headers & Rank-Adaptive Resampling (`09`):**
+   Six redundant `24`-cell `M17(24, 12)` Golay bands (`FullTop`, `AuxTopL`, `AuxTopR`, `Mid`, `BotL`, `BotR`; `8`-bit `pair_idx`, `far` bit, `CRC-3`) encode Even headers with left-minus-right halves and Odd headers with top-minus-bottom halves, recovering $`(b_{\mathrm{even}}, b_{\mathrm{odd}})`$ across aligned $`(2t, 2t+1)`$ blends, straddled $`(2t+1, 2t+2)`$ blends, `60 FPS` mid-screen rolling-shutter tears, and arbitrary single-corner or center crops. Because every active octave $`\ell`$ with $`2^{\ell+1} \le R`$ is piecewise-constant on $`(64/R) \times (64/R)`$ sub-blocks, rank-adaptive resampling at $`R \in \{64, 32, 16, 8\}`$ forms an exact sufficient statistic for all Nyquist-resolvable octaves while cutting per-tile work by up to $`64\times`$ at medium/far range.
 
 ---
 

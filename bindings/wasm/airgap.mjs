@@ -63,6 +63,14 @@ export const AirgapPixelFormat = Object.freeze({
   GRAY8: 3,
 });
 
+export const AirgapLockMode = Object.freeze({
+  NONE: 0,
+  ONE_ANCHOR: 1,
+  TWO_ANCHOR: 2,
+  MULTI_ANCHOR: 3,
+  BORDER: 4,
+});
+
 const REQUIRED_EXPORTS = [
   "memory",
   "malloc",
@@ -94,6 +102,7 @@ const REQUIRED_EXPORTS = [
   "airgap_receiver_manifest",
   "airgap_receiver_copy_payload",
   "airgap_receiver_feedback",
+  "airgap_receiver_diagnostics",
   "airgap_beacon_render",
 ];
 
@@ -495,6 +504,57 @@ export class AirgapReceiver {
         feedbackBits16: dv.getUint32(20, true),
         measuredPxPerCell: dv.getFloat64(24, true),
         meanPilotSnrDb: dv.getFloat64(32, true),
+      };
+    } finally {
+      if (ptr !== 0) this.#ex.free(ptr);
+    }
+  }
+
+  diagnostics() {
+    this.#ensureLive();
+    let ptr = 0;
+    try {
+      ptr = wasmAlloc(this.#ex, 256);
+      const st = this.#ex.airgap_receiver_diagnostics(this.#handlePtr, ptr);
+      if (st !== AirgapStatus.OK) {
+        throw new Error(`airgap_receiver_diagnostics failed: ${readCString(this.#ex, this.#ex.airgap_status_string(st))}`);
+      }
+      const dv = new DataView(this.#ex.memory.buffer, ptr, 256);
+      const bandSnrDb = [0, 1, 2, 3].map((i) => dv.getFloat64(80 + i * 8, true));
+      const levelSnrDb = [0, 1, 2, 3, 4, 5].map((i) => dv.getFloat64(112 + i * 8, true));
+      const levelDecodedFrame = [0, 1, 2, 3, 4, 5].map((i) => dv.getUint32(160 + i * 4, true));
+      const levelDecodedTotal = [0, 1, 2, 3, 4, 5].map((i) => dv.getUint32(184 + i * 4, true));
+      const levelRejectedTotal = [0, 1, 2, 3, 4, 5].map((i) => dv.getUint32(208 + i * 4, true));
+      return {
+        cornerMask: dv.getUint32(0, true),
+        lockMode: dv.getUint32(4, true),
+        reprojRmsPx: dv.getFloat64(8, true),
+        tilesTotal: dv.getUint32(16, true),
+        tilesVisible: dv.getUint32(20, true),
+        tilesCropped: dv.getUint32(24, true),
+        tilesGlared: dv.getUint32(28, true),
+        hdrBandMask: dv.getUint32(32, true),
+        hdrTopOk: dv.getUint8(36) !== 0,
+        hdrMidOk: dv.getUint8(37) !== 0,
+        hdrBotOk: dv.getUint8(38) !== 0,
+        hdrPhasesValid: dv.getUint8(39),
+        hdrPhase0Fseq: dv.getUint32(40, true),
+        hdrPhase1Fseq: dv.getUint32(44, true),
+        fseqDelta: dv.getInt32(48, true),
+        activeResampleGrid: dv.getUint32(52, true),
+        stairMinDn: dv.getFloat64(56, true),
+        stairMaxDn: dv.getFloat64(64, true),
+        glarePct: dv.getFloat64(72, true),
+        bandSnrDb,
+        levelSnrDb,
+        levelDecodedFrame,
+        levelDecodedTotal,
+        levelRejectedTotal,
+        caracalUs: dv.getUint32(232, true),
+        resampleDpwUs: dv.getUint32(236, true),
+        fecDecodeUs: dv.getUint32(240, true),
+        framesIngested: dv.getUint32(244, true),
+        framesLocked: dv.getUint32(248, true),
       };
     } finally {
       if (ptr !== 0) this.#ex.free(ptr);

@@ -188,6 +188,27 @@ static bool refresh_sender_anchors(airgap_sender_t *s) noexcept {
       return false;
     }
   }
+  if (is_cont) {
+    const int32_t int_ids[2] = {
+        kContinuousClId,
+        kContinuousCrBaseId + static_cast<int32_t>(s->mode_word7),
+    };
+    for (uint32_t ia = 0u; ia < 2u; ++ia) {
+      caracal_render_options_t ro{};
+      caracal_render_options_init(&ro);
+      ro.profile = CARACAL_FAR;
+      ro.id = int_ids[ia];
+      ro.pixels = static_cast<int>(kContinuousInteriorAnchorPx);
+      ro.black = 12u;
+      ro.white = 235u;
+      ro.quiet = 0.125;
+      if (caracal_render_gray(
+              &ro, s->interior_anchors[ia], static_cast<int>(kContinuousInteriorAnchorPx),
+              sizeof(s->interior_anchors[ia])) != CARACAL_OK) {
+        return false;
+      }
+    }
+  }
   return true;
 }
 

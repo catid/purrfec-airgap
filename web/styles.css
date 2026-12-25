@@ -257,3 +257,90 @@ canvas, video {
   text-decoration: none;
   font-weight: 600;
 }
+
+.diag-panel {
+  margin-top: 14px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid rgba(148, 163, 184, 0.25);
+  background: rgba(15, 23, 42, 0.65);
+  font-size: 0.82rem;
+}
+
+.diag-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  cursor: pointer;
+  font-weight: 600;
+  color: #e2e8f0;
+}
+
+.diag-copy-btn {
+  font-size: 0.76rem;
+  padding: 4px 10px;
+}
+
+.diag-rows {
+  margin-top: 8px;
+  display: grid;
+  gap: 5px;
+}
+
+.diag-line {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 6px;
+  border-radius: 5px;
+  background: rgba(30, 41, 59, 0.55);
+}
+
+.diag-line .dk {
+  color: #94a3b8;
+  font-weight: 600;
+}
+
+.diag-line .dv {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  color: #f8fafc;
+}
+
+.diag-table-wrap {
+  margin-top: 8px;
+  overflow-x: auto;
+}
+
+.diag-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.76rem;
+}
+
+.diag-table th,
+.diag-table td {
+  padding: 4px 6px;
+  text-align: right;
+  border-bottom: 1px solid rgba(148, 163, 184, 0.16);
+}
+
+.diag-table th:first-child {
+  text-align: left;
+  color: #94a3b8;
+}
+
+.diag-fallback {
+  margin-top: 8px;
+  width: 100%;
+  box-sizing: border-box;
+  border-radius: 6px;
+  border: 1px solid rgba(148, 163, 184, 0.35);
+  background: #0f172a;
+  color: #e2e8f0;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.74rem;
+  padding: 6px;
+}

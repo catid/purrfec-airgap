@@ -121,6 +121,7 @@ struct alignas(64) airgap_sender_t {
 
   airgap::internal::FrameScheduleEntry frame_ring[16];
   uint8_t corner_anchors[4][airgap::internal::kMaxAnchorPixels * airgap::internal::kMaxAnchorPixels];
+  uint8_t interior_anchors[2][airgap::internal::kContinuousInteriorAnchorPx * airgap::internal::kContinuousInteriorAnchorPx];
   alignas(64) uint8_t strip_msg_buf[airgap::internal::kMaxInnerDataBytes + 64u];
   alignas(64) uint8_t strip_cw_buf[airgap::internal::kMaxWireBytesPerStrip + 64u];
   alignas(64) uint8_t strip_interleaved_buf[airgap::internal::kMaxWireBytesPerStrip + 64u];
@@ -179,6 +180,23 @@ struct alignas(64) airgap_receiver_t {
   uint64_t seen_packets_bits[4096];
   uint32_t recent_hi_cursor;
   uint32_t recent_hi_pids[4096];
+
+  bool has_last_diag_fseq;
+  bool has_last_good_k1;
+  bool has_tracked_roi;
+  bool has_last_good_reg;
+  uint32_t last_diag_fseq;
+  uint32_t tracked_anc_count;
+  uint32_t tracked_y0;
+  uint32_t tracked_y1;
+  uint32_t last_reg_w;
+  uint32_t last_reg_h;
+  double last_good_k1;
+  uint8_t last_anchor_sig[64];
+  airgap::internal::ScreenRegistration last_good_reg;
+  airgap_receiver_diagnostics_t diag;
 };
+static_assert(sizeof(airgap_receiver_diagnostics_t) == 256u,
+              "airgap_receiver_diagnostics_t must have exact 256-byte ABI layout across x86_64/ARM64/wasm32");
 
 #endif /* PURRFEC_AIRGAP_STATE_HPP */

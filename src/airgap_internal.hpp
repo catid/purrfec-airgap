@@ -51,23 +51,30 @@ static constexpr uint32_t kDefaultSessionSeed = 0x50555252u;
 // Beacon CARACAL_FAR ID ranges (strictly disjoint from sender corner anchors {0, 1, 2, 64..191}!)
 static constexpr int32_t kCornerBlBaseId     = 64;
 static constexpr int32_t kCornerBlMaxId      = 191;     // 64 + 7-bit mode_word (0..127)
+static constexpr int32_t kContinuousClId     = 3;       // Interior Center-Left 128x128 anchor (tx=7..8, ty=5..6)
 static constexpr int32_t kContinuousBlBaseId = 256;     // 256 .. 319 (6-bit continuous DPW-Tree mode word)
 static constexpr int32_t kContinuousBlMaxId  = 319;
+static constexpr int32_t kContinuousCrBaseId = 320;     // 320 .. 383 (Interior Center-Right 128x128 anchor w/ mode word!)
+static constexpr int32_t kContinuousCrMaxId  = 383;
 static constexpr int32_t kBeaconLoBaseId     = 512;     // 512 .. 1535 (10 bits: feedback_bits16[0..9])
 
-// Flagship v2.0 AIRGAP_PRESET_CONTINUOUS (60 Hz 4,095-DoF Klein-parity DPW-Tree) constants
-static constexpr uint32_t kContinuousSuperPx       = 64u;
-static constexpr uint32_t kContinuousMarginPx      = 64u;
-static constexpr uint32_t kContinuousBorderWhitePx = 12u;
-static constexpr uint32_t kContinuousAnchorPx      = 180u;
-static constexpr uint32_t kContinuousAnchorAx0[4]  = {12u, 1472u, 1472u, 12u};
-static constexpr uint32_t kContinuousAnchorAy0[4]  = {12u, 12u, 768u, 768u};
-static constexpr uint32_t kContinuousSuperCols     = 24u;  // 24 * 64 = 1536 (x in [64, 1600))
-static constexpr uint32_t kContinuousSuperRows     = 13u;  // 13 * 64 = 832  (y in [64, 896))
-static constexpr uint32_t kContinuousActiveTiles   = 296u; // 312 - 16 corner anchor tiles
-static constexpr uint32_t kContinuousDataTiles     = 256u; // Exact 2^8 payload 64x64 super-cells
-static constexpr uint32_t kContinuousPilotTiles    = 40u;  // 10 pilot 64x64 super-cells x 4 zones
-static constexpr uint32_t kContinuousFineBlockBytes = 112u; // 112 B + 16 B hdr = 128 B = 1 LDPC(2048,1024)
+// Flagship v2.1 AIRGAP_PRESET_CONTINUOUS (60 Hz 4,095-DoF DPW-Tree + 6-Anchor Partial-View + Micro-Chunks)
+static constexpr uint32_t kContinuousSuperPx          = 64u;
+static constexpr uint32_t kContinuousMarginPx         = 64u;
+static constexpr uint32_t kContinuousBorderWhitePx    = 12u;
+static constexpr uint32_t kContinuousAnchorPx         = 180u;
+static constexpr uint32_t kContinuousInteriorAnchorPx = 128u;
+static constexpr uint32_t kContinuousAnchorAx0[4]     = {12u, 1472u, 1472u, 12u};
+static constexpr uint32_t kContinuousAnchorAy0[4]     = {12u, 12u, 768u, 768u};
+static constexpr uint32_t kContinuousInteriorAx0[2]   = {512u, 1024u}; // CL (tx=7..8), CR (tx=15..16)
+static constexpr uint32_t kContinuousInteriorAy0[2]   = {384u, 384u};  // ty=5..6
+static constexpr uint32_t kContinuousSuperCols        = 24u;  // 24 * 64 = 1536 (x in [64, 1600))
+static constexpr uint32_t kContinuousSuperRows        = 13u;  // 13 * 64 = 832  (y in [64, 896))
+static constexpr uint32_t kContinuousActiveTiles      = 282u; // 312 - 16 corner - 8 interior anchors - 6 mid hub
+static constexpr uint32_t kContinuousDataTiles        = 256u; // Exact 2^8 payload 64x64 super-cells (4x4 patches x 16)
+static constexpr uint32_t kContinuousPilotTiles       = 26u;  // Exact 2 pilot 64x64 super-cells in EVERY row ty=0..12!
+static constexpr uint32_t kContinuousFineBlockBytes   = 112u; // 112 B + 16 B hdr = 128 B = 1 LDPC(2048,1024)
+static constexpr uint64_t kContinuousFineCutoffBytes  = 4194304ULL; // Use 112 B micro-blocks up to 4 MiB (K <= 37,450)!
 static constexpr int32_t kBeaconHiBaseId = 1536;        // 1536 .. 2559 (10 bits: crc4 << 6 | feedback_bits16[10..15])
 
 // Known linear Q12 radiances [0..4096] for the 4 gray-rail patches: {0.08, 0.36, 0.64, 0.92}
@@ -177,7 +184,7 @@ static constexpr int32_t kPreEmphTurbo6Q10[6] = {560, 820, 820, 1080, 1080, 1320
 // bit  4    = adaptive_subblocks (0=native 1-block/strip, 1=canonical 496B sub-blocks)
 // bits 5..6 = session_epoch (0..3, carried in BL anchor ID 64..191; low 5 bits carried in strip Golay hdr24)
 [[maybe_unused]] static inline uint32_t continuous_fountain_block_bytes(uint64_t raw_fbytes) noexcept {
-  return (raw_fbytes <= 524288ULL) ? kContinuousFineBlockBytes : kSafePayloadBytes;
+  return (raw_fbytes <= kContinuousFineCutoffBytes) ? kContinuousFineBlockBytes : kSafePayloadBytes;
 }
 
 [[maybe_unused]] static inline uint32_t pack_continuous_word6(
@@ -493,6 +500,9 @@ void synthesize_cell_rgb_delta_q12(
 struct ScreenRegistration {
   bool valid;
   uint32_t anchors_detected;
+  uint32_t corner_mask;
+  uint32_t lock_mode;
+  double reproj_rms_px;
   uint32_t saddles_tracked;
   uint32_t detected_mode_word7;
   uint32_t detected_preset;
@@ -532,7 +542,13 @@ bool register_camera_frame(
     size_t cam_stride,
     caracal_workspace_t caracal_ws,
     caracal_detection_t *det_scratch16,
-    ScreenRegistration *out_reg) noexcept;
+    ScreenRegistration *out_reg,
+    uint8_t *half_luma_scratch = nullptr,
+    size_t half_luma_cap = 0u,
+    double prev_k1 = 0.0,
+    uint32_t tracked_prev_anchors = 0u,
+    uint32_t tracked_y0 = 0u,
+    uint32_t tracked_y1 = 0u) noexcept;
 
 void map_display_to_camera(
     const ScreenRegistration &reg, double disp_x, double disp_y,

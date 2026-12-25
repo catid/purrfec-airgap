@@ -18,7 +18,7 @@
 ## 2. Build, ISA Isolation & Zero-Allocation Discipline
 
 ### Repo Spec Anchor (Compaction-Proof — Edit Only on Explicit User Instruction)
-- **Unified Single-ABI `AIRGAP_1.0` (`AIRGAP_ABI_VERSION == 1`):** Exact `28` C99 ABI symbol exports synchronized across `include/airgap/airgap.h`, `src/airgap.map`, `src/airgap.exports`, and `bindings/wasm/airgap.d.ts`, mechanically enforced by `scripts/verify_perf_gates.py --check-source .` and `tests/audit_airgap.py`.
+- **Unified Single-ABI `AIRGAP_1.0` (`AIRGAP_ABI_VERSION == 1`):** Exact `29` C99 ABI symbol exports synchronized across `include/airgap/airgap.h`, `src/airgap.map`, `src/airgap.exports`, and `bindings/wasm/airgap.d.ts`, mechanically enforced by `scripts/verify_perf_gates.py --check-source .` and `tests/audit_airgap.py`.
 - **Zero-Allocation & Stack Invariants:** `0` hot-path heap allocations (caller-owned 64-byte-aligned arenas enforced via `-Wl,--wrap=malloc`), `<= 12,288 B` per-function `.su` stack frames, `0` mutable `.bss` globals (`consteval` `.rodata` LUTs only), and `-fno-exceptions -fno-rtti -fno-lto`.
 - **Three-Cat Architecture (`CARACAL_1.0` + `BOBCAT_2.0` + `WIREHAIR_3.0`):**
   - Spatial registration via `Caracal v1.0` (`CARACAL_1.0`) 4-corner `CARACAL_FAR` anchors (`120..180 px`) + self-calibrating radial `k_1` + multi-resolution interior `X`-saddle mesh across 4 discrete grids (`69x40` `24 px`, `104x60` `16 px`, `138x80` `12 px`, `208x120` `8 px`, every strip carrying `2,048` data cells).

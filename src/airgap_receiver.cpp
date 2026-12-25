@@ -5,6 +5,9 @@
  */
 
 #include "airgap_state.hpp"
+#if !defined(__wasm__)
+#include <chrono>
+#endif
 #include <algorithm>
 
 namespace airgap::internal {
@@ -104,7 +107,7 @@ static bool query_max_receiver_wh_arena(uint64_t max_transfer_bytes, size_t *out
 
   for (uint32_t bsz : block_sizes) {
     const uint64_t cap_xfer = (bsz == kContinuousFineBlockBytes)
-        ? std::min<uint64_t>(max_transfer_bytes, 524288ULL - AIRGAP_MANIFEST_WIRE_BYTES)
+        ? std::min<uint64_t>(max_transfer_bytes, airgap::internal::kContinuousFineCutoffBytes - AIRGAP_MANIFEST_WIRE_BYTES)
         : max_transfer_bytes;
     const uint64_t raw_fb = static_cast<uint64_t>(AIRGAP_MANIFEST_WIRE_BYTES) + cap_xfer;
     const uint64_t min_fb = static_cast<uint64_t>(bsz) * 2ULL;
@@ -1106,6 +1109,18 @@ airgap_status_t airgap_receiver_reset(airgap_receiver_t *receiver) {
   std::memset(receiver->seen_packets_bits, 0, sizeof(receiver->seen_packets_bits));
   receiver->recent_hi_cursor = 0u;
   std::memset(receiver->recent_hi_pids, 0xFF, sizeof(receiver->recent_hi_pids));
+  receiver->has_last_diag_fseq = false;
+  receiver->has_last_good_k1 = false;
+  receiver->has_tracked_roi = false;
+  receiver->has_last_good_reg = false;
+  receiver->last_diag_fseq = 0u;
+  receiver->tracked_anc_count = 0u;
+  receiver->tracked_y0 = 0u;
+  receiver->tracked_y1 = 0u;
+  receiver->last_reg_w = 0u;
+  receiver->last_reg_h = 0u;
+  receiver->last_good_k1 = 0.0;
+  std::memset(&receiver->diag, 0, sizeof(receiver->diag));
   std::memset(receiver->mrc_ring, 0, receiver->mrc_ring_bytes);
   return AIRGAP_OK;
 }
@@ -1148,21 +1163,150 @@ airgap_status_t airgap_receiver_ingest_frame(
     return AIRGAP_COMPLETE;
   }
 
+  receiver->diag.frames_ingested++;
+  receiver->diag.corner_mask = 0u;
+  receiver->diag.lock_mode = AIRGAP_LOCK_NONE;
+  receiver->diag.reproj_rms_px = 0.0;
+  receiver->diag.hdr_band_mask = 0u;
+  receiver->diag.hdr_top_ok = 0u;
+  receiver->diag.hdr_mid_ok = 0u;
+  receiver->diag.hdr_bot_ok = 0u;
+  receiver->diag.hdr_phases_valid = 0u;
+  for (uint32_t lv = 0u; lv < 6u; ++lv) receiver->diag.level_decoded_frame[lv] = 0u;
+
+#if !defined(__wasm__)
+  const auto t_reg0 = std::chrono::steady_clock::now();
+#endif
   airgap::internal::convert_pixels_to_luma(
       pixels, pixfmt, width, height, stride_bytes, receiver->cam_luma_buf);
 
+  auto compute_outer_anchor_sig = [&](const airgap::internal::ScreenRegistration &sr, uint8_t out_sig[64]) noexcept -> bool {
+    if (sr.detected_preset != AIRGAP_PRESET_CONTINUOUS || (sr.corner_mask & 0xFu) != 0xFu) return false;
+    const bool is_c = (sr.detected_preset == AIRGAP_PRESET_CONTINUOUS);
+    const auto &gsp = airgap::internal::grid_spec(sr.detected_grid);
+    const double apx = static_cast<double>(is_c ? airgap::internal::kContinuousAnchorPx : gsp.anchor_px);
+    static constexpr double kRel[4] = {0.10, 0.37, 0.63, 0.90};
+    uint8_t vmin = 255u, vmax = 0u;
+    uint32_t idx = 0u;
+    for (uint32_t a = 0u; a < 4u; ++a) {
+      const double ax = static_cast<double>(is_c ? airgap::internal::kContinuousAnchorAx0[a] : gsp.anchor_ax0[a]);
+      const double ay = static_cast<double>(is_c ? airgap::internal::kContinuousAnchorAy0[a] : gsp.anchor_ay0[a]);
+      for (uint32_t ry = 0u; ry < 4u; ++ry) {
+        for (uint32_t rx = 0u; rx < 4u; ++rx) {
+          double u = 0.0, v = 0.0;
+          airgap::internal::map_display_to_camera(sr, ax + kRel[rx] * apx - 0.5, ay + kRel[ry] * apx - 0.5, &u, &v);
+          if (!(u >= 1.0 && v >= 1.0 &&
+                u <= static_cast<double>(width) - 2.0 &&
+                v <= static_cast<double>(height) - 2.0)) {
+            return false;
+          }
+          const int32_t x0 = static_cast<int32_t>(u);
+          const int32_t y0 = static_cast<int32_t>(v);
+          const int32_t fx = static_cast<int32_t>((u - static_cast<double>(x0)) * 256.0 + 0.5);
+          const int32_t fy = static_cast<int32_t>((v - static_cast<double>(y0)) * 256.0 + 0.5);
+          const uint8_t *r0 = receiver->cam_luma_buf + static_cast<size_t>(y0) * width + static_cast<size_t>(x0);
+          const uint8_t *r1 = r0 + width;
+          const int32_t val = ((256 - fy) * ((256 - fx) * r0[0] + fx * r0[1]) +
+                               fy         * ((256 - fx) * r1[0] + fx * r1[1]) + 32768) >> 16;
+          const uint8_t b = static_cast<uint8_t>(std::clamp(val, 0, 255));
+          vmin = std::min(vmin, b);
+          vmax = std::max(vmax, b);
+          out_sig[idx++] = b;
+        }
+      }
+    }
+    return (vmax >= vmin + 80u);
+  };
+
   airgap::internal::ScreenRegistration reg{};
-  const caracal_workspace_t cws{receiver->caracal_ws, receiver->caracal_ws_bytes};
-  const uint32_t fb_grid = receiver->fountain_initialized ? receiver->active_grid : receiver->cfg.grid;
-  if (!airgap::internal::register_camera_frame(
-          receiver->cfg, fb_grid, receiver->active_preset, receiver->active_backend,
-          receiver->cam_luma_buf, pixels, pixfmt, width, height, stride_bytes,
-          cws, receiver->det_scratch16, &reg)) {
-    stats.anchors_detected = reg.anchors_detected;
-    airgap::internal::update_receiver_recommender(receiver, false, 0.0, 0.0, false, 0.0, 0u, 0u);
-    stats.recommended_grid = receiver->recommended_grid;
-    if (out_stats != nullptr) *out_stats = stats;
-    return AIRGAP_NEED_MORE;
+  bool reused_static_reg = false;
+  if (receiver->has_last_good_reg &&
+      receiver->last_reg_w == width &&
+      receiver->last_reg_h == height &&
+      (receiver->diag.frames_ingested & 7ULL) != 0ULL) {
+    uint8_t cur_sig[64];
+    if (compute_outer_anchor_sig(receiver->last_good_reg, cur_sig)) {
+      uint32_t sum_diff = 0u, max_diff = 0u;
+      for (uint32_t i = 0u; i < 64u; ++i) {
+        const uint32_t d = (cur_sig[i] >= receiver->last_anchor_sig[i])
+            ? (cur_sig[i] - receiver->last_anchor_sig[i])
+            : (receiver->last_anchor_sig[i] - cur_sig[i]);
+        sum_diff += d;
+        max_diff = std::max(max_diff, d);
+      }
+      if (max_diff <= 4u && sum_diff <= 64u) {
+        reg = receiver->last_good_reg;
+        reused_static_reg = true;
+      }
+    }
+  }
+
+  if (!reused_static_reg) {
+    const caracal_workspace_t cws{receiver->caracal_ws, receiver->caracal_ws_bytes};
+    const uint32_t fb_grid = receiver->fountain_initialized ? receiver->active_grid : receiver->cfg.grid;
+    uint8_t *half_scratch = reinterpret_cast<uint8_t *>(receiver->scratch->cont_fine.l5_llr);
+    const size_t half_cap = sizeof(receiver->scratch->cont_fine.l5_llr);
+    const double prev_k1  = receiver->has_last_good_k1 ? receiver->last_good_k1 : 0.0;
+    const bool use_trk    = receiver->has_tracked_roi &&
+                            (receiver->tracked_anc_count == 6u || (receiver->diag.frames_ingested & 15ULL) != 0ULL);
+    const uint32_t trk_n  = use_trk ? receiver->tracked_anc_count : 0u;
+    if (!airgap::internal::register_camera_frame(
+            receiver->cfg, fb_grid, receiver->active_preset, receiver->active_backend,
+            receiver->cam_luma_buf, pixels, pixfmt, width, height, stride_bytes,
+            cws, receiver->det_scratch16, &reg, half_scratch, half_cap, prev_k1,
+            trk_n, receiver->tracked_y0, receiver->tracked_y1)) {
+#if !defined(__wasm__)
+      receiver->diag.caracal_us = static_cast<uint32_t>(
+          std::chrono::duration_cast<std::chrono::microseconds>(
+              std::chrono::steady_clock::now() - t_reg0).count());
+#endif
+      receiver->has_tracked_roi = false;
+      receiver->has_last_good_reg = false;
+      receiver->diag.corner_mask = reg.corner_mask;
+      stats.anchors_detected = reg.anchors_detected;
+      airgap::internal::update_receiver_recommender(receiver, false, 0.0, 0.0, false, 0.0, 0u, 0u);
+      stats.recommended_grid = receiver->recommended_grid;
+      if (out_stats != nullptr) *out_stats = stats;
+      return AIRGAP_NEED_MORE;
+    }
+    uint8_t fresh_sig[64];
+    if (!reg.border_fallback_used && compute_outer_anchor_sig(reg, fresh_sig)) {
+      receiver->last_good_reg = reg;
+      std::memcpy(receiver->last_anchor_sig, fresh_sig, 64u);
+      receiver->last_reg_w = width;
+      receiver->last_reg_h = height;
+      receiver->has_last_good_reg = true;
+    } else {
+      receiver->has_last_good_reg = false;
+    }
+  }
+#if !defined(__wasm__)
+  receiver->diag.caracal_us = static_cast<uint32_t>(
+      std::chrono::duration_cast<std::chrono::microseconds>(
+          std::chrono::steady_clock::now() - t_reg0).count());
+#endif
+  receiver->diag.corner_mask = reg.corner_mask;
+  receiver->diag.lock_mode = reg.lock_mode;
+  receiver->diag.reproj_rms_px = reg.reproj_rms_px;
+  if (reg.anchors_detected >= 2u) {
+    receiver->last_good_k1 = reg.radial_k1;
+    receiver->has_last_good_k1 = true;
+  }
+  if (reg.anchors_detected >= 4u) {
+    const double vmin_q = std::min({reg.screen_quad[1], reg.screen_quad[3], reg.screen_quad[5], reg.screen_quad[7]});
+    const double vmax_q = std::max({reg.screen_quad[1], reg.screen_quad[3], reg.screen_quad[5], reg.screen_quad[7]});
+    if (std::isfinite(vmin_q) && std::isfinite(vmax_q) && vmax_q > 0.0 && vmin_q < static_cast<double>(height)) {
+      const int32_t y0_i = std::max<int32_t>(0, static_cast<int32_t>(std::floor(vmin_q)) - 112);
+      const int32_t y1_i = std::min<int32_t>(static_cast<int32_t>(height), static_cast<int32_t>(std::ceil(vmax_q)) + 112);
+      if (y1_i > y0_i + 96) {
+        receiver->has_tracked_roi = true;
+        receiver->tracked_anc_count = reg.anchors_detected;
+        receiver->tracked_y0 = static_cast<uint32_t>(y0_i);
+        receiver->tracked_y1 = static_cast<uint32_t>(y1_i);
+      }
+    }
+  } else {
+    receiver->has_tracked_roi = false;
   }
 
   if (reg.epoch_from_anchor && receiver->has_latched_epoch) {
@@ -1604,6 +1748,16 @@ airgap_status_t airgap_receiver_ingest_frame(
   stats.estimated_ghost_beta = (snr_cnt > 0u) ? (beta_acc / static_cast<double>(snr_cnt)) : 0.0;
   stats.mean_pilot_snr_db = mean_snr_db;
 
+  receiver->diag.frames_locked++;
+  receiver->diag.active_resample_grid = 0u;
+  receiver->diag.tiles_total = sp.strip_count * airgap::internal::kDataCellsPerStrip;
+  receiver->diag.tiles_visible = receiver->diag.tiles_total;
+  receiver->diag.tiles_cropped = 0u;
+  receiver->diag.level_snr_db[0] = mean_snr_db;
+  receiver->diag.level_decoded_frame[0] = stats.strips_decoded_this_frame;
+  receiver->diag.level_decoded_total[0] += stats.strips_decoded_this_frame;
+  receiver->diag.level_rejected_total[0] += stats.strips_vtc_rejected;
+
   if (reg.epoch_from_anchor && receiver->fountain_initialized && !receiver->has_latched_epoch) {
     receiver->has_latched_epoch = true;
     receiver->latched_epoch = reg.detected_epoch;
@@ -1673,6 +1827,17 @@ airgap_status_t airgap_receiver_feedback(
   b.measured_px_per_cell = receiver->last_measured_px_per_cell;
   b.mean_pilot_snr_db = receiver->ema_pilot_snr_db;
   *out_beacon = b;
+  return AIRGAP_OK;
+}
+
+airgap_status_t airgap_receiver_diagnostics(
+    const airgap_receiver_t *receiver,
+    airgap_receiver_diagnostics_t *out_diag) {
+  if (receiver == nullptr || out_diag == nullptr ||
+      receiver->magic != airgap::internal::kReceiverMagic) {
+    return AIRGAP_ERR_INVALID_ARG;
+  }
+  *out_diag = receiver->diag;
   return AIRGAP_OK;
 }
 

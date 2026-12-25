@@ -139,6 +139,10 @@ public:
     return airgap_receiver_feedback(handle_, &out);
   }
 
+  [[nodiscard]] airgap_status_t diagnostics(airgap_receiver_diagnostics_t &out) const noexcept {
+    return airgap_receiver_diagnostics(handle_, &out);
+  }
+
   [[nodiscard]] airgap_receiver_t *raw() noexcept { return handle_; }
   [[nodiscard]] const airgap_receiver_t *raw() const noexcept { return handle_; }
 

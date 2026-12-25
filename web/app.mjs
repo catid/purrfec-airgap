@@ -13,6 +13,7 @@ import {
   AirgapBackend,
   AirgapPixelFormat,
   AirgapStatus,
+  AirgapLockMode,
   loadAirgapWasm,
 } from "../bindings/wasm/airgap.mjs";
 
@@ -26,7 +27,10 @@ const GRID_NAMES = {
 };
 
 const MAX_CAMERA_AXIS = 1920;
+const FAST_MOBILE_AXIS = 1280;
 const MAX_TRANSFER_BYTES = 33554432;
+const LOCK_MODE_NAMES = ["None", "1-Anchor Close-Up", "2-Anchor Partial", "Multi-Anchor Lock", "4-Edge Border"];
+const ANCHOR_LABELS = ["TL", "TR", "BR", "BL", "CL", "CR"];
 
 // Minimal valid WASM SIMD128 probe (v128.const 0; drop)
 const WASM_SIMD128_PROBE = new Uint8Array([
@@ -64,6 +68,11 @@ let rxRunning = false;
 let rxCamGen = 0;
 let rxLastFrameMs = 0;
 let rxEmaFps = 0;
+let rxEmaGrabMs = 0;
+let rxEmaWasmMs = 0;
+let rxZeroLockStreak = 0;
+let rxUseFullAxis = false;
+let lastDiagSnapshot = null;
 let rxBeaconVisible = false;
 let rxBeaconImg = null;
 let rxBeaconView = null;
@@ -315,13 +324,64 @@ function updateReceiverHud(st, frameW, frameH) {
     ? Math.min(1000, Math.round((1000 * st.uniqueBlocksCollected) / st.blocksNeeded))
     : 0;
   el("rxProgress").value = permille;
-  el("rxGeom").textContent = `${st.anchorsDetected} / 4 · ${st.saddlesTracked} saddles`;
+  const diag = receiver ? receiver.diagnostics() : null;
+  const maxAnc = st.detectedPreset === AirgapPreset.CONTINUOUS ? 6 : 4;
+  const lockTag = diag ? (LOCK_MODE_NAMES[diag.lockMode] || "Locked") : "";
+  el("rxGeom").textContent = st.detectedPreset === AirgapPreset.CONTINUOUS
+    ? `${st.anchorsDetected} / ${maxAnc} · ${lockTag}`
+    : `${st.anchorsDetected} / ${maxAnc} · ${st.saddlesTracked} saddles`;
   el("rxPresetK1").textContent = st.detectedPreset === AirgapPreset.CONTINUOUS
-    ? `64×64 DPW-Tree · Continuous (k1=${st.estimatedRadialK1.toFixed(2)})`
+    ? `${diag?.activeResampleGrid || 64}×${diag?.activeResampleGrid || 64} DPW-Tree · Continuous (k1=${st.estimatedRadialK1.toFixed(2)})`
     : `${GRID_NAMES[st.detectedGrid] || "?"} · ${PRESET_NAMES[st.detectedPreset] || "?"} (k1=${st.estimatedRadialK1.toFixed(2)})`;
-  el("rxScaleHud").textContent = (st.anchorsDetected >= 3 || st.measuredPxPerCell > 4.0)
-    ? `${st.measuredPxPerCell.toFixed(1)} px/tile → ${GRID_NAMES[st.recommendedGrid] || "?"}`
+  el("rxScaleHud").textContent = (st.anchorsDetected >= 1 || st.measuredPxPerCell > 4.0)
+    ? `${st.measuredPxPerCell.toFixed(1)} px/tile · ${diag && diag.tilesCropped > 0 ? `Partial (${diag.tilesVisible}/${diag.tilesTotal})` : "Full View"}`
     : "Searching…";
+
+  if (diag) {
+    const ancStr = ANCHOR_LABELS.slice(0, maxAnc)
+      .map((nm, idx) => `${nm}${(diag.cornerMask & (1 << idx)) ? "✓" : "✗"}`)
+      .join(" ");
+    el("diagAnchors").textContent =
+      `${ancStr} · ${LOCK_MODE_NAMES[diag.lockMode] || "None"} · rms ${diag.reprojRmsPx.toFixed(2)}px · ` +
+      `vis ${diag.tilesVisible} / crop ${diag.tilesCropped} / glare ${diag.tilesGlared}`;
+
+    const fseqParts = [];
+    if (diag.hdrPhasesValid & 1) fseqParts.push(`p0=${diag.hdrPhase0Fseq}`);
+    if (diag.hdrPhasesValid & 2) fseqParts.push(`p1=${diag.hdrPhase1Fseq}`);
+    const fseqStr = fseqParts.length ? fseqParts.join(",") : "—";
+    const deltaStr = diag.fseqDelta >= 0 ? `+${diag.fseqDelta}` : `${diag.fseqDelta}`;
+    const gridStr = diag.activeResampleGrid ? `${diag.activeResampleGrid}×${diag.activeResampleGrid}` : "8×8";
+    el("diagHeaders").textContent =
+      `Top${diag.hdrTopOk ? "✓" : "✗"} Mid${diag.hdrMidOk ? "✓" : "✗"} Bot${diag.hdrBotOk ? "✓" : "✗"} · ` +
+      `fseq ${fseqStr} (Δ${deltaStr}) · grid ${gridStr} · grab ${rxEmaGrabMs.toFixed(1)}ms / wasm ${rxEmaWasmMs.toFixed(1)}ms`;
+
+    const dnWarn = diag.stairMaxDn >= 252 ? " [CLIP!]" : (diag.stairMaxDn > 0 && diag.stairMaxDn - diag.stairMinDn < 80 ? " [LOW-CTR]" : "");
+    const bStr = diag.bandSnrDb.map((v) => v > 0.05 ? v.toFixed(1) : "—").join(" / ");
+    el("diagBands").textContent =
+      `DN ${diag.stairMinDn.toFixed(0)}..${diag.stairMaxDn.toFixed(0)}${dnWarn} · glare ${diag.glarePct.toFixed(1)}% · ` +
+      `Bands(T→B): ${bStr} dB`;
+
+    for (let lv = 0; lv < 6; lv++) {
+      el(`dSnr${lv}`).textContent = diag.levelSnrDb[lv] > 0.05 ? diag.levelSnrDb[lv].toFixed(1) : "—";
+      el(`dDec${lv}`).textContent = `${diag.levelDecodedFrame[lv]}/${diag.levelDecodedTotal[lv]}`;
+      el(`dRej${lv}`).textContent = String(diag.levelRejectedTotal[lv]);
+    }
+
+    lastDiagSnapshot = {
+      ts: new Date().toISOString(),
+      ua: navigator.userAgent,
+      cam: { frameW, frameH, fps: Number(rxEmaFps.toFixed(1)), grabMs: Number(rxEmaGrabMs.toFixed(2)), wasmMs: Number(rxEmaWasmMs.toFixed(2)) },
+      progress: { uniqueBlocks: st.uniqueBlocksCollected, blocksNeeded: st.blocksNeeded, complete: st.transferComplete },
+      channel: {
+        pxPerTile: Number(st.measuredPxPerCell.toFixed(2)),
+        meanSnrDb: Number(st.meanPilotSnrDb.toFixed(2)),
+        blendAlpha: Number(st.estimatedBlendAlpha.toFixed(3)),
+        ghostBeta: Number(st.estimatedGhostBeta.toFixed(3)),
+        radialK1: Number(st.estimatedRadialK1.toFixed(3)),
+      },
+      diag,
+    };
+  }
   el("rxStripsHud").textContent =
     `${st.stripsDecodedThisFrame} dec / ${st.stripsMrcCombinedThisFrame} mrc / ${st.stripsDfgcApplied} dfgc`;
   el("rxChannelHud").textContent =
@@ -336,7 +396,7 @@ function updateReceiverHud(st, frameW, frameH) {
   }
   const octx = ov.getContext("2d");
   octx.clearRect(0, 0, frameW, frameH);
-  if (st.anchorsDetected >= 3 || st.measuredPxPerCell > 4.0) {
+  if (st.anchorsDetected >= 1 || st.measuredPxPerCell > 4.0) {
     octx.strokeStyle = st.status === AirgapStatus.COMPLETE ? "#22c55e" : "#38bdf8";
     octx.lineWidth = 4;
     octx.beginPath();
@@ -372,11 +432,12 @@ function rxCameraLoop(nowMs) {
     if (video.readyState >= 2 && video.videoWidth > 0 && video.videoHeight > 0) {
       const vw = video.videoWidth;
       const vh = video.videoHeight;
-      const scale = Math.min(1, MAX_CAMERA_AXIS / Math.max(vw, vh));
+      const targetAxis = rxUseFullAxis ? MAX_CAMERA_AXIS : FAST_MOBILE_AXIS;
+      const scale = Math.min(1, targetAxis / Math.max(vw, vh));
       const cw = Math.max(160, Math.round(vw * scale));
       const ch = Math.max(120, Math.round(vh * scale));
       if (!receiver || cw > rxCapW || ch > rxCapH) {
-        ensureReceiver(cw, ch);
+        ensureReceiver(MAX_CAMERA_AXIS, MAX_CAMERA_AXIS);
       }
 
       const cnv = el("rxCanvas");
@@ -384,11 +445,33 @@ function rxCameraLoop(nowMs) {
         cnv.width = cw;
         cnv.height = ch;
       }
+      const tGrab0 = performance.now();
       const ctx = cnv.getContext("2d", { willReadFrequently: true });
       ctx.drawImage(video, 0, 0, cw, ch);
       const img = ctx.getImageData(0, 0, cw, ch);
+      const tGrab1 = performance.now();
       const u8 = new Uint8Array(img.data.buffer, img.data.byteOffset, img.data.byteLength);
       const st = receiver.ingestFrame(u8, cw, ch, AirgapPixelFormat.RGBA8);
+      const tWasm1 = performance.now();
+
+      const grabMs = tGrab1 - tGrab0;
+      const wasmMs = tWasm1 - tGrab1;
+      rxEmaGrabMs = rxEmaGrabMs > 0 ? (0.80 * rxEmaGrabMs + 0.20 * grabMs) : grabMs;
+      rxEmaWasmMs = rxEmaWasmMs > 0 ? (0.80 * rxEmaWasmMs + 0.20 * wasmMs) : wasmMs;
+
+      // Auto-step to full 1920 axis only when searching for a tiny across-the-room screen (< 17 px/tile);
+      // stay at fast 1280 axis for close/medium mobile scans (2.25x faster iOS GPU getImageData + 45-60 fps!).
+      if (st.anchorsDetected === 0 && st.measuredPxPerCell <= 0) {
+        rxZeroLockStreak += 1;
+        if (rxZeroLockStreak >= 18) rxUseFullAxis = true;
+      } else {
+        rxZeroLockStreak = 0;
+        if (!rxUseFullAxis && st.measuredPxPerCell > 0 && st.measuredPxPerCell < 17.0) {
+          rxUseFullAxis = true;
+        } else if (rxUseFullAxis && st.measuredPxPerCell >= 30.0) {
+          rxUseFullAxis = false;
+        }
+      }
 
       const tNow = typeof nowMs === "number" ? nowMs : performance.now();
       if (rxLastFrameMs > 0 && tNow > rxLastFrameMs) {
@@ -578,9 +661,37 @@ el("rxBeaconToggleBtn").addEventListener("click", () => {
 
 el("rxResetBtn").addEventListener("click", () => {
   receiver?.reset();
+  rxZeroLockStreak = 0;
+  rxUseFullAxis = false;
   el("rxDownloadBox").classList.add("hidden");
   el("rxProgress").value = 0;
   refreshRxBeaconCanvas();
+});
+
+el("copyDiagBtn").addEventListener("click", async (ev) => {
+  ev.preventDefault();
+  ev.stopPropagation();
+  const text = lastDiagSnapshot
+    ? JSON.stringify(lastDiagSnapshot, null, 2)
+    : JSON.stringify({ status: "no_frames_yet", ts: new Date().toISOString() }, null, 2);
+  const btn = el("copyDiagBtn");
+  const fb = el("diagCopyFallback");
+  try {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+      await navigator.clipboard.writeText(text);
+      btn.textContent = "Copied!";
+      fb.classList.add("hidden");
+    } else {
+      throw new Error("Clipboard API unavailable");
+    }
+  } catch {
+    fb.value = text;
+    fb.classList.remove("hidden");
+    fb.focus();
+    fb.select();
+    btn.textContent = "Shown Below";
+  }
+  setTimeout(() => { btn.textContent = "Copy Diagnostics"; }, 1800);
 });
 
 el("loopbackBtn").addEventListener("click", () => {

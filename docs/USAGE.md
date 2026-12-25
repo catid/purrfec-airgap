@@ -1,6 +1,6 @@
-# `purrfec-airgap` Integration & API Guide (`AIRGAP_1.0` `v2.0.0`)
+# `purrfec-airgap` Integration & API Guide (`AIRGAP_1.0` `v2.1.0`)
 
-`purrfec-airgap` exposes a unified, zero-allocation `28`-symbol C99 ABI ([airgap.h](../include/airgap/airgap.h)), a header-only C++20 `std::span` / `Result<T>` wrapper ([airgap.hpp](../include/airgap/airgap.hpp)), a freestanding zero-import WebAssembly ESM package ([airgap.mjs](../bindings/wasm/airgap.mjs)), an offline browser Send/Receive UI ([web/index.html](../web/index.html)), and a command-line tool ([airgap_cli.cpp](../tools/airgap_cli.cpp)).
+`purrfec-airgap` exposes a unified, zero-allocation `29`-symbol C99 ABI ([airgap.h](../include/airgap/airgap.h)), a header-only C++20 `std::span` / `Result<T>` wrapper ([airgap.hpp](../include/airgap/airgap.hpp)), a freestanding zero-import WebAssembly ESM package ([airgap.mjs](../bindings/wasm/airgap.mjs)), an offline browser Send/Receive UI ([web/index.html](../web/index.html)), and a command-line tool ([airgap_cli.cpp](../tools/airgap_cli.cpp)).
 
 Every encoder and decoder instance operates strictly inside a single caller-allocated, 64-byte-aligned workspace buffer (`0` hot-path `malloc`/`free`, `0` exceptions, `0` RTTI, `0 B` `.bss`, `<= 12,288 B` stack frames), preserving `100%` binary and struct-layout compatibility with `AIRGAP_1.0`.
 
@@ -31,8 +31,8 @@ target_link_libraries(my_app PRIVATE airgap::airgap)
 
 `AIRGAP_PRESET_CONTINUOUS` is the recommended one-way preset whenever working distance, camera resolution, lens focus, display gamma, or LCD panel speed are unknown in advance:
 
-- **Six Simultaneous Spatial Octaves (`64 px` down to `2 px`):** Partitions the `1664 x 960` canvas into `296` active `64 x 64` super-cells (`256` payload + `40` dedicated pilot super-cells, `0.00 dB` pilot amplitude tax on data super-cells), four `180 x 180` `CARACAL_FAR` corner anchors + bright outer acquisition plateaus (for subpixel 4-edge trapezoid fallback at `8x..16x` distance), dual-band (`Top` + `Bottom`) Klein-parity `M17` Golay headers, a `5`-knot static gray staircase (`m = {0.00, 0.25, 0.50, 0.75, 1.00}`), and a `2`-patch temporal step pilot (`0->1->1->0` and `1->0->0->1`).
-- **Automatic Fountain Block Sizing:** Streams below `512 KiB` (`524,224 B` payload + `64 B` `"AGP1"` manifest = `524,288 B`) use `112 B` fine fountain blocks (`1` block per `L0..L3` `LDPC` unit, `14` blocks per `L4` `TPC` unit, `31` blocks per `L5` `RS1B` unit) so even a single coarse octave completes small payloads at `8x..16x` range; larger transfers automatically switch to `496 B` blocks and signal that choice in both the Bottom-Left `CARACAL_FAR` anchor (`IDs 256..319`) and the dual-band `M17` Golay continuous header.
+- **Six Simultaneous Spatial Octaves (`64 px` down to `2 px`) & Point-Anywhere Partial-View Lock:** Partitions the `1664 x 960` canvas into `282` active `64 x 64` super-cells (`256` payload + `26` row-distributed pilot super-cells, `2` per row across all `13` rows, `0.00 dB` pilot amplitude tax on data super-cells), six `CARACAL_FAR` anchors (`4` outer `180 x 180` corners + `2` interior `128 x 128` center-left/center-right anchors) + bright outer acquisition plateaus (for subpixel 4-edge trapezoid fallback at `8x..16x` distance), six redundant Klein-parity `M17` Golay header bands (`FullTop`, `AuxTopL`, `AuxTopR`, `Mid`, `BotL`, `BotR`), dual `5`-knot static gray staircases (`Top` + `Mid`, `m = {0.00, 0.25, 0.50, 0.75, 1.00}`), and dual `2`-patch temporal step pilots (`0->1->1->0` and `1->0->0->1`). Cameras lock and decode from `1..6` visible anchors (including `0/4` outer corners) and stitch `60 FPS` vertical CMOS rolling-shutter mid-screen tears across consecutive frames using spatially localized micro-chunks (`8`-tile `L5`, `16`-tile `L3`, `32`-tile `L4`).
+- **Automatic Fountain Block Sizing (`<= 4 MiB` Fine Blocks):** Streams up to `4 MiB` (`4,194,240 B` payload + `64 B` `"AGP1"` manifest = `4,194,304 B`) use `112 B` fine fountain blocks (`1` block per `L0..L3` `LDPC` unit, `14` blocks per `L4` `TPC` unit, `15` blocks per `L5` `8 x RS(255,223)` micro-unit) so partial crops and across-the-room coarse octaves accumulate localized progress immediately; transfers above `4 MiB` automatically switch to `496 B` blocks and signal that choice identically in the Bottom-Left (`IDs 256..319`) and Center-Right (`IDs 320..383`) `CARACAL_FAR` anchors as well as all six `M17` Golay header bands.
 - **Optional Ultra-Far Envelope Flag (`AIRGAP_FLAG_CONTINUOUS_FAR = 4`):** Switches the coarse `L0..L3` split from the default unified additive schedule (`wc = {0.310, 0.150, 0.110, 0.090}`, `3.16 MB/s @ 60 Hz`) to the constant-tube `gamma_c = 0.72` concave profile for dedicated across-the-auditorium links.
 
 ### Discrete Multi-Resolution Cell Grids (`Safe`, `Balanced`, `Turbo`)
@@ -48,7 +48,7 @@ All four `v1.1` discrete cell grids carry **exact `2,048` data cells + `72` Gola
 
 | Preset Constant | Refreshes `K` | Color Space | Inner `Bobcat` Soft FEC | Unit / Strip Payload | Frame Payload @ `60 Hz` |
 | :--- | :-: | :---: | :--- | ---: | ---: |
-| `AIRGAP_PRESET_CONTINUOUS` (`4`) | `2` | Monochrome `Y` (`64x64` `DPW-Tree`) | `LDPC 1/2` + `TPC 128x128` + `Soft RS(255,223)` | `112 B` (`< 512 KiB`) / `496 B` | `52,710 B` avg (`3.16 MB/s`) |
+| `AIRGAP_PRESET_CONTINUOUS` (`4`) | `2` | Monochrome `Y` (`64x64` `DPW-Tree`) | `LDPC 1/2` + `TPC 128x128` + `Soft RS(255,223)` | `112 B` (`<= 4 MiB`) / `496 B` | `52,710 B` avg (`3.16 MB/s`) |
 | `AIRGAP_PRESET_SAFE` (`0`) | `3` | Monochrome `Y` (`8x8` Walsh) | `BOBCAT_LDPC_C2_1024_2048` (`4` words, rate `1/2`) | `496 B` | `3,968 B` (`Dense`) / `992 B` (`Wide`) |
 | `AIRGAP_PRESET_BALANCED` (`1`) | `2` | `YCoCg-R` (`8x8` Walsh) | `BOBCAT_TPC_128X128_CRC32C` (`1` block, rate `0.78`) | `1,576 B` | `12,608 B` (`Dense`) |
 | `AIRGAP_PRESET_TURBO` (`2`) | `2` | `YCoCg-R` (`8x8` Walsh) | `BOBCAT_CODEC_RS1B` `(255, 223)` `BOBCAT_RS_GMD_CHASE` | `3,552 B` | `28,416 B` (`Dense`) |
@@ -98,6 +98,18 @@ int render_continuous_stream(const uint8_t *file_data, size_t file_len, uint8_t 
 ```
 
 Any receiver initialized with `airgap_config_init(&rx_cfg)` (`AIRGAP_GRID_AUTO`) automatically recognizes `AIRGAP_PRESET_CONTINUOUS` as well as all four discrete `Safe`/`Balanced`/`Turbo` cell grids with zero manual mode configuration.
+
+### Live Field Diagnostics (`airgap_receiver_diagnostics`)
+
+Call `airgap_receiver_diagnostics(receiver, &diag)` (`256 B`, zero allocations) after any `airgap_receiver_ingest_frame` call to inspect the 6-bit anchor mask (`TL/TR/BR/BL/CL/CR`), `airgap_lock_mode_t` (`AIRGAP_LOCK_1_ANCHOR`, `AIRGAP_LOCK_2_ANCHOR`, `AIRGAP_LOCK_MULTI_ANC`, `AIRGAP_LOCK_BORDER`), homography reprojection RMSE, visible/cropped/glared tile counts, `Top/Mid/Bot` Golay header health and `(p0, p1, delta)` frame sequences, active rank-adaptive resample grid (`64`, `32`, `16`, or `8`), staircase DN range, 4 vertical row-band SNRs (exposing rolling-shutter tears), and per-octave `L0..L5` SNR / decoded / rejected counters:
+
+```c
+airgap_receiver_diagnostics_t diag;
+if (airgap_receiver_diagnostics(receiver, &diag) == AIRGAP_OK) {
+  /* Inspect diag.corner_mask (0x00..0x3F), diag.lock_mode, diag.tiles_visible,
+     diag.active_resample_grid, diag.band_snr_db[0..3], diag.level_decoded_total[0..5] */
+}
+```
 
 ### Optional Two-Laptop Optical Return Beacon Handshake
 
@@ -166,7 +178,7 @@ const frameRgba = sender.renderFrame(0, null, AirgapPixelFormat.RGBA8);
 sender.destroy();
 ```
 
-To run the offline browser Send/Receive UI locally (defaulting to `Continuous (60 Hz DPW-Tree)` with built-in in-browser WASM loopback verification), serve the repository root over any local static HTTP server and open `http://localhost:8080/web/`.
+To run the offline browser Send/Receive UI locally (defaulting to `Continuous (60 Hz DPW-Tree)` with `20 / 30 / 60 FPS` mobile camera capture pacing, dynamic `1280 / 1920` scale-aware camera resolution, Live Field Diagnostics, 1-tap `Copy Diagnostics` JSON telemetry export, and built-in in-browser WASM loopback verification), serve the repository root over any local static HTTP server and open `http://localhost:8080/web/`. In JavaScript, call `receiver.diagnostics()` at any time to read the structured zero-allocation diagnostics snapshot.
 
 ---
 

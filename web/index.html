@@ -8,7 +8,7 @@
 </head>
 <body>
   <header>
-    <h1>purrfec-airgap <span class="subtitle">v2.0.0 Continuous DPW-Tree &amp; Duplex Optical Bridge</span></h1>
+    <h1>purrfec-airgap <span class="subtitle">v2.1.0 Any-Crop &amp; 60 Hz Rolling-Shutter &amp; Duplex Optical Bridge</span></h1>
     <div>
       <span id="wasmBadge" class="badge">Loading Freestanding WASM…</span>
     </div>
@@ -41,6 +41,7 @@
           <option value="4">Dense 208×120 (8 px · Max Goodput)</option>
         </select>
         <select id="fpsSelect" aria-label="Target refresh rate">
+          <option value="20">20 FPS</option>
           <option value="30">30 FPS</option>
           <option value="60" selected>60 FPS</option>
           <option value="120">120 FPS</option>
@@ -106,6 +107,39 @@
         <div id="rxVerifiedLabel">SHA-256 Verified Payload Ready</div>
         <a id="rxDownloadLink" href="#" download="recovered.bin">Download Verified File</a>
       </div>
+
+      <details id="rxDiagDetails" class="diag-panel" open>
+        <summary class="diag-summary">
+          <span>Live Field Diagnostics (6-Anchor Partial Lock · Rolling-Shutter · Octaves)</span>
+          <button id="copyDiagBtn" type="button" class="diag-copy-btn">Copy Diagnostics</button>
+        </summary>
+        <div class="diag-rows">
+          <div class="diag-line"><span class="dk">Anchors &amp; Tiles</span><span id="diagAnchors" class="dv">Waiting for camera…</span></div>
+          <div class="diag-line"><span class="dk">Headers &amp; Timing</span><span id="diagHeaders" class="dv">—</span></div>
+          <div class="diag-line"><span class="dk">Exposure &amp; Row Bands</span><span id="diagBands" class="dv">—</span></div>
+        </div>
+        <div class="diag-table-wrap">
+          <table class="diag-table" aria-label="Per-octave DPW-Tree telemetry">
+            <thead>
+              <tr>
+                <th>Octave</th>
+                <th>L0 (32px)</th>
+                <th>L1 (16px)</th>
+                <th>L2 (8px)</th>
+                <th>L3 (4px)</th>
+                <th>L4 (2px)</th>
+                <th>L5 (1px)</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr><th>SNR (dB)</th><td id="dSnr0">—</td><td id="dSnr1">—</td><td id="dSnr2">—</td><td id="dSnr3">—</td><td id="dSnr4">—</td><td id="dSnr5">—</td></tr>
+              <tr><th>Dec (frm/tot)</th><td id="dDec0">0/0</td><td id="dDec1">0/0</td><td id="dDec2">0/0</td><td id="dDec3">0/0</td><td id="dDec4">0/0</td><td id="dDec5">0/0</td></tr>
+              <tr><th>VTC/CRC Rej</th><td id="dRej0">0</td><td id="dRej1">0</td><td id="dRej2">0</td><td id="dRej3">0</td><td id="dRej4">0</td><td id="dRej5">0</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <textarea id="diagCopyFallback" class="diag-fallback hidden" rows="4" readonly aria-label="Diagnostics snapshot"></textarea>
+      </details>
     </section>
   </main>
 

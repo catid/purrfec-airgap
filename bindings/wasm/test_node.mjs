@@ -67,7 +67,7 @@ function verifyHeaderExportsDtsParity() {
     .filter(Boolean)
     .map((s) => s.replace(/^_/, ""))
     .sort();
-  ensure(hdrSyms.length === 28, `Expected 28 header symbols, got ${hdrSyms.length}`);
+  ensure(hdrSyms.length === 29, `Expected 29 header symbols, got ${hdrSyms.length}`);
   ensure(JSON.stringify(hdrSyms) === JSON.stringify(expSyms), "Header vs airgap.exports symbol mismatch");
 
   for (const sym of hdrSyms) {
@@ -321,6 +321,12 @@ async function main() {
       }
 
       ensure(doneSimd && doneScal, `CONTINUOUS(straddle=${straddle}) failed to complete`);
+      const dSimd = rxSimd.diagnostics();
+      const dScal = rxScal.diagnostics();
+      ensure(dSimd.framesLocked > 0 && dSimd.cornerMask === 0x3f && dSimd.activeResampleGrid === 64,
+             `Unexpected diagnostics on Continuous loopback: ${JSON.stringify(dSimd)}`);
+      ensure(JSON.stringify(dSimd.levelDecodedTotal) === JSON.stringify(dScal.levelDecodedTotal),
+             "Continuous diagnostics SIMD128 != Scalar");
       ensure(Buffer.compare(rxSimd.copyPayload(), payload) === 0, `CONTINUOUS(s=${straddle}) SIMD128 payload mismatch`);
       ensure(Buffer.compare(rxScal.copyPayload(), payload) === 0, `CONTINUOUS(s=${straddle}) Scalar payload mismatch`);
       console.log(`  WASM E2E Continuous DPW-Tree straddle=${straddle} (${bytes} B): SIMD128 == Scalar BIT-EXACT PASS`);
