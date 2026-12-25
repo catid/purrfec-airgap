@@ -6,6 +6,8 @@ Standard animated QR codes and color-tile streams treat a camera frame like a cl
 
 `purrfec-airgap` `v2.2.0` turns those physical failures into orthogonal algebra. Its flagship **`AIRGAP_PRESET_CONTINUOUS`** (`60 Hz` **`4,095`-DoF Dyadic Parity-Walsh Tree**, `DPW-Tree`) embeds six nested spatial octaves inside `278` active `64 x 64` super-cells (`256` payload + `22` 2D-distributed pilot super-cells) framed by `10` multi-scale `CARACAL_FAR` anchors (`4` outer `180x180`, `2` mid `128x128`, and `4` close-up `64x64` micro-anchors), delivering **`3.16 MB/s @ 60 Hz`** (`256 KiB` in **`5` frames**) while degrading gracefully with **zero distance cliff** across a **`16:1` (`0.125x` to `3.6x+`)** camera scale and close-up zoom range — decoding cleanly across **2D portrait/landscape CMOS rolling-shutter tears**, **native-resolution locked display ROI crops**, and **any partial screen crop** (even dead-center or close-up with `0` outer corners and `0` Golay bars in view) — while retaining `100%` compatibility with the `29`-symbol `AIRGAP_1.0` C99 ABI, all four discrete cell grids (`69x40` to `208x120`), and the two-laptop optical return beacon.
 
+![purrfec-airgap 16:1 distance-vs-goodput graceful fade across 6 nested DPW-Tree octaves compared to fixed-grid animated barcodes](docs/charts/airgap_graceful_fade.png)
+
 ---
 
 ## Why It Works
@@ -24,8 +26,8 @@ Standard animated QR codes and color-tile streams treat a camera frame like a cl
   +-----------------------------------------------------------------------------------+
 ```
 
-2. **Zero Exposure-Blend Cancellation, Native `60 FPS` Rolling-Shutter Stitching & Point-Anywhere Partial-View Lock:**
-   Even refreshes modulate horizontal-odd Klein-parity modes (`V_{1,0}`) and Odd refreshes modulate vertical-odd modes (`V_{0,1}`), backed by six redundant Klein-parity `M17` Golay header bands (`FullTop`, `AuxTopL`, `AuxTopR`, `Mid`, `BotL`, `BotR`) and six `CARACAL_FAR` anchors (`4` outer `180 x 180` corners + `2` interior `128 x 128` center anchors). Whether a `30 fps` shutter blends `(2t, 2t+1)` or straddles `(2t+1, 2t+2)`, a `60 fps` vertical smartphone CMOS sensor tears mid-screen across consecutive refreshes, or a hand-held camera crops off `0..4` outer corners, spatially localized micro-chunks (`8`-tile `L5`, `16`-tile `L3`, `32`-tile `L4`, `112 B` fountain blocks up to `4 MiB`) and rank-adaptive `64 / 32 / 16 / 8` resampling stitch every visible patch seamlessly (`Lean 4` Theorems `05`, `08`, `09`).
+2. **Zero Exposure-Blend Cancellation, 2D Rolling-Shutter Stitching & Close-Up Partial-View Lock:**
+   Even refreshes modulate horizontal-odd Klein-parity modes (`V_{1,0}`) and Odd refreshes modulate vertical-odd modes (`V_{0,1}`), backed by six redundant Klein-parity `M17` Golay header bands (`FullTop`, `AuxTopL`, `AuxTopR`, `Mid`, `BotL`, `BotR`) and ten multi-scale `CARACAL_FAR` anchors (`4` outer `180 x 180` corners, `2` mid `128 x 128` center anchors, and `4` close-up `64 x 64` micro-anchors). Whether a `30 fps` shutter blends `(2t, 2t+1)` or straddles `(2t+1, 2t+2)`, a portrait or landscape CMOS sensor tears across consecutive refreshes, or a hand-held camera zooms in so `0` outer corners and `0` Golay header bars remain in view, 2D pilot `fseq` auto-sync, spatially localized micro-chunks (`8`-tile `L5`, `16`-tile `L3`, 2D-staggered `L4`, `112 B` fountain blocks up to `4 MiB`), and rank-adaptive `64 / 32 / 16 / 8` resampling stitch every visible patch seamlessly (`Lean 4` Theorems `05`, `08`, `09`).
 3. **Zero-Parameter `5`-Knot PWL Radiometric Inversion & Asymmetric VA-LCD Smear DFE:**
    Five static bezel patches (`m = {0.00, 0.25, 0.50, 0.75, 1.00}`) calibrate a monotone `5`-knot piecewise-linear (`PWL-5`) inverse tone LUT on every frame before spatial resampling, handling arbitrary display/ISP gamma curves (`2.6` vs `1.8`) and ambient veil (`Lean 4` Theorem `11`). Next to the staircase, a `2`-patch temporal step pilot (`0->1->1->0` and `1->0->0->1`) measures separate liquid-crystal rise and fall time constants `(tau_r, tau_f)` live, driving `1`-tap temporal DFE on fast IPS panels and a `2`-slope piecewise-linear RC inverse on asymmetric `VA-LCD (4 ms, 18 ms)` panels.
 4. **Four Auto-Detected Discrete Multi-Resolution Grids & Optional Two-Laptop Return Beacon:**
@@ -119,7 +121,7 @@ airgap_receiver_diagnostics(rx, &diag); /* Zero-alloc 256 B anchor/crop/band/oct
 
 ### Freestanding Zero-Import WebAssembly & Offline Browser App
 
-`scripts/build_wasm.sh` compiles freestanding `purrfec_airgap_simd128.wasm` and `purrfec_airgap_scalar.wasm` (`0` WASI/host imports, `SIMD128 == Scalar` bit-exact parity across all presets including `Continuous`) for Node.js and the offline browser Send/Receive UI in [`web/index.html`](web/index.html) (featuring `20 / 30 / 60 FPS` mobile camera pacing, Live Field Diagnostics, and 1-tap `Copy Diagnostics` JSON export):
+`scripts/build_wasm.sh` compiles freestanding `purrfec_airgap_simd128.wasm` and `purrfec_airgap_scalar.wasm` (`0` WASI/host imports, `SIMD128 == Scalar` bit-exact parity across all presets including `Continuous`) for Node.js and the offline browser Send/Receive UI in [`web/index.html`](web/index.html) (featuring `20 / 30 / 60 / 120 FPS` mobile camera pacing, native-res locked-ROI cropping, Live Field Diagnostics, and 1-tap `Copy Diagnostics` JSON export):
 
 ```bash
 bash scripts/build_wasm.sh build/wasm

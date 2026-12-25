@@ -1,4 +1,4 @@
-# `purrfec-airgap` Benchmarks & Optical Channel Torture Results (`v2.0.0`)
+# `purrfec-airgap` Benchmarks & Optical Channel Torture Results (`v2.2.0`)
 
 All numbers below are verified single-thread (`1T`) measurements from [`tools/airgap_cli.cpp`](../tools/airgap_cli.cpp) (`airgap_cli bench`), [`tests/airgap_channel_sim.cpp`](../tests/airgap_channel_sim.cpp), and [`tests/audit_airgap.py`](../tests/audit_airgap.py) with **`0` hot-path heap allocations** (`-Wl,--wrap=malloc`), **`0 B` `.bss` mutable globals**, and **`-fno-exceptions -fno-rtti -fno-lto`**.
 
@@ -6,11 +6,11 @@ All numbers below are verified single-thread (`1T`) measurements from [`tools/ai
 
 ## 1. Flagship `60 Hz` `DPW-Tree` & Multi-Resolution Cell Grids (`1664 x 960` Canvas)
 
-`v2.0.0` introduces **`AIRGAP_PRESET_CONTINUOUS` (`4`)** — a unified `6`-octave `4,095`-DoF Klein-parity Dyadic Parity-Walsh Tree (`296` active `64 x 64` super-cells = `256` payload + `40` pilot super-cells) — alongside `100%` backward-compatible support for all four discrete `v1.1` cell grids (`IDs 64..319` in the Bottom-Left `CARACAL_FAR` corner anchor):
+**`AIRGAP_PRESET_CONTINUOUS` (`4`)** is a unified `6`-octave `4,095`-DoF Klein-parity Dyadic Parity-Walsh Tree (`278` active `64 x 64` super-cells = `256` payload + `22` 2D pilot super-cells, framed by `10` multi-scale `CARACAL_FAR` anchors) alongside `100%` backward-compatible support for all four discrete cell grids (`IDs 64..319` in the Bottom-Left `CARACAL_FAR` corner anchor):
 
 | Preset | Orthogonal Refreshes $`K`$ | Spatial Hierarchy / Color | Inner `Bobcat` Soft FEC | Unit / Strip Payload | Frame Payload | Max Display Goodput (`60 / 120 Hz`) |
 | :--- | :-: | :---: | :--- | ---: | ---: | ---: |
-| **`Continuous`** *(v2.0 Flagship)* | `2` (`60 Hz`) | `296` $`64 \times 64`$ `DPW-Tree` (`6` octaves, Mono `Y`) | `LDPC 1/2` (`L0..3`) + `TPC` (`L4`) + `Soft RS1B` (`L5`) | `112 B` ($`\le 256\text{ KiB}`$) / `496 B` | **`52,710 B`** avg (`70,112` Even / `35,308` Odd) | **`3.16 / 6.33 MB/s`** (`25.3 / 50.6 Mbps`) |
+| **`Continuous`** *(Flagship)* | `2` (`60 Hz`) | `278` $`64 \times 64`$ `DPW-Tree` (`6` octaves, Mono `Y`) | `LDPC 1/2` (`L0..3`) + 2D-Staggered `TPC` (`L4`) + `Soft RS1B` (`L5`) | `112 B` ($`\le 4\text{ MiB}`$) / `496 B` | **`52,710 B`** avg (`70,112` Even / `35,308` Odd) | **`3.16 / 6.33 MB/s`** (`25.3 / 50.6 Mbps`) |
 | `Safe` | `3` | Discrete $`8 \times 8`$ Walsh (Mono `Y`) | `BOBCAT_LDPC_C2_1024_2048` (`4` words, rate `1/2`) | `496 B` | `3,968 B` (`Dense`) / `992 B` (`Wide`) | **`0.24 / 0.48 MB/s`** (`0.06 / 0.12 MB/s` `Wide`) |
 | `Balanced` | `2` | Discrete $`8 \times 8`$ Walsh (`YCoCg-R`) | `BOBCAT_TPC_128X128_CRC32C` (`1` block, rate `0.78`) | `1,576 B` | `12,608 B` (`Dense`) | **`0.76 / 1.51 MB/s`** (`6.1 / 12.1 Mbps`) |
 | `Turbo` | `2` | Discrete $`8 \times 8`$ Walsh (`YCoCg-R`) | `BOBCAT_CODEC_RS1B` `(255, 223)` `BOBCAT_RS_GMD_CHASE` | `3,552 B` | `28,416 B` (`Dense`) | **`1.70 / 3.41 MB/s`** (`13.6 / 27.3 Mbps`) |
@@ -66,7 +66,7 @@ End-to-end `256 KiB` transfer benchmark (`airgap_cli bench`, full `1664 x 960` `
 
 | Target / Artifact | Max `.su` Stack Frame | `.bss` Mutable Globals | Host Imports | Exports | Binary Size |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| `libairgap.so.1` (`x86-64` GCC-13.3 / Clang-20.1) | **`9,136 B`** ($`\le 12,288\text{ B}`$) | `0 B` | libc / libm only | `28` (`AIRGAP_1.0`) | `~3.2 MiB` `.text` |
-| `libairgap.so.1` (`ARM64` GCC-13.3 baseline `ARMv8.0-A`) | **`8,768 B`** ($`\le 12,288\text{ B}`$) | `0 B` | libc / libm only | `28` (`AIRGAP_1.0`) | `0` SVE/Crypto/SHA3 leaks |
-| `purrfec_airgap_simd128.wasm` (`wasm32` + `SIMD128`) | $`\le 12,288\text{ B}`$ | `0 B` | **`0` imports** | `30` (`28` ABI + `malloc`/`free`) | `1,524.7 KiB` raw / **`545.1 KiB` Brotli** |
-| `purrfec_airgap_scalar.wasm` (`wasm32` portable scalar) | $`\le 12,288\text{ B}`$ | `0 B` | **`0` imports** | `30` (`28` ABI + `malloc`/`free`) | `1,346.1 KiB` raw / **`508.3 KiB` Brotli** |
+| `libairgap.so.1` (`x86-64` GCC-13.3 / Clang-20.1) | **`8,128 B` / `8,888 B`** ($`\le 12,288\text{ B}`$) | `0 B` | libc / libm only | `29` (`AIRGAP_1.0`) | `~3.2 MiB` `.text` |
+| `libairgap.so.1` (`ARM64` GCC-13.3 baseline `ARMv8.0-A`) | **`8,768 B`** ($`\le 12,288\text{ B}`$) | `0 B` | libc / libm only | `29` (`AIRGAP_1.0`) | `0` SVE/Crypto/SHA3 leaks |
+| `purrfec_airgap_simd128.wasm` (`wasm32` + `SIMD128`) | $`\le 12,288\text{ B}`$ | `0 B` | **`0` imports** | `31` (`29` ABI + `malloc`/`free`) | `1,562.2 KiB` raw / **`558.4 KiB` Brotli** |
+| `purrfec_airgap_scalar.wasm` (`wasm32` portable scalar) | $`\le 12,288\text{ B}`$ | `0 B` | **`0` imports** | `31` (`29` ABI + `malloc`/`free`) | `1,383.1 KiB` raw / **`522.5 KiB` Brotli** |
