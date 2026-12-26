@@ -4,7 +4,7 @@ libdir=${prefix}/@CMAKE_INSTALL_LIBDIR@
 includedir=${prefix}/@CMAKE_INSTALL_INCLUDEDIR@
 
 Name: airgap
-Description: Camera-Artifact-Proof Orthogonal Multi-Cat Optical File Transfer (AIRGAP_1.0)
+Description: Camera-Artifact-Proof Self-Synchronizing Optical File Transfer (AIRGAP_4.0)
 Version: @PROJECT_VERSION@
 Libs: -L${libdir} -lairgap
 Cflags: -I${includedir} @AIRGAP_PC_CFLAGS@

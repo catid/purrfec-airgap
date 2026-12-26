@@ -1,13 +1,12 @@
 #!/usr/bin/env python3
 """
 Strict binary, ISA isolation, stack-usage (.su <= 12,288 B), .bss, ABI export,
-and freestanding zero-import WASM auditor for purrfec-airgap (AIRGAP_1.0).
+and freestanding zero-import WASM auditor for purrfec-airgap (AIRGAP_4.0).
 
 Note: Uses `ensure()` exclusively (zero `assert` statements) so execution under
 `PYTHONOPTIMIZE=1 python3 -O` enforces 100% of checks.
 """
 import argparse
-import os
 import re
 import shutil
 import subprocess
@@ -26,8 +25,8 @@ EXP_TEXT = (ROOT / "src" / "airgap.exports").read_text(encoding="utf-8")
 
 EXPECTED_EXPORTS = set(re.findall(r"\bairgap_[a-z0-9_]+(?=;)", MAP_TEXT))
 ensure(
-    len(EXPECTED_EXPORTS) == 29,
-    f"Expected 29 AIRGAP_1.0 exports in src/airgap.map, got {len(EXPECTED_EXPORTS)}",
+    len(EXPECTED_EXPORTS) == 22,
+    f"Expected 22 AIRGAP_4.0 exports in src/airgap.map, got {len(EXPECTED_EXPORTS)}",
 )
 ensure(
     {"_" + s for s in EXPECTED_EXPORTS} == set(EXP_TEXT.split()),
@@ -92,7 +91,7 @@ def audit_native_build(build_dir: Path, require_shared: bool) -> None:
     core_dir = build_dir / "CMakeFiles" / "airgap_core_obj.dir"
     ensure(core_dir.is_dir(), f"Missing airgap_core_obj.dir in {build_dir}")
     core_objs = sorted(str(p) for p in core_dir.rglob("*.o"))
-    ensure(len(core_objs) >= 6, f"Expected >= 6 core .o files, got {len(core_objs)}")
+    ensure(len(core_objs) == 6, f"Expected 6 core .o files, got {len(core_objs)}")
 
     simd_objs: dict[str, list[str]] = {}
     for kname in ["airgap_k_avx2", "airgap_k_avx512", "airgap_k_neon"]:
@@ -133,11 +132,9 @@ def audit_native_build(build_dir: Path, require_shared: bool) -> None:
                 if sym_type in {"B", "b"} and sym_name not in LINKER_MARKER_SYMS:
                     if not sym_name.startswith("completed."):
                         raise RuntimeError(f"Mutable .bss symbol '{sym_name}' in {obj}")
-                # Forbid weak SIMD COMDAT leaks in SIMD kernel TUs [CAR-15]
                 if "airgap_k_" in obj and sym_type in {"W", "w"}:
                     raise RuntimeError(f"Weak .text COMDAT '{sym_name}' leaked in SIMD TU {obj}")
 
-        # Zero C++ exceptions / RTTI symbols
         ensure(
             "__cxa_throw" not in nm_out and "_ZTI" not in nm_out,
             f"Exceptions or RTTI symbol leaked in {obj}",
@@ -146,7 +143,6 @@ def audit_native_build(build_dir: Path, require_shared: bool) -> None:
     # 4. Per-TU SIMD ISA isolation & register spill checks
     core_asm = disasm(core_objs)
     if "airgap_k_avx2" in simd_objs:
-        # x86-64 baseline core TUs MUST have zero %ymm / %zmm registers
         ensure("%ymm" not in core_asm, "AVX2 %ymm register leaked into baseline airgap_core_obj!")
         ensure("%zmm" not in core_asm, "AVX-512 %zmm register leaked into baseline airgap_core_obj!")
 
@@ -167,7 +163,6 @@ def audit_native_build(build_dir: Path, require_shared: bool) -> None:
         )
 
     if "airgap_k_neon" in simd_objs:
-        # Baseline ARMv8.0-A NEON: zero SVE (z0..z31), zero SHA3 (eor3/bcax), zero PMULL64 (pmull2?.1q)
         for label, objs in [("core", core_objs), ("neon", simd_objs["airgap_k_neon"])]:
             arm_asm = disasm(objs)
             ensure(
@@ -201,15 +196,14 @@ def audit_native_build(build_dir: Path, require_shared: bool) -> None:
             exported == EXPECTED_EXPORTS,
             f"Shared ELF exports mismatch!\n  extra={sorted(exported - EXPECTED_EXPORTS)}\n  missing={sorted(EXPECTED_EXPORTS - exported)}",
         )
-        # Verify AIRGAP_1.0 symbol version tag & PT_LOAD alignment >= 16384
         readelf_v = run_cmd([READELF, "--dyn-syms", "-l", so_path])
-        ensure("AIRGAP_1.0" in readelf_v, "Missing AIRGAP_1.0 symbol version in libairgap.so")
+        ensure("AIRGAP_4.0" in readelf_v, "Missing AIRGAP_4.0 symbol version in libairgap.so")
         aligns = [int(x, 16) for x in re.findall(r"LOAD\s+0x[0-9a-fA-F]+.*?(0x[0-9a-fA-F]+)\s*$", readelf_v, re.M)]
         ensure(aligns and min(aligns) >= 0x4000, f"ELF PT_LOAD align < 16 KiB: {aligns}")
 
     print(
         f"audit_airgap(native): PASS — {len(all_airgap_objs)} TUs, max_stack={max_sz} B <= 12288 B ({max_fn}), "
-        f"exports={len(EXPECTED_EXPORTS)}/29, simd_tus={sorted(simd_objs.keys())}"
+        f"exports={len(EXPECTED_EXPORTS)}/22, simd_tus={sorted(simd_objs.keys())}"
     )
 
 
@@ -235,10 +229,10 @@ def parse_wasm_sections(wasm_bytes: bytes) -> tuple[int, set[str]]:
         pos += 1
         sec_len, pos = read_leb(pos)
         sec_end = pos + sec_len
-        if sec_id == 2:  # Import section
+        if sec_id == 2:
             cnt, p = read_leb(pos)
             import_count += cnt
-        elif sec_id == 7:  # Export section
+        elif sec_id == 7:
             cnt, p = read_leb(pos)
             for _ in range(cnt):
                 nlen, p = read_leb(p)
@@ -247,7 +241,7 @@ def parse_wasm_sections(wasm_bytes: bytes) -> tuple[int, set[str]]:
                 kind = wasm_bytes[p]
                 p += 1
                 _, p = read_leb(p)
-                if kind == 0:  # function export
+                if kind == 0:
                     func_exports.add(name)
         pos = sec_end
     return import_count, func_exports
@@ -276,7 +270,6 @@ def audit_wasm_module(wasm_path: Path, obj_dir: Path, expect_simd128: bool) -> N
     else:
         ensure(not has_simd, f"Forbidden SIMD128 opcode leaked into scalar module {wasm_path}")
 
-    # Verify baseline airgap wasm .o files have zero SIMD128 leaks
     if obj_dir.is_dir():
         base_objs = [
             str(p)

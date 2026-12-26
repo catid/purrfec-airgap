@@ -1,5 +1,5 @@
 /*
- * purrfec-airgap (AIRGAP_1.0) — Header-Only C++20 Wrapper Over Strict C99 ABI
+ * purrfec-airgap (AIRGAP_4.0) — Header-Only C++20 Wrapper Over Strict C99 ABI
  * Copyright (c) 2026 Christopher A. Taylor.  All rights reserved.
  * SPDX-License-Identifier: BSD-3-Clause
  */
@@ -14,9 +14,6 @@
 
 namespace airgap {
 
-/* Value-or-status return for workspace sizing queries where AIRGAP_OK (0) is the sole success state.
-   Streaming ingest_* methods return airgap_status_t directly because AIRGAP_NEED_MORE (1) and
-   AIRGAP_COMPLETE (2) are positive progress states. */
 template <typename T>
 struct Result {
   airgap_status_t status = AIRGAP_OK;
@@ -47,14 +44,12 @@ struct Result {
 }
 
 [[nodiscard]] inline airgap_config_t default_config(
-    airgap_preset_t preset,
-    airgap_backend_t backend = AIRGAP_BACKEND_AUTO,
-    airgap_grid_t grid = AIRGAP_GRID_AUTO) noexcept {
+    airgap_display_profile_t display_profile,
+    airgap_backend_t backend = AIRGAP_BACKEND_AUTO) noexcept {
   airgap_config_t cfg{};
   airgap_config_init(&cfg);
-  cfg.preset = static_cast<uint32_t>(preset);
+  cfg.display_profile = static_cast<uint32_t>(display_profile);
   cfg.backend = static_cast<uint32_t>(backend);
-  cfg.grid = static_cast<uint32_t>(grid);
   return cfg;
 }
 

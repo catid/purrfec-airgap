@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
-Machine-checked Repo Spec Anchor, 29-symbol AIRGAP_1.0 ABI parity across
-airgap.h / airgap.map / airgap.exports / airgap.d.ts, zero hardcoded user paths,
+Machine-checked Repo Spec Anchor, 22-symbol AIRGAP_4.0 ABI parity across
+airgap.h / airgap.map / airgap.exports, zero hardcoded user paths,
 and source hygiene verifier for purrfec-airgap.
 
 Uses `ensure()` exclusively (zero `assert` statements) so `PYTHONOPTIMIZE=1 python3 -O`
@@ -19,48 +19,47 @@ def ensure(cond: bool, msg: str) -> None:
         raise RuntimeError(str(msg))
 
 
-EXPECTED_29_EXPORTS = {
+EXPECTED_22_EXPORTS = {
     "airgap_abi_version",
-    "airgap_beacon_render",
-    "airgap_grid_info",
-    "airgap_receiver_diagnostics",
-    "airgap_receiver_feedback",
-    "airgap_sender_ingest_beacon",
     "airgap_active_backend",
     "airgap_available_backends",
     "airgap_backend_available",
     "airgap_backend_name",
+    "airgap_beacon_render",
     "airgap_config_init",
-    "airgap_crc32c",
-    "airgap_fwht8x8_q12",
-    "airgap_mrc_accumulate_i16",
-    "airgap_preset_info",
     "airgap_receiver_copy_payload",
+    "airgap_receiver_diagnostics",
+    "airgap_receiver_feedback",
     "airgap_receiver_ingest_frame",
     "airgap_receiver_init",
     "airgap_receiver_manifest",
     "airgap_receiver_reset",
     "airgap_receiver_workspace_size",
+    "airgap_sender_ingest_beacon",
     "airgap_sender_init",
     "airgap_sender_manifest",
     "airgap_sender_render_frame",
     "airgap_sender_workspace_size",
-    "airgap_sha256",
-    "airgap_srgb_encode_q12",
     "airgap_status_string",
     "airgap_version_string",
 }
 
 REQUIRED_ANCHOR_PHRASES = [
     "### Repo Spec Anchor",
-    "AIRGAP_1.0",
+    "AIRGAP_4.0",
     "AIRGAP_ABI_VERSION",
     "12,288 B",
-    "BOBCAT_TPC_128X128_CRC32C",
-    "BOBCAT_LDPC_C2_1024_2048",
-    "BOBCAT_CODEC_RS1B",
+    "RM-Polar",
+    "SipHash-2-4",
     "WIREHAIR_3.0",
-    "CARACAL_1.0",
+]
+
+REQUIRED_KERNEL_SLOTS = [
+    "dpw_tree64_q12",
+    "dpw_tree64_batch_q12",
+    "pyr_downsample_2x_q12",
+    "resample_tile56_q12",
+    "v4_polar16_decode",
 ]
 
 BANNED_JARGON_IN_README_USAGE = [
@@ -72,7 +71,7 @@ BANNED_JARGON_IN_README_USAGE = [
 
 
 def parse_map_exports(map_text: str) -> set[str]:
-    m = re.search(r"AIRGAP_1\.0\s*\{.*?global:(.*?)local:", map_text, re.S)
+    m = re.search(r"AIRGAP_4\.0\s*\{.*?global:(.*?)local:", map_text, re.S)
     if not m:
         return set()
     return {tok.strip().rstrip(";") for tok in m.group(1).split() if tok.strip().rstrip(";")}
@@ -105,7 +104,7 @@ def check_source_tree(repo: Path) -> list[str]:
             if phrase not in atxt:
                 errs.append(f"AGENTS.md Spec Anchor missing required phrase: {phrase!r}")
 
-    # 2. Exact 29-symbol AIRGAP_1.0 ABI sync across airgap.h, airgap.map, airgap.exports
+    # 2. Exact 22-symbol AIRGAP_4.0 ABI sync across airgap.h, airgap.map, airgap.exports
     hdr_path = repo / "include" / "airgap" / "airgap.h"
     map_path = repo / "src" / "airgap.map"
     exp_path = repo / "src" / "airgap.exports"
@@ -121,10 +120,10 @@ def check_source_tree(repo: Path) -> list[str]:
             ("src/airgap.map", m_syms),
             ("src/airgap.exports", e_syms),
         ]:
-            if s != EXPECTED_29_EXPORTS:
+            if s != EXPECTED_22_EXPORTS:
                 errs.append(
-                    f"{label} export mismatch: extra={sorted(s - EXPECTED_29_EXPORTS)}, "
-                    f"missing={sorted(EXPECTED_29_EXPORTS - s)}"
+                    f"{label} export mismatch: extra={sorted(s - EXPECTED_22_EXPORTS)}, "
+                    f"missing={sorted(EXPECTED_22_EXPORTS - s)}"
                 )
 
     # 3. Verify zero `$` math decorators & zero workflow jargon in README.md & docs/USAGE.md
@@ -138,9 +137,9 @@ def check_source_tree(repo: Path) -> list[str]:
                 errs.append(f"{doc_rel} contains banned '$' token (zero LaTeX delimiters allowed)")
             for pat in BANNED_JARGON_IN_README_USAGE:
                 if re.search(pat, dtxt):
-                    errs.append(f"{doc_rel} contains banned internal workflow jargon matching {pat!r}")
+                    errs.append(f"{doc_rel} contains banned workflow jargon matching {pat!r}")
 
-    # 4. Verify math.md < 18 KiB
+    # 4. Verify math.md exists and stays < 18 KiB
     mp = repo / "math.md"
     if not mp.is_file():
         errs.append("Missing math.md")
@@ -157,7 +156,7 @@ def check_source_tree(repo: Path) -> list[str]:
         rel = p.relative_to(repo).as_posix()
         if rel.startswith((".git/", "build", "proofs/airgap_bounds/.lake/")):
             continue
-        if p.suffix in {".wasm", ".png", ".o", ".a", ".so"}:
+        if p.suffix in {".wasm", ".png", ".jpg", ".jpeg", ".o", ".a", ".so"}:
             continue
         try:
             txt = p.read_text(encoding="utf-8")
@@ -168,7 +167,7 @@ def check_source_tree(repo: Path) -> list[str]:
         if p.suffix == ".py" and re.search(r"^\s*assert\b", txt, re.M):
             errs.append(f"Python script {rel} uses bare 'assert' (fails under python3 -O)")
 
-    # 6. Verify every kernel table slot in AirgapKernelTable has non-test production callers
+    # 6. Verify every kernel table slot in KernelTable has non-test production callers
     recv_cpp = repo / "src" / "airgap_receiver.cpp"
     comm_cpp = repo / "src" / "airgap_common.cpp"
     cont_cpp = repo / "src" / "airgap_continuous.cpp"
@@ -180,7 +179,7 @@ def check_source_tree(repo: Path) -> list[str]:
             + "\n"
             + cont_cpp.read_text(encoding="utf-8")
         )
-        for fn in ["fwht8x8_q12", "fwht8x8_batch_q12", "mrc_accumulate_i16", "dpw_tree64_q12", "dpw_tree64_batch_q12"]:
+        for fn in REQUIRED_KERNEL_SLOTS:
             if fn not in combined:
                 errs.append(f"Kernel slot {fn!r} has zero production callers in src/")
 
@@ -194,37 +193,37 @@ def run_self_test() -> None:
         (troot / "src").mkdir(parents=True)
         (troot / "docs").mkdir(parents=True)
 
-        # Negative check 1: missing files must fail
         errs0 = check_source_tree(troot)
         ensure(len(errs0) > 0, "Self-test expected errors on empty directory")
 
-        # Populate valid synthetic skeleton
         (troot / "AGENTS.md").write_text("\n".join(REQUIRED_ANCHOR_PHRASES) + "\n", encoding="utf-8")
         (troot / "README.md").write_text("# purrfec-airgap\nClean product overview.\n", encoding="utf-8")
         (troot / "docs" / "USAGE.md").write_text("# Usage\nClean API guide.\n", encoding="utf-8")
         (troot / "math.md").write_text("# Math\nShort overview.\n", encoding="utf-8")
         (troot / "include" / "airgap" / "airgap.h").write_text(
-            "\n".join(f"AIRGAP_API int {s}(void);" for s in sorted(EXPECTED_29_EXPORTS)) + "\n",
+            "\n".join(f"AIRGAP_API int {s}(void);" for s in sorted(EXPECTED_22_EXPORTS)) + "\n",
             encoding="utf-8",
         )
         (troot / "src" / "airgap.map").write_text(
-            "AIRGAP_1.0 {\n  global:\n"
-            + "\n".join(f"    {s};" for s in sorted(EXPECTED_29_EXPORTS))
+            "AIRGAP_4.0 {\n  global:\n"
+            + "\n".join(f"    {s};" for s in sorted(EXPECTED_22_EXPORTS))
             + "\n  local:\n    *;\n};\n",
             encoding="utf-8",
         )
         (troot / "src" / "airgap.exports").write_text(
-            "\n".join(f"_{s}" for s in sorted(EXPECTED_29_EXPORTS)) + "\n",
+            "\n".join(f"_{s}" for s in sorted(EXPECTED_22_EXPORTS)) + "\n",
             encoding="utf-8",
         )
-        (troot / "src" / "airgap_common.cpp").write_text("fwht8x8_q12(); mrc_accumulate_i16();\n", encoding="utf-8")
-        (troot / "src" / "airgap_receiver.cpp").write_text("fwht8x8_batch_q12(); mrc_accumulate_i16();\n", encoding="utf-8")
-        (troot / "src" / "airgap_continuous.cpp").write_text("dpw_tree64_q12(); dpw_tree64_batch_q12();\n", encoding="utf-8")
+        (troot / "src" / "airgap_common.cpp").write_text("\n", encoding="utf-8")
+        (troot / "src" / "airgap_receiver.cpp").write_text("\n", encoding="utf-8")
+        (troot / "src" / "airgap_continuous.cpp").write_text(
+            "\n".join(f"{fn}();" for fn in REQUIRED_KERNEL_SLOTS) + "\n",
+            encoding="utf-8",
+        )
 
         errs_ok = check_source_tree(troot)
         ensure(len(errs_ok) == 0, f"Self-test expected 0 errors on valid skeleton, got: {errs_ok}")
 
-        # Negative check 2: '$' in README.md must fail closed
         (troot / "README.md").write_text("Bad math $x$ in README.\n", encoding="utf-8")
         ensure(len(check_source_tree(troot)) > 0, "Self-test failed to catch '$' in README.md")
 
@@ -246,7 +245,7 @@ def main() -> int:
             for e in errs:
                 print(f"ERROR: {e}", file=sys.stderr)
             return 1
-        print(f"verify_perf_gates(check-source): PASS — 29/29 AIRGAP_1.0 exports & spec anchor verified")
+        print("verify_perf_gates(check-source): PASS — 22/22 AIRGAP_4.0 exports & spec anchor verified")
     return 0
 
 

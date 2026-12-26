@@ -1,5 +1,5 @@
 /*
- * purrfec-airgap (AIRGAP_1.0 v3.0.0) — Dedicated Zero-Copy Optical Fountain Decode Web Worker
+ * purrfec-airgap (AIRGAP_4.0 v4.0.0) — Dedicated Zero-Copy Optical Fountain Decode Web Worker
  * Copyright (c) 2026 Christopher A. Taylor.  All rights reserved.
  * SPDX-License-Identifier: BSD-3-Clause
  *
@@ -10,8 +10,6 @@
 import {
   AIRGAP_DEFAULT_WIDTH,
   AIRGAP_DEFAULT_HEIGHT,
-  AirgapPreset,
-  AirgapGrid,
   AirgapBackend,
   AirgapPixelFormat,
   AirgapStatus,
@@ -43,8 +41,6 @@ function ensureReceiver(maxW = DEFAULT_MAX_AXIS, maxH = DEFAULT_MAX_AXIS) {
     rxCapH = 0;
   }
   receiver = airgapMod.createReceiver({
-    preset: AirgapPreset.BALANCED,
-    grid: AirgapGrid.AUTO,
     backend: AirgapBackend.AUTO,
     maxCameraWidth: capW,
     maxCameraHeight: capH,

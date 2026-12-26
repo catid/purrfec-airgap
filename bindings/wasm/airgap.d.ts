@@ -1,13 +1,14 @@
 /*
- * purrfec-airgap (AIRGAP_1.0) — TypeScript Definitions for Zero-Dependency Freestanding WASM
+ * purrfec-airgap (AIRGAP_4.0) — TypeScript Definitions for Zero-Dependency Freestanding WASM
  * Copyright (c) 2026 Christopher A. Taylor.  All rights reserved.
  * SPDX-License-Identifier: BSD-3-Clause
  */
 
-export declare const AIRGAP_ABI_VERSION = 1;
+export declare const AIRGAP_ABI_VERSION = 4;
 export declare const AIRGAP_DEFAULT_WIDTH = 1664;
 export declare const AIRGAP_DEFAULT_HEIGHT = 960;
-export declare const AIRGAP_STRIP_COUNT = 8;
+export declare const AIRGAP_TILES_TOTAL = 390;
+export declare const AIRGAP_BULLSEYES_TOTAL = 91;
 export declare const AIRGAP_MAX_TRANSFER_BYTES = 33554432;
 export declare const MAX_WASM_ALLOC = 2147483392;
 
@@ -25,29 +26,15 @@ export declare const AirgapStatus: {
 };
 export type AirgapStatusValue = (typeof AirgapStatus)[keyof typeof AirgapStatus];
 
-export declare const AirgapPreset: {
-  readonly SAFE: 0;
-  readonly BALANCED: 1;
-  readonly TURBO: 2;
-  readonly NAIVE_CONTROL: 3;
-  readonly CONTINUOUS: 4;
+export declare const AirgapDisplayProfile: {
+  readonly UNIVERSAL: 0;
+  readonly FAST_IPS_OLED: 1;
 };
-export type AirgapPresetValue = (typeof AirgapPreset)[keyof typeof AirgapPreset];
-
-export declare const AirgapGrid: {
-  readonly AUTO: 0;
-  readonly COARSE_69X40: 1;
-  readonly WIDE_104X60: 2;
-  readonly MED_138X80: 3;
-  readonly DENSE_208X120: 4;
-};
-export type AirgapGridValue = (typeof AirgapGrid)[keyof typeof AirgapGrid];
+export type AirgapDisplayProfileValue = (typeof AirgapDisplayProfile)[keyof typeof AirgapDisplayProfile];
 
 export declare const AirgapFlags: {
   readonly NONE: 0;
   readonly ENABLE_BEACON_RX: 1;
-  readonly ADAPTIVE_STREAM: 2;
-  readonly CONTINUOUS_FAR: 4;
 };
 export type AirgapFlagBits = number;
 
@@ -103,33 +90,11 @@ export interface AirgapReceiverDiagnostics {
   levelDecodedFrame: number[];
   levelDecodedTotal: number[];
   levelRejectedTotal: number[];
-  caracalUs: number;
+  registrationUs: number;
   resampleDpwUs: number;
   fecDecodeUs: number;
   framesIngested: number;
   framesLocked: number;
-}
-
-export interface AirgapPresetInfo {
-  preset: AirgapPresetValue;
-  phaseCount: number;
-  bitsPerCell: number;
-  stripCount: number;
-  stripPayloadBytes: number;
-  framePayloadBytes: number;
-  innerWireBits: number;
-  innerDataBytes: number;
-}
-
-export interface AirgapGridInfo {
-  grid: AirgapGridValue;
-  cellPixels: number;
-  gridCols: number;
-  gridRows: number;
-  stripCount: number;
-  stripCellRows: number;
-  anchorPixels: number;
-  dataCellsPerStrip: number;
 }
 
 export interface AirgapManifest {
@@ -137,7 +102,7 @@ export interface AirgapManifest {
   totalBlocks: number;
   blockBytes: number;
   sessionSeed: number;
-  preset: AirgapPresetValue;
+  displayProfile: AirgapDisplayProfileValue;
   sha256Hex: string;
   sha256: Uint8Array;
   filename: string;
@@ -146,52 +111,44 @@ export interface AirgapManifest {
 export interface AirgapFrameStats {
   status: AirgapStatusValue;
   anchorsDetected: number;
-  saddlesTracked: number;
-  stripsDecodedThisFrame: number;
-  stripsMrcCombinedThisFrame: number;
-  stripsDfgcApplied: number;
-  stripsVtcRejected: number;
+  tilesVisible: number;
+  unitsDecodedThisFrame: number;
+  unitsMrcCombined: number;
+  unitsSicAssisted: number;
+  unitsMacRejected: number;
   uniqueBlocksCollected: number;
   blocksNeeded: number;
-  detectedPreset: AirgapPresetValue;
-  detectedGrid: AirgapGridValue;
   transferComplete: boolean;
-  recommendedGrid: AirgapGridValue;
+  detectedDisplayProfile: AirgapDisplayProfileValue;
   estimatedBlendAlpha: number;
   estimatedGhostBeta: number;
-  estimatedRadialK1: number;
   meanPilotSnrDb: number;
-  measuredPxPerCell: number;
+  measuredPxPerTile: number;
   cornersXY: Float64Array;
 }
 
 export interface AirgapBeaconState {
-  recommendedGrid: AirgapGridValue;
-  recommendedPreset: AirgapPresetValue;
   rxLocked: boolean;
   ackDone: boolean;
+  detectedDisplayProfile?: AirgapDisplayProfileValue;
   sha256Tag: number;
-  feedbackBits16?: number;
-  measuredPxPerCell?: number;
+  measuredPxPerTile?: number;
   meanPilotSnrDb?: number;
 }
 
 export interface AirgapSenderFeedbackResult {
   status: AirgapStatusValue;
   beaconDetected: boolean;
-  activeGrid: AirgapGridValue;
-  activePreset: AirgapPresetValue;
-  gridOrPresetChanged: boolean;
   peerRxLocked: boolean;
-  transferComplete: boolean;
+  peerAckDone: boolean;
+  peerDisplayProfile: AirgapDisplayProfileValue;
   peerSha256Tag: number;
+  transferComplete: boolean;
 }
 
 export interface AirgapSenderOptions {
-  /** Default: AirgapPreset.CONTINUOUS (4). */
-  preset?: AirgapPresetValue;
-  /** Default: AirgapGrid.AUTO (0); used by discrete presets. */
-  grid?: AirgapGridValue;
+  /** Default: AirgapDisplayProfile.UNIVERSAL (0). */
+  displayProfile?: AirgapDisplayProfileValue;
   /** Bitwise OR of AirgapFlags (default: AirgapFlags.NONE). */
   flags?: AirgapFlagBits;
   /** Default: AirgapBackend.AUTO (0). */
@@ -207,9 +164,6 @@ export interface AirgapSenderOptions {
 }
 
 export interface AirgapReceiverOptions {
-  /** Default: AirgapPreset.CONTINUOUS (compact Continuous-only arena). Pass AirgapPreset.BALANCED to auto-detect both Continuous and discrete frames. */
-  preset?: AirgapPresetValue;
-  grid?: AirgapGridValue;
   flags?: AirgapFlagBits;
   backend?: AirgapBackendValue;
   maxCameraWidth?: number;
@@ -231,13 +185,6 @@ export interface AirgapWasmExports {
   airgap_backend_name(backend: number): number;
   airgap_backend_available(backend: number): number;
   airgap_config_init(cfgPtr: number): void;
-  airgap_preset_info(preset: number, outPtr: number): number;
-  airgap_grid_info(grid: number, outPtr: number): number;
-  airgap_sha256(dataPtr: number, bytes: number, outDigest32Ptr: number): number;
-  airgap_crc32c(seed: number, dataPtr: number, bytes: number): number;
-  airgap_srgb_encode_q12(linearQ12: number): number;
-  airgap_fwht8x8_q12(backend: number, inPtr: number, outPtr: number): number;
-  airgap_mrc_accumulate_i16(backend: number, accumPtr: number, obsPtr: number, maskPtr: number, count: number): number;
   airgap_sender_workspace_size(cfgPtr: number, payloadBytes: number, outBytesPtr: number): number;
   airgap_sender_init(cfgPtr: number, payloadPtr: number, payloadBytes: number, filenamePtr: number, wsPtr: number, wsBytes: number, outSenderPtr: number): number;
   airgap_sender_manifest(senderPtr: number, outManifestPtr: number): number;
@@ -261,12 +208,8 @@ export declare class AirgapModule {
   versionString(): string;
   activeBackend(requested?: AirgapBackendValue): AirgapBackendValue;
   backendName(backend: AirgapBackendValue): string;
-  presetInfo(preset: AirgapPresetValue): AirgapPresetInfo;
-  gridInfo(grid: AirgapGridValue): AirgapGridInfo;
+  backendAvailable(backend: AirgapBackendValue): boolean;
   renderBeacon(beacon: AirgapBeaconState, width?: number, height?: number, outBuffer?: Uint8Array | null, pixfmt?: AirgapPixelFormatValue): Uint8Array;
-  sha256(data: Uint8Array): Uint8Array;
-  crc32c(data: Uint8Array, seed?: number): number;
-  fwht8x8(inQ12: Int16Array, backend?: AirgapBackendValue): Int16Array;
   createSender(payload: Uint8Array, opts?: AirgapSenderOptions): AirgapSender;
   createReceiver(opts?: AirgapReceiverOptions): AirgapReceiver;
 }
@@ -296,4 +239,5 @@ export declare class AirgapReceiver {
   free(): void;
 }
 
+export declare function sanitizeManifestFilename(raw?: string | null): string;
 export declare function loadAirgapWasm(source: BufferSource | Uint8Array | Response | string | URL): Promise<AirgapModule>;

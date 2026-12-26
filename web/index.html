@@ -3,12 +3,13 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' blob:; connect-src 'self'; worker-src 'self'; media-src 'self' blob:; object-src 'none'; base-uri 'none'" />
   <title>purrfec-airgap — Offline Display-to-Camera Fountain Bridge</title>
   <link rel="stylesheet" href="./styles.css" />
 </head>
 <body>
   <header>
-    <h1>purrfec-airgap <span class="subtitle">v3.0.0 Self-Synchronizing Any-Crop Optical Fountain Bridge</span></h1>
+    <h1>purrfec-airgap <span class="subtitle">v4.0.0 Self-Synchronizing Any-Crop Optical Fountain Bridge</span></h1>
     <div>
       <span id="wasmBadge" class="badge">Loading Freestanding WASM…</span>
     </div>
@@ -27,18 +28,9 @@
           <input id="fileInput" type="file" hidden />
         </label>
         <button id="demoFileBtn" type="button">Load Secret Photo</button>
-        <select id="presetSelect" aria-label="Modulation preset">
-          <option value="4" selected>Continuous (91-Hub Any-Crop · 5-Shell Wavelet)</option>
-          <option value="0">Safe (K=3 Mono + LDPC 1/2)</option>
-          <option value="1">Balanced (K=2 YCoCg-R + TPC)</option>
-          <option value="2">Turbo (K=2 YCoCg-R + Soft RS1B)</option>
-        </select>
-        <select id="gridSelect" aria-label="Cell grid density">
-          <option value="0" selected>Grid: Auto (Wide Safe / Dense Fast)</option>
-          <option value="1">Coarse 69×40 (24 px · 3× Range / 720p)</option>
-          <option value="2">Wide 104×60 (16 px · 2× Range / 720p)</option>
-          <option value="3">Medium 138×80 (12 px · 1.5× Range)</option>
-          <option value="4">Dense 208×120 (8 px · Max Goodput)</option>
+        <select id="displaySelect" aria-label="Display persistence profile">
+          <option value="0" selected>Display: Universal (Default)</option>
+          <option value="1">Display: Fast IPS / OLED</option>
         </select>
         <select id="fpsSelect" aria-label="Target refresh rate">
           <option value="20">20 FPS</option>
@@ -68,7 +60,7 @@
 
       <div class="hud-grid">
         <div class="metric"><div class="k">Payload</div><div id="txFileInfo" class="v">No file loaded</div></div>
-        <div class="metric"><div class="k">Active Grid &amp; Preset</div><div id="txModeInfo" class="v">—</div></div>
+        <div class="metric"><div class="k">Active Display Profile</div><div id="txModeInfo" class="v">—</div></div>
         <div class="metric"><div class="k">Fountain Blocks</div><div id="txBlocksInfo" class="v">—</div></div>
         <div class="metric"><div class="k">Frames Emitted</div><div id="txFrameSeq" class="v">0</div></div>
         <div class="metric"><div class="k">Raw Goodput</div><div id="txGoodput" class="v">0.00 MB/s</div></div>
@@ -107,9 +99,9 @@
         <div class="metric"><div class="k">Camera Stream</div><div id="rxCamHud" class="v">Idle</div></div>
         <div class="metric"><div class="k">Fountain Progress</div><div id="rxBlocks" class="v">0 / ? blocks</div></div>
         <div class="metric"><div class="k">Bullseyes &amp; Crop</div><div id="rxGeom" class="v">0 / 91 · 0% vis</div></div>
-        <div class="metric"><div class="k">Active Engine &amp; Mode</div><div id="rxPresetK1" class="v">—</div></div>
+        <div class="metric"><div class="k">Active Engine &amp; Profile</div><div id="rxPresetK1" class="v">—</div></div>
         <div class="metric"><div class="k">Scale &amp; Visible Patch</div><div id="rxScaleHud" class="v">—</div></div>
-        <div class="metric"><div class="k">Blocks / MRC / SIC</div><div id="rxStripsHud" class="v">0 / 0 / 0</div></div>
+        <div class="metric"><div class="k">Units / MRC / SIC</div><div id="rxStripsHud" class="v">0 / 0 / 0</div></div>
         <div class="metric"><div class="k">Collar SNR / Blend α</div><div id="rxChannelHud" class="v">—</div></div>
       </div>
 
@@ -120,7 +112,7 @@
 
       <details id="rxDiagDetails" class="diag-panel" open>
         <summary class="diag-summary">
-          <span>Live Field Diagnostics (91 Bullseyes · Any-Crop · 5 Wavelet Shells)</span>
+          <span>Live Field Diagnostics (91 Bullseyes · Any-Crop · 5 Wavelet Shells · RM-Polar)</span>
           <button id="copyDiagBtn" type="button" class="diag-copy-btn">Copy Diagnostics</button>
         </summary>
         <div class="diag-rows">
@@ -143,7 +135,7 @@
             <tbody>
               <tr><th>SNR (dB)</th><td id="dSnr0">—</td><td id="dSnr1">—</td><td id="dSnr2">—</td><td id="dSnr3">—</td><td id="dSnr4">—</td></tr>
               <tr><th>Dec (frm/tot)</th><td id="dDec0">0/0</td><td id="dDec1">0/0</td><td id="dDec2">0/0</td><td id="dDec3">0/0</td><td id="dDec4">0/0</td></tr>
-              <tr><th>CRC Rej</th><td id="dRej0">0</td><td id="dRej1">0</td><td id="dRej2">0</td><td id="dRej3">0</td><td id="dRej4">0</td></tr>
+              <tr><th>MAC Rej</th><td id="dRej0">0</td><td id="dRej1">0</td><td id="dRej2">0</td><td id="dRej3">0</td><td id="dRej4">0</td></tr>
             </tbody>
           </table>
         </div>

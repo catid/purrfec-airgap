@@ -1,6 +1,5 @@
-import zlib from "node:zlib";
 /*
- * purrfec-airgap (AIRGAP_1.0 v3.0.0) — Node V8 Bit-Exact SIMD128 == Scalar & Hostile Contract Suite
+ * purrfec-airgap (AIRGAP_4.0 v4.0.0) — Node V8 Bit-Exact SIMD128 == Scalar & Hostile Contract Suite
  * Copyright (c) 2026 Christopher A. Taylor.  All rights reserved.
  * SPDX-License-Identifier: BSD-3-Clause
  */
@@ -8,6 +7,7 @@ import zlib from "node:zlib";
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
+import zlib from "node:zlib";
 import { fileURLToPath } from "node:url";
 import {
   AIRGAP_ABI_VERSION,
@@ -16,11 +16,11 @@ import {
   AIRGAP_MAX_TRANSFER_BYTES,
   MAX_WASM_ALLOC,
   AirgapStatus,
-  AirgapPreset,
-  AirgapGrid,
+  AirgapDisplayProfile,
   AirgapFlags,
   AirgapBackend,
   AirgapPixelFormat,
+  sanitizeManifestFilename,
   loadAirgapWasm,
 } from "./airgap.mjs";
 
@@ -68,7 +68,7 @@ function verifyHeaderExportsDtsParity() {
     .filter(Boolean)
     .map((s) => s.replace(/^_/, ""))
     .sort();
-  ensure(hdrSyms.length === 29, `Expected 29 header symbols, got ${hdrSyms.length}`);
+  ensure(hdrSyms.length === 22, `Expected 22 header symbols, got ${hdrSyms.length}`);
   ensure(JSON.stringify(hdrSyms) === JSON.stringify(expSyms), "Header vs airgap.exports symbol mismatch");
 
   for (const sym of hdrSyms) {
@@ -93,105 +93,69 @@ async function main() {
     `${(scalBrotli.byteLength / 1024).toFixed(1)} KiB brotli)`
   );
   ensure(
-    simdBrotli.byteLength < 650 * 1024 && simdBytes.byteLength < 1792 * 1024,
-    `purrfec_airgap_simd128.wasm size regression (${simdBytes.byteLength} B raw, ${simdBrotli.byteLength} B brotli)!`
+    simdBrotli.byteLength <= 220 * 1024 && simdBytes.byteLength <= 850 * 1024 &&
+    scalBrotli.byteLength <= 180 * 1024 && scalBytes.byteLength <= 650 * 1024,
+    `Pure-Continuous WASM size regression (simd128=${simdBytes.byteLength} B / ${simdBrotli.byteLength} B brotli)!`
   );
 
   const modSimd = await loadAirgapWasm(simdBytes);
   const modScal = await loadAirgapWasm(scalBytes);
 
+  ensure(AIRGAP_ABI_VERSION === 4, "AIRGAP_ABI_VERSION != 4");
   ensure(AIRGAP_MAX_TRANSFER_BYTES === 33554432, "AIRGAP_MAX_TRANSFER_BYTES != 32 MiB");
   ensure(modSimd.abiVersion() === AIRGAP_ABI_VERSION, "SIMD ABI version mismatch");
   ensure(modScal.abiVersion() === AIRGAP_ABI_VERSION, "Scalar ABI version mismatch");
-  ensure(modSimd.versionString() === "3.0.0", `Version string mismatch: ${modSimd.versionString()}`);
-  ensure(modScal.versionString() === "3.0.0", `Scalar version string mismatch: ${modScal.versionString()}`);
-  const piContS = modSimd.presetInfo(AirgapPreset.CONTINUOUS);
-  const piContC = modScal.presetInfo(AirgapPreset.CONTINUOUS);
-  ensure(JSON.stringify(piContS) === JSON.stringify(piContC), "presetInfo(CONTINUOUS) SIMD != Scalar");
-  ensure(piContS.phaseCount === 2 && piContS.bitsPerCell === 618 && piContS.stripCount === 1069 && piContS.framePayloadBytes === 8552,
-         `Unexpected CONTINUOUS presetInfo: ${JSON.stringify(piContS)}`);
+  ensure(modSimd.versionString() === "4.0.0", `Version string mismatch: ${modSimd.versionString()}`);
+  ensure(modScal.versionString() === "4.0.0", `Scalar version string mismatch: ${modScal.versionString()}`);
   ensure(modSimd.activeBackend(AirgapBackend.AUTO) === AirgapBackend.WASM_SIMD128, "Expected WASM_SIMD128 active");
   ensure(modScal.activeBackend(AirgapBackend.AUTO) === AirgapBackend.SCALAR, "Expected SCALAR active");
+  ensure(modSimd.backendAvailable(AirgapBackend.WASM_SIMD128) === true, "Expected SIMD128 available");
+  ensure(modScal.backendAvailable(AirgapBackend.WASM_SIMD128) === false, "Expected SIMD128 unavailable on scalar");
 
-  // 1. Digest, Grid Metadata & 8x8 FWHT bit-exact parity (SIMD128 == Scalar == Node crypto)
-  const expectedGrids = [
-    { id: AirgapGrid.COARSE_69X40, cellPx: 24, strips: 1, anchorPx: 180 },
-    { id: AirgapGrid.WIDE_104X60, cellPx: 16, strips: 2, anchorPx: 150 },
-    { id: AirgapGrid.MED_138X80, cellPx: 12, strips: 4, anchorPx: 135 },
-    { id: AirgapGrid.DENSE_208X120, cellPx: 8, strips: 8, anchorPx: 120 },
-  ];
-  for (const eg of expectedGrids) {
-    const giS = modSimd.gridInfo(eg.id);
-    const giC = modScal.gridInfo(eg.id);
-    ensure(JSON.stringify(giS) === JSON.stringify(giC), `gridInfo SIMD != Scalar for grid ${eg.id}`);
-    ensure(
-      giS.cellPixels === eg.cellPx && giS.stripCount === eg.strips &&
-      giS.anchorPixels === eg.anchorPx && giS.dataCellsPerStrip === 2048,
-      `gridInfo mismatch for grid ${eg.id}: ${JSON.stringify(giS)}`
-    );
-  }
-
-  const sample = crypto.randomBytes(4099);
-  const dSimd = modSimd.sha256(sample);
-  const dScal = modScal.sha256(sample);
-  const dNode = new Uint8Array(crypto.createHash("sha256").update(sample).digest());
-  ensure(Buffer.compare(dSimd, dNode) === 0, "SIMD SHA-256 mismatch vs Node crypto");
-  ensure(Buffer.compare(dScal, dNode) === 0, "Scalar SHA-256 mismatch vs Node crypto");
-  ensure(
-    modSimd.crc32c(new TextEncoder().encode("123456789")) === 0xe3069283,
-    "CRC-32C KAT mismatch"
-  );
-
-  for (let t = 0; t < 64; t++) {
-    const q12 = new Int16Array(64);
-    const rb = crypto.randomBytes(128);
-    for (let i = 0; i < 64; i++) q12[i] = rb.readInt16LE(i * 2);
-    const wSimd = modSimd.fwht8x8(q12);
-    const wScal = modScal.fwht8x8(q12);
-    ensure(
-      Buffer.compare(Buffer.from(wSimd.buffer), Buffer.from(wScal.buffer)) === 0,
-      `FWHT 8x8 SIMD128 != Scalar at trial ${t}`
-    );
-  }
-
-  // 2. Hostile WASM Contract Suite (bounds, types, HTTP resp.ok, UAF post-destroy/free)
+  // 1. Hostile WASM Contract Suite (bounds, types, HTTP resp.ok, UAF post-destroy/free, filename sanitization)
   if (typeof Response !== "undefined") {
     const badResp = new Response("not found", { status: 404, statusText: "Not Found" });
     await expectRejects(() => loadAirgapWasm(badResp), "loadAirgapWasm HTTP 404 rejection");
   }
   await expectRejects(() => loadAirgapWasm(12345), "loadAirgapWasm invalid source");
 
-  expectThrows(() => modSimd.sha256("not-u8"), TypeError, "sha256 non-Uint8Array");
-  expectThrows(() => modSimd.crc32c([1, 2, 3]), TypeError, "crc32c non-Uint8Array");
-  expectThrows(() => modSimd.fwht8x8(new Int16Array(63)), RangeError, "fwht8x8 short Int16Array");
-  expectThrows(() => modSimd.presetInfo(99), RangeError, "presetInfo out of range");
-  expectThrows(() => modSimd.gridInfo(0), RangeError, "gridInfo AUTO rejected as non-concrete");
-  expectThrows(() => modSimd.gridInfo(99), RangeError, "gridInfo out of range");
   expectThrows(() => modSimd.renderBeacon(null, 640, 320), TypeError, "renderBeacon null state");
-  expectThrows(() => modSimd.renderBeacon({ recommendedGrid: 2 }, 100, 80), RangeError, "renderBeacon tiny dims");
+  expectThrows(() => modSimd.renderBeacon({ rxLocked: true, ackDone: false, sha256Tag: 0 }, 100, 80), RangeError, "renderBeacon tiny dims");
+  expectThrows(() => modSimd.renderBeacon({ rxLocked: true, ackDone: false, sha256Tag: 70000 }, 640, 320), RangeError, "renderBeacon tag > 65535");
   expectThrows(() => modSimd.createSender("bad"), TypeError, "createSender non-Uint8Array");
+  expectThrows(() => modSimd.createSender(new Uint8Array(16), { displayProfile: 2 }), RangeError, "invalid displayProfile=2");
+  expectThrows(() => modSimd.createSender(new Uint8Array(16), { displayProfile: -1 }), RangeError, "negative displayProfile");
+  expectThrows(() => modSimd.createSender(new Uint8Array(16), { sessionSeed: NaN }), RangeError, "NaN sessionSeed");
   expectThrows(
     () => modSimd.createReceiver({ maxTransferBytes: MAX_WASM_ALLOC + 100 }),
     RangeError,
     "createReceiver > MAX_WASM_ALLOC"
   );
 
+  // Filename sanitization (JS & C99 on-wire defense-in-depth)
+  ensure(sanitizeManifestFilename("../../../etc/passwd") === "passwd", "path traversal strip failed");
+  ensure(sanitizeManifestFilename("C:\\Windows\\System32\\cmd.exe") === "cmd.exe", "Windows path strip failed");
+  ensure(sanitizeManifestFilename("..") === "" && sanitizeManifestFilename(".") === "", "dot traversal rejection failed");
+  ensure(sanitizeManifestFilename("\x1b[31mpwn\x1b[0m.bin") === "pwn.bin", "ANSI CSI strip failed");
+  ensure(sanitizeManifestFilename("a`rm -rf`;$x.txt") === "arm -rfx.txt", "shell metacharacter strip failed");
+
   // Post-destroy() / free() UAF throws on every method & getter
   {
     const s = modSimd.createSender(new Uint8Array([1, 2, 3]), {
-      filename: "uaf.bin",
+      filename: "../evil/uaf.bin",
       flags: AirgapFlags.ENABLE_BEACON_RX,
       maxCameraWidth: 640,
       maxCameraHeight: 320,
     });
     ensure(!s.isDestroyed && s.width === AIRGAP_DEFAULT_WIDTH && s.height === AIRGAP_DEFAULT_HEIGHT, "live sender");
+    ensure(s.manifest().filename === "uaf.bin", `Expected sanitized 'uaf.bin', got '${s.manifest().filename}'`);
     expectThrows(() => s.renderFrame(-1), RangeError, "negative frameSeq");
     expectThrows(() => s.renderFrame(0, new Uint8Array(16)), RangeError, "undersized outBuffer");
     expectThrows(() => s.renderFrame(0, "not-u8"), TypeError, "invalid outBuffer type");
     expectThrows(() => s.ingestBeacon("bad", 640, 320), TypeError, "invalid beacon buffer");
     s.free();
     ensure(s.isDestroyed, "sender marked destroyed");
-    s.destroy(); // idempotent double-destroy safe
+    s.destroy();
     expectThrows(() => s.width, Error, "UAF sender.width");
     expectThrows(() => s.height, Error, "UAF sender.height");
     expectThrows(() => s.manifest(), Error, "UAF sender.manifest()");
@@ -203,7 +167,7 @@ async function main() {
     expectThrows(() => r.ingestFrame(new Uint8Array(100), 1664, 960), RangeError, "undersized frame");
     r.destroy();
     ensure(r.isDestroyed, "receiver marked destroyed");
-    r.free(); // idempotent
+    r.free();
     expectThrows(() => r.reset(), Error, "UAF receiver.reset()");
     expectThrows(() => r.ingestFrame(new Uint8Array(1664 * 960 * 4), 1664, 960), Error, "UAF receiver.ingestFrame()");
     expectThrows(() => r.feedback(), Error, "UAF receiver.feedback()");
@@ -211,177 +175,124 @@ async function main() {
     expectThrows(() => r.copyPayload(), Error, "UAF receiver.copyPayload()");
   }
 
-  // 3. Bit-Exact End-to-End Optical Round-Trip Parity Across Presets & ALL 4 Multi-Resolution Grids!
-  const testMatrix = [
-    { preset: AirgapPreset.SAFE, grid: AirgapGrid.COARSE_69X40, label: "Safe+Coarse(24px)", bytes: 2400 },
-    { preset: AirgapPreset.SAFE, grid: AirgapGrid.WIDE_104X60, label: "Safe+Wide(16px)", bytes: 4200 },
-    { preset: AirgapPreset.BALANCED, grid: AirgapGrid.MED_138X80, label: "Balanced+Med(12px)", bytes: 12000 },
-    { preset: AirgapPreset.BALANCED, grid: AirgapGrid.DENSE_208X120, label: "Balanced+Dense(8px)", bytes: 18000 },
-    { preset: AirgapPreset.TURBO, grid: AirgapGrid.DENSE_208X120, label: "Turbo+Dense(8px)", bytes: 36000 },
-  ];
-
   const fbSimd = new Uint8Array(AIRGAP_DEFAULT_WIDTH * AIRGAP_DEFAULT_HEIGHT * 4);
   const fbScal = new Uint8Array(AIRGAP_DEFAULT_WIDTH * AIRGAP_DEFAULT_HEIGHT * 4);
 
-  for (const tc of testMatrix) {
-    const payload = new Uint8Array(crypto.randomBytes(tc.bytes));
-    const txSimd = modSimd.createSender(payload, { preset: tc.preset, grid: tc.grid, filename: "grid.dat" });
-    const txScal = modScal.createSender(payload, { preset: tc.preset, grid: tc.grid, filename: "grid.dat" });
-    // Receivers start in AUTO grid + BALANCED preset to verify Corner BL auto-detection of BOTH!
-    const rxSimd = modSimd.createReceiver({ preset: AirgapPreset.BALANCED, grid: AirgapGrid.AUTO, maxTransferBytes: 131072 });
-    const rxScal = modScal.createReceiver({ preset: AirgapPreset.BALANCED, grid: AirgapGrid.AUTO, maxTransferBytes: 131072 });
+  // 2. Bit-Exact SIMD128 == Scalar Across Both Display Profiles (Universal & Fast IPS/OLED) + Clean & 50/50 Straddle!
+  for (const dp of [AirgapDisplayProfile.UNIVERSAL, AirgapDisplayProfile.FAST_IPS_OLED]) {
+    const dpName = dp === AirgapDisplayProfile.UNIVERSAL ? "Universal(28B)" : "FastIPS(32B)";
+    for (const straddle of [0, 1]) {
+      const bytes = straddle === 0 ? 54000 : 20480;
+      const payload = new Uint8Array(crypto.randomBytes(bytes));
+      const txSimd = modSimd.createSender(payload, { displayProfile: dp, filename: "../../photo.jpg" });
+      const txScal = modScal.createSender(payload, { displayProfile: dp, filename: "../../photo.jpg" });
+      // Unconfigured receivers MUST auto-detect displayProfile over the air via Boot142 marker4!
+      const rxSimd = modSimd.createReceiver({ maxTransferBytes: 131072 });
+      const rxScal = modScal.createReceiver({ maxTransferBytes: 131072 });
 
-    try {
-      let doneSimd = false;
-      let doneScal = false;
-      for (let f = 0; f < 20 && (!doneSimd || !doneScal); f++) {
-        txSimd.renderFrame(f, fbSimd, AirgapPixelFormat.RGBA8);
-        txScal.renderFrame(f, fbScal, AirgapPixelFormat.RGBA8);
-        ensure(Buffer.compare(fbSimd, fbScal) === 0, `${tc.label}: rendered RGBA frame ${f} SIMD128 != Scalar`);
+      const prevSimd = new Uint8Array(fbSimd.byteLength);
+      const prevScal = new Uint8Array(fbScal.byteLength);
+      const blendSimd = new Uint8Array(fbSimd.byteLength);
+      const blendScal = new Uint8Array(fbScal.byteLength);
 
-        const stSimd = rxSimd.ingestFrame(fbSimd, AIRGAP_DEFAULT_WIDTH, AIRGAP_DEFAULT_HEIGHT);
-        const stScal = rxScal.ingestFrame(fbScal, AIRGAP_DEFAULT_WIDTH, AIRGAP_DEFAULT_HEIGHT);
-        ensure(stSimd.status === stScal.status, `${tc.label}: status mismatch on frame ${f}`);
-        ensure(stSimd.stripsDecodedThisFrame === stScal.stripsDecodedThisFrame, `${tc.label}: strip count mismatch`);
-        ensure(stSimd.anchorsDetected === 4, `${tc.label}: expected 4 anchors`);
-        ensure(stSimd.detectedPreset === tc.preset, `${tc.label}: auto-detected preset mismatch`);
-        ensure(stSimd.detectedGrid === tc.grid, `${tc.label}: auto-detected grid mismatch (${stSimd.detectedGrid} != ${tc.grid})`);
-
-        if (stSimd.status === AirgapStatus.COMPLETE) doneSimd = true;
-        if (stScal.status === AirgapStatus.COMPLETE) doneScal = true;
-      }
-      ensure(doneSimd && doneScal, `${tc.label}: failed to complete round-trip`);
-
-      const outSimd = rxSimd.copyPayload();
-      const outScal = rxScal.copyPayload();
-      ensure(Buffer.compare(outSimd, payload) === 0, `${tc.label}: SIMD128 payload mismatch`);
-      ensure(Buffer.compare(outScal, payload) === 0, `${tc.label}: Scalar payload mismatch`);
-      console.log(`  WASM E2E ${tc.label.padEnd(22)} (${tc.bytes} B): SIMD128 == Scalar BIT-EXACT PASS`);
-    } finally {
-      txSimd.destroy();
-      txScal.destroy();
-      rxSimd.destroy();
-      rxScal.destroy();
-    }
-  }
-
-  // 3B. Bit-Exact 60 Hz 4,095-DoF DPW-Tree CONTINUOUS Round-Trip (Clean + 50/50 Straddle=1 Cross-Pair Blend!)
-  for (const straddle of [0, 1]) {
-    const bytes = straddle === 0 ? 48000 : 16384;
-    const payload = new Uint8Array(crypto.randomBytes(bytes));
-    const txSimd = modSimd.createSender(payload, { preset: AirgapPreset.CONTINUOUS, filename: "dpwtree.bin" });
-    const txScal = modScal.createSender(payload, { preset: AirgapPreset.CONTINUOUS, filename: "dpwtree.bin" });
-    const rxSimd = modSimd.createReceiver({ preset: AirgapPreset.BALANCED, grid: AirgapGrid.AUTO, maxTransferBytes: 131072 });
-    const rxScal = modScal.createReceiver({ preset: AirgapPreset.BALANCED, grid: AirgapGrid.AUTO, maxTransferBytes: 131072 });
-
-    const prevSimd = new Uint8Array(fbSimd.byteLength);
-    const prevScal = new Uint8Array(fbScal.byteLength);
-    const blendSimd = new Uint8Array(fbSimd.byteLength);
-    const blendScal = new Uint8Array(fbScal.byteLength);
-
-    try {
-      let doneSimd = false;
-      let doneScal = false;
-      if (straddle === 1) {
-        txSimd.renderFrame(0, prevSimd, AirgapPixelFormat.RGBA8);
-        txScal.renderFrame(0, prevScal, AirgapPixelFormat.RGBA8);
-        ensure(Buffer.compare(prevSimd, prevScal) === 0, "CONTINUOUS frame 0 SIMD128 != Scalar");
-      }
-
-      for (let pair = 0; pair < 24 && (!doneSimd || !doneScal); pair++) {
-        let inSimd = fbSimd;
-        let inScal = fbScal;
-        if (straddle === 0) {
-          txSimd.renderFrame(pair, fbSimd, AirgapPixelFormat.RGBA8);
-          txScal.renderFrame(pair, fbScal, AirgapPixelFormat.RGBA8);
-          ensure(Buffer.compare(fbSimd, fbScal) === 0, `CONTINUOUS frame ${pair} SIMD128 != Scalar`);
-        } else {
-          const fOdd = pair * 2 + 1;
-          const fNextEven = pair * 2 + 2;
-          txSimd.renderFrame(fOdd, prevSimd, AirgapPixelFormat.RGBA8);
-          txScal.renderFrame(fOdd, prevScal, AirgapPixelFormat.RGBA8);
-          txSimd.renderFrame(fNextEven, fbSimd, AirgapPixelFormat.RGBA8);
-          txScal.renderFrame(fNextEven, fbScal, AirgapPixelFormat.RGBA8);
-          ensure(Buffer.compare(prevSimd, prevScal) === 0, `CONTINUOUS odd frame ${fOdd} SIMD128 != Scalar`);
-          ensure(Buffer.compare(fbSimd, fbScal) === 0, `CONTINUOUS even frame ${fNextEven} SIMD128 != Scalar`);
-          for (let i = 0; i < blendSimd.byteLength; i++) {
-            blendSimd[i] = (prevSimd[i] + fbSimd[i] + 1) >> 1;
-            blendScal[i] = (prevScal[i] + fbScal[i] + 1) >> 1;
-          }
-          inSimd = blendSimd;
-          inScal = blendScal;
+      try {
+        let doneSimd = false;
+        let doneScal = false;
+        if (straddle === 1) {
+          txSimd.renderFrame(0, prevSimd, AirgapPixelFormat.RGBA8);
+          txScal.renderFrame(0, prevScal, AirgapPixelFormat.RGBA8);
+          ensure(Buffer.compare(prevSimd, prevScal) === 0, `${dpName} frame 0 SIMD128 != Scalar`);
         }
 
-        const stSimd = rxSimd.ingestFrame(inSimd, AIRGAP_DEFAULT_WIDTH, AIRGAP_DEFAULT_HEIGHT);
-        const stScal = rxScal.ingestFrame(inScal, AIRGAP_DEFAULT_WIDTH, AIRGAP_DEFAULT_HEIGHT);
-        ensure(stSimd.status === stScal.status, `CONTINUOUS(s=${straddle}): status mismatch at ${pair}`);
-        ensure(stSimd.stripsDecodedThisFrame === stScal.stripsDecodedThisFrame,
-               `CONTINUOUS(s=${straddle}): decoded unit count mismatch at ${pair}`);
-        ensure(stSimd.detectedPreset === AirgapPreset.CONTINUOUS, `CONTINUOUS(s=${straddle}): auto-detect preset failed`);
-        if (stSimd.status === AirgapStatus.COMPLETE) doneSimd = true;
-        if (stScal.status === AirgapStatus.COMPLETE) doneScal = true;
-      }
+        for (let pair = 0; pair < 24 && (!doneSimd || !doneScal); pair++) {
+          let inSimd = fbSimd;
+          let inScal = fbScal;
+          if (straddle === 0) {
+            txSimd.renderFrame(pair, fbSimd, AirgapPixelFormat.RGBA8);
+            txScal.renderFrame(pair, fbScal, AirgapPixelFormat.RGBA8);
+            ensure(Buffer.compare(fbSimd, fbScal) === 0, `${dpName} frame ${pair} SIMD128 != Scalar`);
+          } else {
+            const fOdd = pair * 2 + 1;
+            const fNextEven = pair * 2 + 2;
+            txSimd.renderFrame(fOdd, prevSimd, AirgapPixelFormat.RGBA8);
+            txScal.renderFrame(fOdd, prevScal, AirgapPixelFormat.RGBA8);
+            txSimd.renderFrame(fNextEven, fbSimd, AirgapPixelFormat.RGBA8);
+            txScal.renderFrame(fNextEven, fbScal, AirgapPixelFormat.RGBA8);
+            ensure(Buffer.compare(prevSimd, prevScal) === 0, `${dpName} odd ${fOdd} SIMD128 != Scalar`);
+            ensure(Buffer.compare(fbSimd, fbScal) === 0, `${dpName} even ${fNextEven} SIMD128 != Scalar`);
+            for (let i = 0; i < blendSimd.byteLength; i++) {
+              blendSimd[i] = (prevSimd[i] + fbSimd[i] + 1) >> 1;
+              blendScal[i] = (prevScal[i] + fbScal[i] + 1) >> 1;
+            }
+            inSimd = blendSimd;
+            inScal = blendScal;
+          }
 
-      ensure(doneSimd && doneScal, `CONTINUOUS(straddle=${straddle}) failed to complete`);
-      const dSimd = rxSimd.diagnostics();
-      const dScal = rxScal.diagnostics();
-      ensure(dSimd.framesLocked > 0 && dSimd.cornerMask === 0x3ff && dSimd.activeResampleGrid === 64,
-             `Unexpected diagnostics on Continuous loopback: ${JSON.stringify(dSimd)}`);
-      ensure(JSON.stringify(dSimd.levelDecodedTotal) === JSON.stringify(dScal.levelDecodedTotal),
-             "Continuous diagnostics SIMD128 != Scalar");
-      ensure(Buffer.compare(rxSimd.copyPayload(), payload) === 0, `CONTINUOUS(s=${straddle}) SIMD128 payload mismatch`);
-      ensure(Buffer.compare(rxScal.copyPayload(), payload) === 0, `CONTINUOUS(s=${straddle}) Scalar payload mismatch`);
-      console.log(`  WASM E2E Continuous DPW-Tree straddle=${straddle} (${bytes} B): SIMD128 == Scalar BIT-EXACT PASS`);
-    } finally {
-      txSimd.destroy();
-      txScal.destroy();
-      rxSimd.destroy();
-      rxScal.destroy();
+          const stSimd = rxSimd.ingestFrame(inSimd, AIRGAP_DEFAULT_WIDTH, AIRGAP_DEFAULT_HEIGHT);
+          const stScal = rxScal.ingestFrame(inScal, AIRGAP_DEFAULT_WIDTH, AIRGAP_DEFAULT_HEIGHT);
+          ensure(stSimd.status === stScal.status, `${dpName}(s=${straddle}): status mismatch at ${pair}`);
+          ensure(stSimd.unitsDecodedThisFrame === stScal.unitsDecodedThisFrame,
+                 `${dpName}(s=${straddle}): decoded unit count mismatch (${stSimd.unitsDecodedThisFrame} vs ${stScal.unitsDecodedThisFrame})`);
+          ensure(stSimd.detectedDisplayProfile === dp,
+                 `${dpName}(s=${straddle}): auto-detected displayProfile mismatch (${stSimd.detectedDisplayProfile} != ${dp})`);
+          if (stSimd.status === AirgapStatus.COMPLETE) doneSimd = true;
+          if (stScal.status === AirgapStatus.COMPLETE) doneScal = true;
+        }
+
+        ensure(doneSimd && doneScal, `${dpName}(straddle=${straddle}) failed to complete`);
+        const dSimd = rxSimd.diagnostics();
+        const dScal = rxScal.diagnostics();
+        ensure(dSimd.framesLocked > 0 && dSimd.cornerMask === 0x3ff && dSimd.activeResampleGrid === 64,
+               `Unexpected diagnostics: ${JSON.stringify(dSimd)}`);
+        ensure(JSON.stringify(dSimd.levelDecodedTotal) === JSON.stringify(dScal.levelDecodedTotal),
+               `${dpName} diagnostics SIMD128 != Scalar`);
+        ensure(rxSimd.manifest().filename === "photo.jpg" && rxSimd.manifest().displayProfile === dp,
+               `Manifest mismatch: ${JSON.stringify(rxSimd.manifest())}`);
+        ensure(Buffer.compare(rxSimd.copyPayload(), payload) === 0, `${dpName} SIMD128 payload mismatch`);
+        ensure(Buffer.compare(rxScal.copyPayload(), payload) === 0, `${dpName} Scalar payload mismatch`);
+        console.log(`  WASM E2E ${dpName} straddle=${straddle} (${bytes} B): SIMD128 == Scalar BIT-EXACT PASS`);
+      } finally {
+        txSimd.destroy();
+        txScal.destroy();
+        rxSimd.destroy();
+        rxScal.destroy();
+      }
     }
   }
 
-  // 4. Bit-Exact Two-Laptop Adaptive Optical Beacon Handshake (SIMD128 == Scalar)
+  // 3. Bit-Exact Two-Laptop Self-Contained Dual-Bullseye + SipHash-2-4 Return Beacon Handshake
   {
-    const payload = new Uint8Array(crypto.randomBytes(65536));
+    const payload = new Uint8Array(crypto.randomBytes(40960));
     const sOpts = {
-      preset: AirgapPreset.SAFE,
-      grid: AirgapGrid.WIDE_104X60,
-      flags: AirgapFlags.ADAPTIVE_STREAM,
+      displayProfile: AirgapDisplayProfile.FAST_IPS_OLED,
+      flags: AirgapFlags.ENABLE_BEACON_RX,
       maxCameraWidth: 640,
       maxCameraHeight: 320,
       filename: "duplex.bin",
     };
     const txSimd = modSimd.createSender(payload, sOpts);
     const txScal = modScal.createSender(payload, sOpts);
-    const rxSimd = modSimd.createReceiver({ preset: AirgapPreset.BALANCED, grid: AirgapGrid.AUTO, maxTransferBytes: 131072 });
-    const rxScal = modScal.createReceiver({ preset: AirgapPreset.BALANCED, grid: AirgapGrid.AUTO, maxTransferBytes: 131072 });
+    const rxSimd = modSimd.createReceiver({ maxTransferBytes: 131072 });
+    const rxScal = modScal.createReceiver({ maxTransferBytes: 131072 });
 
     const bcnSimd = new Uint8Array(640 * 320 * 4);
     const bcnScal = new Uint8Array(640 * 320 * 4);
 
     try {
-      let steppedUpDense = false;
-      let steppedDownCoarse = false;
       let autoStopped = false;
-
-      for (let f = 0; f < 32 && !autoStopped; f++) {
+      for (let f = 0; f < 16 && !autoStopped; f++) {
         txSimd.renderFrame(f, fbSimd, AirgapPixelFormat.RGBA8);
         txScal.renderFrame(f, fbScal, AirgapPixelFormat.RGBA8);
         ensure(Buffer.compare(fbSimd, fbScal) === 0, `Duplex frame ${f} SIMD128 != Scalar`);
 
         const stS = rxSimd.ingestFrame(fbSimd, AIRGAP_DEFAULT_WIDTH, AIRGAP_DEFAULT_HEIGHT);
         const stC = rxScal.ingestFrame(fbScal, AIRGAP_DEFAULT_WIDTH, AIRGAP_DEFAULT_HEIGHT);
-        ensure(stS.status === stC.status && stS.detectedGrid === stC.detectedGrid, `Duplex rx mismatch at f=${f}`);
+        ensure(stS.status === stC.status, `Duplex rx mismatch at f=${f}`);
 
-        let bStateS = rxSimd.feedback();
-        let bStateC = rxScal.feedback();
-        ensure(bStateS.feedbackBits16 === bStateC.feedbackBits16, `Duplex feedbackBits16 mismatch at f=${f}`);
-
-        // Inject synthetic across-the-room recommendation at f === 3 to verify 1-beacon step DOWN to COARSE in WASM too!
-        if (f === 2 && !bStateS.ackDone) {
-          bStateS = { ...bStateS, recommendedGrid: AirgapGrid.COARSE_69X40, recommendedPreset: AirgapPreset.SAFE };
-          bStateC = { ...bStateC, recommendedGrid: AirgapGrid.COARSE_69X40, recommendedPreset: AirgapPreset.SAFE };
-        }
+        const bStateS = rxSimd.feedback();
+        const bStateC = rxScal.feedback();
+        ensure(bStateS.sha256Tag === bStateC.sha256Tag && bStateS.ackDone === bStateC.ackDone,
+               `Duplex feedback mismatch at f=${f}`);
 
         modSimd.renderBeacon(bStateS, 640, 320, bcnSimd, AirgapPixelFormat.RGBA8);
         modScal.renderBeacon(bStateC, 640, 320, bcnScal, AirgapPixelFormat.RGBA8);
@@ -390,18 +301,14 @@ async function main() {
         const fbResS = txSimd.ingestBeacon(bcnSimd, 640, 320, AirgapPixelFormat.RGBA8);
         const fbResC = txScal.ingestBeacon(bcnScal, 640, 320, AirgapPixelFormat.RGBA8);
         ensure(JSON.stringify(fbResS) === JSON.stringify(fbResC), `ingestBeacon result SIMD128 != Scalar at f=${f}`);
-        ensure(fbResS.beaconDetected, `Expected return beacon detected at f=${f}`);
+        ensure(fbResS.beaconDetected && fbResS.peerRxLocked, `Expected locked return beacon detected at f=${f}`);
 
-        if (fbResS.activeGrid === AirgapGrid.DENSE_208X120) steppedUpDense = true;
-        if (fbResS.activeGrid === AirgapGrid.COARSE_69X40) steppedDownCoarse = true;
         if (fbResS.transferComplete) autoStopped = true;
       }
 
-      ensure(steppedUpDense, "Expected WASM duplex handshake to step UP to DENSE_208X120");
-      ensure(steppedDownCoarse, "Expected WASM duplex handshake to step DOWN to COARSE_69X40");
-      ensure(autoStopped, "Expected WASM duplex handshake to auto-stop on verified SHA-256 ACK");
+      ensure(autoStopped, "Expected WASM duplex handshake to auto-stop on verified SipHash-2-4 + SHA-256 ACK");
       ensure(Buffer.compare(rxSimd.copyPayload(), payload) === 0, "Duplex payload mismatch");
-      console.log("  WASM Duplex 2-Laptop Adaptive Beacon Handshake (64 KiB): SIMD128 == Scalar BIT-EXACT PASS");
+      console.log("  WASM Duplex 2-Laptop Dual-Bullseye SipHash-2-4 Beacon Handshake (64 KiB): SIMD128 == Scalar BIT-EXACT PASS");
     } finally {
       txSimd.destroy();
       txScal.destroy();
@@ -410,14 +317,8 @@ async function main() {
     }
   }
 
-  // 5. [R4-AIR-P1-02] WASM-Memory-Backed TypedArray Views Surviving memory.grow() +
-  //    B-BUG-P2-34 32 MiB createSender + AG-P0-01 frameSeq=600 Cold-Join Continuous Parity!
+  // 4. Detached-Buffer Growth Safety, 32 MiB Boundary, Round-6 Overlap/Subarray Guards & frameSeq=600 Cold-Join
   {
-    expectThrows(() => modSimd.createSender(new Uint8Array(16), { preset: -1 }), RangeError, "negative preset opt");
-    expectThrows(() => modSimd.createSender(new Uint8Array(16), { sessionSeed: NaN }), RangeError, "NaN sessionSeed opt");
-    expectThrows(() => modSimd.createReceiver({ grid: 1.5 }), RangeError, "non-integer grid opt");
-
-    // Fresh WASM module instance (initial small linear memory) to guarantee memory.grow() detaches caller views!
     const modFresh = await loadAirgapWasm(simdBytes);
     const wasmPtr = modFresh.exports.malloc(8192) >>> 0;
     ensure(wasmPtr !== 0, "malloc(8192) inside fresh WASM memory");
@@ -429,26 +330,23 @@ async function main() {
     try {
       const jsPayload = new Uint8Array(crypto.randomBytes(6144));
       new Uint8Array(modFresh.exports.memory.buffer, wasmPtr, 6144).set(jsPayload);
-      const wasmBackedPayload = new Uint8Array(modFresh.exports.memory.buffer, wasmPtr, 6144);
-      const wasmBackedI16 = new Int16Array(modFresh.exports.memory.buffer, wasmPtr + 6144, 64);
-      for (let i = 0; i < 64; i++) wasmBackedI16[i] = (i * 37) - 1000;
 
-      // sha256, crc32c, fwht8x8 on WASM-backed views
-      const hWasmView = modFresh.sha256(wasmBackedPayload);
-      const hJsView = modSimd.sha256(jsPayload);
-      ensure(Buffer.compare(hWasmView, hJsView) === 0, "sha256 WASM-backed view mismatch");
-      ensure(modFresh.crc32c(wasmBackedPayload) === modSimd.crc32c(jsPayload), "crc32c WASM-backed view mismatch");
-      const wRes = modFresh.fwht8x8(wasmBackedI16);
-      ensure(wRes.length === 64, "fwht8x8 WASM-backed view failed");
+      // byteOffset === 0 / stack-overlapping outBuffer MUST throw RangeError!
+      const padPtr = modFresh.exports.malloc(AIRGAP_DEFAULT_WIDTH * AIRGAP_DEFAULT_HEIGHT * 4) >>> 0;
+      const txTmp = modFresh.createSender(jsPayload, { filename: "stack.bin" });
+      const badStackOut = new Uint8Array(modFresh.exports.memory.buffer, 0, AIRGAP_DEFAULT_WIDTH * AIRGAP_DEFAULT_HEIGHT * 4);
+      expectThrows(() => txTmp.renderFrame(0, badStackOut), RangeError, "byteOffset === 0 stack overlap outBuffer");
+      txTmp.destroy();
+      modFresh.exports.free(padPtr);
 
-      // Allocate a 4 MiB WASM-backed payload view inside fresh memory so createSender MUST trigger memory.grow()!
+      // Allocate a 4 MiB WASM-backed payload view inside fresh memory so createSender triggers memory.grow()!
       const bigPtr = modFresh.exports.malloc(4 * 1024 * 1024) >>> 0;
       ensure(bigPtr !== 0, "malloc(4 MiB) inside fresh WASM memory");
       const prevBuf = modFresh.exports.memory.buffer;
       const bigWasmView = new Uint8Array(prevBuf, bigPtr, 4 * 1024 * 1024);
-      bigWasmView[0] = 0xAA;
+      bigWasmView[0] = 0xaa;
       bigWasmView[4 * 1024 * 1024 - 1] = 0x55;
-      txBig = modFresh.createSender(bigWasmView, { preset: AirgapPreset.TURBO, filename: "big4m.bin" });
+      txBig = modFresh.createSender(bigWasmView, { filename: "big4m.bin" });
       ensure(modFresh.exports.memory.buffer !== prevBuf && bigWasmView.byteLength === 0,
              "Expected createSender(4 MiB WASM view) to trigger memory.grow() and detach bigWasmView");
       ensure(txBig.manifest().fileBytes === 4 * 1024 * 1024, "4 MiB detached-view manifest mismatch");
@@ -457,21 +355,14 @@ async function main() {
       modFresh.exports.free(bigPtr);
 
       const freshWasmPayload = new Uint8Array(modFresh.exports.memory.buffer, wasmPtr, 6144);
-      txWasm = modFresh.createSender(freshWasmPayload, {
-        preset: AirgapPreset.CONTINUOUS,
-        maxTransferBytes: 131072,
-        filename: "grow.bin",
-      });
-      txScal = modScal.createSender(jsPayload, {
-        preset: AirgapPreset.CONTINUOUS,
-        maxTransferBytes: 131072,
-        filename: "grow.bin",
-      });
-      ensure(txWasm.manifest().sha256Hex === txScal.manifest().sha256Hex, "WASM-backed createSender manifest SHA-256 mismatch after memory.grow()!");
+      txWasm = modFresh.createSender(freshWasmPayload, { maxTransferBytes: 131072, filename: "grow.bin" });
+      txScal = modScal.createSender(jsPayload, { maxTransferBytes: 131072, filename: "grow.bin" });
+      ensure(txWasm.manifest().sha256Hex === txScal.manifest().sha256Hex,
+             "WASM-backed createSender manifest SHA-256 mismatch after memory.grow()!");
 
-      // Cold-join starting at frameSeq = 600 (> 8.53 s AG-P0-01 pilot boundary!)
-      rxSimd = modSimd.createReceiver({ preset: AirgapPreset.BALANCED, grid: AirgapGrid.AUTO, maxTransferBytes: 131072 });
-      rxScal = modScal.createReceiver({ preset: AirgapPreset.BALANCED, grid: AirgapGrid.AUTO, maxTransferBytes: 131072 });
+      // Cold-join starting at frameSeq = 600
+      rxSimd = modSimd.createReceiver({ maxTransferBytes: 131072 });
+      rxScal = modScal.createReceiver({ maxTransferBytes: 131072 });
       let doneS = false;
       let doneC = false;
       for (let f = 600; f < 616 && (!doneS || !doneC); f++) {
@@ -493,33 +384,59 @@ async function main() {
       modFresh.exports.free(wasmPtr);
     }
 
-    // B-BUG-P2-34: Full 32 MiB (33,554,432 B) createSender without default maxTransferBytes + 4096 overflow!
+    // Full 32 MiB (33,554,432 B) createSender boundary + Round-6 bad-number & detached-buffer guards
     const full32M = new Uint8Array(33554432);
     full32M[0] = 0x42;
     full32M[33554431] = 0x99;
-    const s32 = modSimd.createSender(full32M, { preset: AirgapPreset.TURBO, filename: "32mib.bin" });
+    const s32 = modSimd.createSender(full32M, { filename: "32mib.bin" });
     try {
       ensure(s32.manifest().fileBytes === 33554432, "32 MiB manifest fileBytes mismatch");
     } finally {
       s32.destroy();
     }
-    console.log("  WASM Detached-Buffer Growth Safety, 32 MiB Boundary & frameSeq=600 Cold-Join: PASS");
+
+    const tinyPay = new Uint8Array([1, 2, 3, 4]);
+    const rxB = modSimd.createReceiver({ maxCameraWidth: 640, maxCameraHeight: 360, maxTransferBytes: 16384 });
+    const txB = modSimd.createSender(tinyPay, { flags: AirgapFlags.ENABLE_BEACON_RX, maxCameraWidth: 640, maxCameraHeight: 360 });
+    try {
+      const bigBuf = new Uint8Array(9000 * 120 * 4);
+      for (const badNum of [NaN, Infinity, -Infinity, -1, 1.5, 0x100000000]) {
+        expectThrows(() => txB.renderFrame(badNum), RangeError, `renderFrame(${badNum})`);
+        expectThrows(() => rxB.ingestFrame(bigBuf, badNum, 240), RangeError, `ingestFrame w=${badNum}`);
+        expectThrows(() => rxB.ingestFrame(bigBuf, 320, badNum), RangeError, `ingestFrame h=${badNum}`);
+        expectThrows(() => rxB.ingestFrame(bigBuf, 320, 240, AirgapPixelFormat.RGBA8, badNum), RangeError, `ingestFrame stride=${badNum}`);
+        expectThrows(() => txB.ingestBeacon(bigBuf, badNum, 240), RangeError, `ingestBeacon w=${badNum}`);
+      }
+      expectThrows(() => rxB.ingestFrame(bigBuf, 9000, 120), RangeError, "ingestFrame width > 8192");
+      expectThrows(() => txB.ingestBeacon(bigBuf, 9000, 120), RangeError, "ingestBeacon width > 8192");
+      expectThrows(() => rxB.ingestFrame(bigBuf, 320, 240, AirgapPixelFormat.RGBA8, 320 * 4 - 1), RangeError, "tight strideBytes");
+      expectThrows(() => txB.ingestBeacon(bigBuf, 320, 240, AirgapPixelFormat.RGBA8, 320 * 4 - 1), RangeError, "beacon tight strideBytes");
+
+      const detAb = new ArrayBuffer(64);
+      const detU8 = new Uint8Array(detAb);
+      structuredClone(detAb, { transfer: [detAb] });
+      expectThrows(() => modSimd.createSender(detU8), TypeError, "createSender detached view");
+      expectThrows(() => rxB.ingestFrame(detU8, 160, 120), TypeError, "ingestFrame detached view");
+    } finally {
+      rxB.destroy();
+      txB.destroy();
+    }
+    console.log("  WASM Detached-Buffer Growth Safety, Round-6 Overlap/NaN Guards, 32 MiB & frameSeq=600 Cold-Join: PASS");
   }
 
-
-  // 6. V8 WASM SIMD128 1080x768 Continuous Latency Gate (<= 8.0 ms/frame) & frameSeq=65536 Rollover Parity
+  // 5. V8 WASM SIMD128 1080x768 Continuous Latency Gate (<= 3.00 ms/frame) & frameSeq=65536 Rollover Parity
   {
     const camW = 1080, camH = 768;
     const dw = 796, dh = 460, x0 = 142, y0 = 154; // ~30.6 px/tile mobile viewport
-    const payload = new Uint8Array(crypto.randomBytes(16384));
-    const tx = modSimd.createSender(payload, { preset: AirgapPreset.CONTINUOUS, filename: "lat.bin" });
-    const rxSimd = modSimd.createReceiver({ preset: AirgapPreset.CONTINUOUS, maxCameraWidth: camW, maxCameraHeight: camH, maxTransferBytes: 65536 });
-    const rxScal = modScal.createReceiver({ preset: AirgapPreset.CONTINUOUS, maxCameraWidth: camW, maxCameraHeight: camH, maxTransferBytes: 65536 });
+    const payload = new Uint8Array(crypto.randomBytes(40960));
+    const tx = modSimd.createSender(payload, { filename: "lat.bin" });
+    const rxSimd = modSimd.createReceiver({ maxCameraWidth: camW, maxCameraHeight: camH, maxTransferBytes: 131072 });
+    const rxScal = modScal.createReceiver({ maxCameraWidth: camW, maxCameraHeight: camH, maxTransferBytes: 131072 });
     try {
       const disp = new Uint8Array(AIRGAP_DEFAULT_WIDTH * AIRGAP_DEFAULT_HEIGHT * 4);
       const camFrames = [];
       for (let f = 0; f < 16; f++) {
-        tx.renderFrame(65534 + f, disp, AirgapPixelFormat.RGBA8);
+        tx.renderFrame(65530 + f, disp, AirgapPixelFormat.RGBA8);
         const cam = new Uint8Array(camW * camH * 4);
         cam.fill(20);
         for (let cy = 0; cy < camH; cy++) {
@@ -527,7 +444,6 @@ async function main() {
             cam[(cy * camW + cx) * 4 + 3] = 255;
           }
         }
-        // Box-area downsample 1664x960 -> 796x460 inside 1080x768
         for (let dy = 0; dy < dh; dy++) {
           const sy0 = Math.floor((dy * AIRGAP_DEFAULT_HEIGHT) / dh);
           const sy1 = Math.max(sy0 + 1, Math.min(AIRGAP_DEFAULT_HEIGHT, Math.ceil(((dy + 1) * AIRGAP_DEFAULT_HEIGHT) / dh)));
@@ -553,29 +469,35 @@ async function main() {
       }
 
       // Warm V8 TurboFan JIT
-      const rxWarm = modSimd.createReceiver({ preset: AirgapPreset.CONTINUOUS, maxCameraWidth: camW, maxCameraHeight: camH, maxTransferBytes: 65536 });
-      for (let i = 0; i < 4; i++) rxWarm.ingestFrame(camFrames[i], camW, camH);
-      rxWarm.destroy();
+      for (let w = 0; w < 2; w++) {
+        const rxWarm = modSimd.createReceiver({ maxCameraWidth: camW, maxCameraHeight: camH, maxTransferBytes: 131072 });
+        for (let i = 0; i < 8; i++) rxWarm.ingestFrame(camFrames[i], camW, camH);
+        rxWarm.destroy();
+      }
 
       const times = [];
+      const simdLog = [];
       let doneS = false, doneC = false;
       for (let i = 0; i < camFrames.length; i++) {
         const t0 = performance.now();
         const stS = rxSimd.ingestFrame(camFrames[i], camW, camH);
         times.push(performance.now() - t0);
+        simdLog.push(stS);
+        if (stS.status === AirgapStatus.COMPLETE) { doneS = true; break; }
+      }
+      for (let i = 0; i < simdLog.length; i++) {
         const stC = rxScal.ingestFrame(camFrames[i], camW, camH);
-        ensure(stS.status === stC.status && stS.stripsDecodedThisFrame === stC.stripsDecodedThisFrame,
-               `1080x768 SIMD128 != Scalar parity mismatch at frameSeq=${65534 + i}`);
-        if (stS.status === AirgapStatus.COMPLETE) doneS = true;
+        const stS = simdLog[i];
+        ensure(stS.status === stC.status && stS.unitsDecodedThisFrame === stC.unitsDecodedThisFrame,
+               `1080x768 SIMD128 != Scalar parity mismatch at frameSeq=${65530 + i}`);
         if (stC.status === AirgapStatus.COMPLETE) doneC = true;
-        if (doneS && doneC) break;
       }
       ensure(doneS && doneC, "1080x768 frameSeq=65534.. rollover failed to complete");
       ensure(Buffer.compare(rxSimd.copyPayload(), payload) === 0, "1080x768 payload mismatch");
       const steady = times.length > 1 ? times.slice(1) : times;
       const steadyMeanMs = steady.reduce((a, b) => a + b, 0) / steady.length;
-      console.log(`  WASM SIMD128 1080x768 Continuous Latency (${steadyMeanMs.toFixed(2)} ms/frame <= 3.50 ms) & frameSeq=65536 Rollover: PASS`);
-      ensure(steadyMeanMs <= 3.5, `WASM SIMD128 1080x768 steady latency ${steadyMeanMs.toFixed(2)} ms exceeded 3.50 ms budget`);
+      console.log(`  WASM SIMD128 1080x768 Continuous Latency (${steadyMeanMs.toFixed(2)} ms/frame <= 3.00 ms) & frameSeq=65536 Rollover: PASS`);
+      ensure(steadyMeanMs <= 3.0, `WASM SIMD128 1080x768 steady latency ${steadyMeanMs.toFixed(2)} ms exceeded 3.00 ms budget`);
     } finally {
       tx.destroy();
       rxSimd.destroy();
@@ -583,13 +505,13 @@ async function main() {
     }
   }
 
-  // 7. Upper-Left Close-Up -> Full-Screen Pull-Back + 18 FPS + Live-iPhone 1080x952 (DN 79..247, alpha=0.342) >=95% Lock & Shell SNR Parity
+  // 6. Upper-Left Close-Up -> Full-Screen Pull-Back + 18 FPS + Live-iPhone 1080x952 (DN 79..247, alpha=0.342) >=95% Lock & Shell SNR Parity
   {
     const camW = 1080, camH = 952;
     const payload = new Uint8Array(crypto.randomBytes(36864));
-    const tx = modSimd.createSender(payload, { preset: AirgapPreset.CONTINUOUS, filename: "iphone.bin" });
-    const rxSimd = modSimd.createReceiver({ preset: AirgapPreset.BALANCED, grid: AirgapGrid.AUTO, maxCameraWidth: 1280, maxCameraHeight: 960, maxTransferBytes: 65536 });
-    const rxScal = modScal.createReceiver({ preset: AirgapPreset.BALANCED, grid: AirgapGrid.AUTO, maxCameraWidth: 1280, maxCameraHeight: 960, maxTransferBytes: 65536 });
+    const tx = modSimd.createSender(payload, { filename: "iphone.bin" });
+    const rxSimd = modSimd.createReceiver({ maxCameraWidth: 1280, maxCameraHeight: 960, maxTransferBytes: 65536 });
+    const rxScal = modScal.createReceiver({ maxCameraWidth: 1280, maxCameraHeight: 960, maxTransferBytes: 65536 });
     try {
       const f0 = new Uint8Array(AIRGAP_DEFAULT_WIDTH * AIRGAP_DEFAULT_HEIGHT * 4);
       const f1 = new Uint8Array(f0.byteLength);
@@ -625,7 +547,6 @@ async function main() {
       let lockedFull = 0, totalFull = 0, sawCloseup = false;
       let doneS = false, doneC = false;
       for (let cap = 0; cap < 48 && (!doneS || !doneC); cap++) {
-        // 18.1 FPS RX against 60 Hz TX starting at 4088 (crosses 4095 -> 4096 mod-3 epoch wrap!)
         const bf = 4088 + Math.floor(cap * 3.315);
         tx.renderFrame(bf, f0, AirgapPixelFormat.RGBA8);
         tx.renderFrame(bf + 1, f1, AirgapPixelFormat.RGBA8);
@@ -638,10 +559,8 @@ async function main() {
         }
 
         if (cap < 3) {
-          // Upper-left close-up filling entire 1080x952 viewport (~120 px/tile)
           renderSubRectToCam(fb, 0, 0, 560, 490, cam, camW, camH, 0, 0, camW, camH);
         } else if (cap < 7) {
-          // Smooth pull-back to full-screen
           const t = (cap - 2) / 4.0;
           const sw = 560 + t * (1664 - 560);
           const sh = 490 + t * (960 - 490);
@@ -657,7 +576,7 @@ async function main() {
         const stS = rxSimd.ingestFrame(cam, camW, camH);
         const stC = rxScal.ingestFrame(cam, camW, camH);
         ensure(stS.status === stC.status && stS.anchorsDetected === stC.anchorsDetected &&
-               stS.stripsDecodedThisFrame === stC.stripsDecodedThisFrame,
+               stS.unitsDecodedThisFrame === stC.unitsDecodedThisFrame,
                `Zoom-out/18FPS SIMD128 != Scalar mismatch at cap=${cap}`);
         const dgS = rxSimd.diagnostics();
         if (cap < 3 && dgS.tilesCropped > 150) sawCloseup = true;
@@ -685,69 +604,79 @@ async function main() {
     }
   }
 
-  // 8. [AG-P0-01 / AG-P0-02 / AG-P1-WASM] Zero-Option Continuous Default (> 1 MiB Payload Cap Parity)
-  //    & Premature DONE Beacon Rejection Gate
+  // 7. Zero-Option Default (1.1 MiB > 1 MiB Cap) & Premature / Foreign-Tag DONE Beacon Rejection Gate
   {
-    const bigBytes = 1100000; // > 1 MiB (1,048,576 B) old createReceiver cap!
+    const bigBytes = 1100000;
     const bigPayload = new Uint8Array(bigBytes);
     for (let i = 0; i < bigBytes; i++) bigPayload[i] = (i * 73 + (i >>> 10) * 19 + 7) & 0xff;
 
     const txDef = modSimd.createSender(bigPayload);
     const rxDef = modSimd.createReceiver();
     try {
-      ensure(txDef.manifest().preset === AirgapPreset.CONTINUOUS,
-             `Expected default createSender preset=CONTINUOUS, got ${txDef.manifest().preset}`);
+      ensure(txDef.manifest().displayProfile === AirgapDisplayProfile.UNIVERSAL,
+             `Expected default createSender displayProfile=UNIVERSAL, got ${txDef.manifest().displayProfile}`);
       ensure(txDef.manifest().fileBytes === bigBytes, "1.1 MiB default sender manifest mismatch");
 
       let done = false;
-      for (let f = 0; f < 270 && !done; f++) {
+      for (let f = 0; f < 160 && !done; f++) {
         txDef.renderFrame(f, fbSimd, AirgapPixelFormat.RGBA8);
         const st = rxDef.ingestFrame(fbSimd, AIRGAP_DEFAULT_WIDTH, AIRGAP_DEFAULT_HEIGHT);
         ensure(st.status >= 0, `1.1 MiB default transfer error at frame ${f}: ${st.status}`);
         if (st.status === AirgapStatus.COMPLETE) done = true;
       }
-      ensure(done, "1.1 MiB zero-option Continuous transfer failed to complete (createReceiver maxTransferBytes cap mismatch)");
+      ensure(done, "1.1 MiB zero-option Continuous transfer failed to complete");
       ensure(Buffer.compare(rxDef.copyPayload(), bigPayload) === 0, "1.1 MiB zero-option payload SHA-256 mismatch");
     } finally {
       txDef.destroy();
       rxDef.destroy();
     }
 
-    // Premature DONE beacon rejection on 50,000 B Continuous + ADAPTIVE_STREAM sender
+    // Premature DONE & Foreign-Tag DONE beacon rejection on 50,000 B sender
     const p50k = new Uint8Array(crypto.randomBytes(50000));
-    const txAda = modSimd.createSender(p50k, {
-      flags: AirgapFlags.ADAPTIVE_STREAM,
+    const txBcn = modSimd.createSender(p50k, {
+      flags: AirgapFlags.ENABLE_BEACON_RX,
       maxCameraWidth: 640,
       maxCameraHeight: 320,
     });
     try {
-      const man = txAda.manifest();
-      const tag10 = ((man.sha256[0] << 2) | (man.sha256[1] >>> 6)) & 0x3ff;
-      const bcn = modSimd.renderBeacon({
-        recommendedGrid: AirgapGrid.COARSE_69X40,
-        recommendedPreset: AirgapPreset.SAFE,
+      const man = txBcn.manifest();
+      const tag16 = ((man.sha256[0] << 8) | man.sha256[1]) & 0xffff;
+      const bcnOk = modSimd.renderBeacon({
         rxLocked: true,
         ackDone: true,
-        sha256Tag: tag10,
+        detectedDisplayProfile: AirgapDisplayProfile.UNIVERSAL,
+        sha256Tag: tag16,
+      }, 640, 320);
+      const bcnForeign = modSimd.renderBeacon({
+        rxLocked: true,
+        ackDone: true,
+        detectedDisplayProfile: AirgapDisplayProfile.UNIVERSAL,
+        sha256Tag: (tag16 ^ 0x1234) & 0xffff,
       }, 640, 320);
 
-      // Frame 0 (8,552 B < 50,000 B): colliding DONE beacon MUST NOT trigger transferComplete or gridOrPresetChanged!
-      txAda.renderFrame(0, fbSimd, AirgapPixelFormat.RGBA8);
-      const r0 = txAda.ingestBeacon(bcn, 640, 320);
-      ensure(r0.beaconDetected && !r0.transferComplete && !r0.gridOrPresetChanged,
-             `Unexpected early Continuous DONE completion after 1 frame: ${JSON.stringify(r0)}`);
+      // Frame 0 (~13.7 KiB < 50 KiB): premature DONE beacon MUST NOT trigger transferComplete!
+      txBcn.renderFrame(0, fbSimd, AirgapPixelFormat.RGBA8);
+      const r0 = txBcn.ingestBeacon(bcnOk, 640, 320);
+      ensure(r0.beaconDetected && !r0.transferComplete,
+             `Unexpected early DONE completion after 1 frame: ${JSON.stringify(r0)}`);
 
-      for (let f = 1; f < 6; f++) txAda.renderFrame(f, fbSimd, AirgapPixelFormat.RGBA8);
-      const r6 = txAda.ingestBeacon(bcn, 640, 320);
-      ensure(r6.beaconDetected && r6.transferComplete && !r6.gridOrPresetChanged && r6.status === AirgapStatus.COMPLETE,
-             `Expected Continuous DONE completion after 6 frames (51,312 >= 50,000 B): ${JSON.stringify(r6)}`);
+      for (let f = 1; f < 5; f++) txBcn.renderFrame(f, fbSimd, AirgapPixelFormat.RGBA8);
+      // Foreign SHA-256 tag MUST NOT trigger transferComplete even after 5 frames!
+      const rForeign = txBcn.ingestBeacon(bcnForeign, 640, 320);
+      ensure(rForeign.beaconDetected && !rForeign.transferComplete,
+             `Foreign tag DONE beacon falsely completed transfer: ${JSON.stringify(rForeign)}`);
+
+      // Matching SHA-256 tag after >= 50 KiB emitted MUST complete cleanly!
+      const rDone = txBcn.ingestBeacon(bcnOk, 640, 320);
+      ensure(rDone.beaconDetected && rDone.transferComplete && rDone.status === AirgapStatus.COMPLETE,
+             `Expected DONE completion after 5 frames: ${JSON.stringify(rDone)}`);
     } finally {
-      txAda.destroy();
+      txBcn.destroy();
     }
-    console.log("  WASM Zero-Option Continuous Default (1.1 MiB > 1 MiB Cap) & Premature DONE Rejection: PASS");
+    console.log("  WASM Zero-Option Default (1.1 MiB) & Premature/Foreign DONE Rejection: PASS");
   }
 
-  console.log("test_node.mjs: ALL WASM SIMD128 == SCALAR & HOSTILE CONTRACT GATES PASSED");
+  console.log("test_node.mjs: ALL AIRGAP_4.0 WASM SIMD128 == SCALAR & HOSTILE CONTRACT GATES PASSED");
 }
 
 main().catch((err) => {

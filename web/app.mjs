@@ -1,5 +1,5 @@
 /*
- * purrfec-airgap (AIRGAP_1.0 v3.0.0) — Zero-Dependency Offline Browser Any-Crop & Duplex App
+ * purrfec-airgap (AIRGAP_4.0 v4.0.0) — Zero-Dependency Offline Browser Any-Crop & Duplex App
  * Copyright (c) 2026 Christopher A. Taylor.  All rights reserved.
  * SPDX-License-Identifier: BSD-3-Clause
  */
@@ -7,8 +7,7 @@
 import {
   AIRGAP_DEFAULT_WIDTH,
   AIRGAP_DEFAULT_HEIGHT,
-  AirgapPreset,
-  AirgapGrid,
+  AirgapDisplayProfile,
   AirgapFlags,
   AirgapBackend,
   AirgapPixelFormat,
@@ -18,14 +17,9 @@ import {
 import { createQrSvgElement } from "./qr.mjs";
 
 const SECRET_PHOTO_REL = "./secret-photo.jpg";
-
-const PRESET_NAMES = ["Safe (K=3)", "Balanced (K=2)", "Turbo (K=2)", "Naive", "Continuous (91-Hub 5-Shell)"];
-const GRID_NAMES = {
-  0: "Auto",
-  1: "Coarse 69×40 (24px)",
-  2: "Wide 104×60 (16px)",
-  3: "Medium 138×80 (12px)",
-  4: "Dense 208×120 (8px)",
+const DISPLAY_PROFILE_NAMES = {
+  [AirgapDisplayProfile.UNIVERSAL]: "Universal (28 B/tile · VA-LCD Safe)",
+  [AirgapDisplayProfile.FAST_IPS_OLED]: "Fast IPS / OLED (32 B/tile · Dual-H16)",
 };
 
 const MAX_CAMERA_AXIS = 1920;
@@ -37,7 +31,6 @@ const LOCK_MODE_NAMES = ["None", "1-Anchor Close-Up", "2-Hub Partial", "91-Hub L
 const REGION_LABELS = ["TL", "TR", "BR", "BL", "CL", "CR", "CT", "CB", "QL", "QR"];
 const SHELL_KEYS = ["Sm1", "Sfar", "S0", "S1", "S2"];
 
-// Minimal valid WASM SIMD128 probe (v128.const 0; drop)
 const WASM_SIMD128_PROBE = new Uint8Array([
   0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
   0x01, 0x04, 0x01, 0x60, 0x00, 0x00, 0x03, 0x02,
@@ -75,8 +68,7 @@ let txNextTickMs = 0;
 let txStartMs = 0;
 let txImageData = null;
 let txRgbaView = null;
-let txActiveGrid = AirgapGrid.DENSE_208X120;
-let txActivePreset = AirgapPreset.CONTINUOUS;
+let txActiveProfile = AirgapDisplayProfile.UNIVERSAL;
 
 let txBeaconStream = null;
 let txBeaconEnabled = false;
@@ -115,8 +107,25 @@ function hexShort(u8) {
   return Array.from(u8.slice(0, 8), (b) => b.toString(16).padStart(2, "0")).join("") + "…";
 }
 
+function sanitizeDownloadFilename(rawName, fallback = "recovered.bin") {
+  let s = String(rawName || "");
+  const nul = s.indexOf("\0");
+  if (nul >= 0) s = s.slice(0, nul);
+  const slash = Math.max(s.lastIndexOf("/"), s.lastIndexOf("\\"));
+  if (slash >= 0) s = s.slice(slash + 1);
+  if (/^[A-Za-z]:/.test(s)) s = s.slice(2);
+  s = s
+    .replace(/\x1b\[[\x20-\x3f]*[\x40-\x7e]/g, "")
+    .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?/g, "")
+    .replace(/\x1b[\x40-\x5f]?/g, "")
+    .replace(/[\x00-\x1f\x7f-\x9f/\\:*?"<>|`$;&]/g, "")
+    .trim();
+  if (!s || /^\.+$/.test(s)) return fallback;
+  return s;
+}
+
 function fitManifestFilename(rawName) {
-  const clean = String(rawName || "payload.bin").trim() || "payload.bin";
+  const clean = sanitizeDownloadFilename(rawName, "payload.bin");
   if (clean === "secret-photo.jpg") return "secretphoto.jpg";
   if (clean.length <= 15) return clean;
   const dot = clean.lastIndexOf(".");
@@ -184,13 +193,6 @@ function clearRxImagePreview() {
   el("rxOverlay")?.classList.remove("hidden");
 }
 
-function resolveConcreteGrid(grid, preset) {
-  if (grid >= AirgapGrid.COARSE_69X40 && grid <= AirgapGrid.DENSE_208X120) {
-    return grid;
-  }
-  return preset === AirgapPreset.SAFE ? AirgapGrid.WIDE_104X60 : AirgapGrid.DENSE_208X120;
-}
-
 function acquireTransferBuffer(byteLen) {
   if (rxPoolByteLen !== byteLen) {
     rxPool = [];
@@ -223,7 +225,7 @@ function handleDecodedCameraFrame(st, diag, bstate, grabMs, wasmMs, camMeta, man
     rxSlowStreak += 1;
     rxFastStreak = 0;
     if (rxSlowStreak >= 8 && !rxUseFullAxis && rxAxisIdx + 1 < ADAPTIVE_AXES.length &&
-        (st.anchorsDetected === 0 || st.measuredPxPerCell >= 22.0)) {
+        (st.anchorsDetected === 0 || st.measuredPxPerTile >= 22.0)) {
       rxAxisIdx += 1;
       rxSlowStreak = 0;
     }
@@ -247,9 +249,9 @@ function handleDecodedCameraFrame(st, diag, bstate, grabMs, wasmMs, camMeta, man
       if (rxZeroLockStreak >= 18) rxUseFullAxis = true;
     } else {
       rxZeroLockStreak = 0;
-      if (!rxUseFullAxis && st.measuredPxPerCell > 0 && st.measuredPxPerCell < 17.0) {
+      if (!rxUseFullAxis && st.measuredPxPerTile > 0 && st.measuredPxPerTile < 17.0) {
         rxUseFullAxis = true;
-      } else if (rxUseFullAxis && st.measuredPxPerCell >= 30.0) {
+      } else if (rxUseFullAxis && st.measuredPxPerTile >= 30.0) {
         rxUseFullAxis = false;
       }
     }
@@ -404,7 +406,6 @@ async function initWasm() {
   el("loopbackBtn").disabled = false;
   el("rxResetBtn").disabled = false;
   el("txBeaconCamBtn").disabled = false;
-  syncGridSelectState();
   if (currentPayload) {
     loadPayloadBytes(currentPayload, currentFilename);
   } else if (activeMode === "send" && fileLoadGen === 0) {
@@ -422,8 +423,6 @@ function ensureReceiver(maxW = MAX_CAMERA_AXIS, maxH = MAX_CAMERA_AXIS) {
     rxCapH = 0;
   }
   receiver = airgapMod.createReceiver({
-    preset: AirgapPreset.BALANCED,
-    grid: AirgapGrid.AUTO,
     backend: AirgapBackend.AUTO,
     maxCameraWidth: capW,
     maxCameraHeight: capH,
@@ -433,20 +432,10 @@ function ensureReceiver(maxW = MAX_CAMERA_AXIS, maxH = MAX_CAMERA_AXIS) {
   rxCapH = capH;
 }
 
-function syncGridSelectState() {
-  const isCont = (Number(el("presetSelect").value) >>> 0) === AirgapPreset.CONTINUOUS;
-  el("gridSelect").disabled = isCont;
-}
-
 function updateTxModeHud() {
   if (!airgapMod) return;
-  if (txActivePreset === AirgapPreset.CONTINUOUS) {
-    el("txModeInfo").textContent = "91 Bullseyes · 5 Wavelet Shells · 1,069 TPC Blocks/Frame";
-    return;
-  }
-  const ginfo = airgapMod.gridInfo(txActiveGrid);
   el("txModeInfo").textContent =
-    `${GRID_NAMES[txActiveGrid]} · ${PRESET_NAMES[txActivePreset]} (${ginfo.stripCount} strips)`;
+    `91 Bullseyes · 5 Wavelet Shells · ${DISPLAY_PROFILE_NAMES[txActiveProfile] || "Universal"}`;
 }
 
 function loadPayloadBytes(bytes, filename) {
@@ -467,16 +456,15 @@ function loadPayloadBytes(bytes, filename) {
     sender.destroy();
     sender = null;
   }
-  const preset = Number(el("presetSelect").value) >>> 0;
-  const grid = Number(el("gridSelect").value) >>> 0;
-  const flags = txBeaconEnabled ? AirgapFlags.ADAPTIVE_STREAM : AirgapFlags.NONE;
-  txActivePreset = preset;
-  txActiveGrid = resolveConcreteGrid(grid, preset);
+  const displayProfile = (Number(el("displaySelect").value) >>> 0) === AirgapDisplayProfile.FAST_IPS_OLED
+    ? AirgapDisplayProfile.FAST_IPS_OLED
+    : AirgapDisplayProfile.UNIVERSAL;
+  const flags = txBeaconEnabled ? AirgapFlags.ENABLE_BEACON_RX : AirgapFlags.NONE;
+  txActiveProfile = displayProfile;
 
   try {
     sender = airgapMod.createSender(bytes, {
-      preset,
-      grid,
+      displayProfile,
       flags,
       backend: AirgapBackend.AUTO,
       maxCameraWidth: 1280,
@@ -536,11 +524,8 @@ function pollTxReturnBeacon() {
     return;
   }
   if (fb.beaconDetected) {
-    txActiveGrid = fb.activeGrid;
-    txActivePreset = fb.activePreset;
-    updateTxModeHud();
     el("txBeaconHud").textContent = fb.peerRxLocked
-      ? `Beacon Locked · ${GRID_NAMES[fb.activeGrid]}`
+      ? `Beacon Locked · Peer RX Active`
       : "Beacon Seen · Waiting for RX Lock";
   }
 }
@@ -571,10 +556,7 @@ function txLoop(nowMs) {
     txFrameSeq += 1;
 
     if ((txFrameSeq & 7) === 0) {
-      const pinfo = airgapMod.presetInfo(txActivePreset);
-      const frameBytes = txActivePreset === AirgapPreset.CONTINUOUS
-        ? pinfo.framePayloadBytes
-        : pinfo.stripPayloadBytes * airgapMod.gridInfo(txActiveGrid).stripCount;
+      const frameBytes = txActiveProfile === AirgapDisplayProfile.FAST_IPS_OLED ? 15762 : 14274;
       const elapsedS = Math.max(0.001, (nowMs - txStartMs) / 1000);
       const mbps = (txFrameSeq * frameBytes) / (elapsedS * 1e6);
       el("txFrameSeq").textContent = String(txFrameSeq);
@@ -597,8 +579,10 @@ function refreshRxBeaconCanvas() {
   airgapMod.renderBeacon(bstate, cnv.width, cnv.height, rxBeaconView, AirgapPixelFormat.RGBA8);
   ctx.putImageData(rxBeaconImg, 0, 0);
   el("rxBeaconSummary").textContent = bstate.ackDone
-    ? `DONE ACK · tag 0x${bstate.sha256Tag.toString(16)}`
-    : `Suggest ${GRID_NAMES[bstate.recommendedGrid]} · ${PRESET_NAMES[bstate.recommendedPreset]} (${bstate.measuredPxPerCell.toFixed(1)} px/cell)`;
+    ? `DONE ACK · tag 0x${bstate.sha256Tag.toString(16).padStart(4, "0")}`
+    : (bstate.rxLocked
+        ? `RX Locked · ${(bstate.measuredPxPerTile ?? 0).toFixed(1)} px/tile`
+        : "Waiting for sender lock…");
 }
 
 function updateReceiverHud(st, frameW, frameH, diagOverride = null, bstateOverride = null, manifestOverride = null, payloadOverride = null) {
@@ -612,8 +596,6 @@ function updateReceiverHud(st, frameW, frameH, diagOverride = null, bstateOverri
   el("rxProgress").value = permille;
 
   const diag = diagOverride || (receiver ? receiver.diagnostics() : null);
-  const isCont = st.detectedPreset === AirgapPreset.CONTINUOUS;
-  const maxAnc = isCont ? 91 : 4;
   const visPct = diag && diag.tilesTotal > 0
     ? Number(((100 * diag.tilesVisible) / diag.tilesTotal).toFixed(1))
     : 0;
@@ -621,23 +603,22 @@ function updateReceiverHud(st, frameW, frameH, diagOverride = null, bstateOverri
     ? Number(((100 * diag.tilesCropped) / diag.tilesTotal).toFixed(1))
     : 0;
 
-  el("rxGeom").textContent = isCont
-    ? `${st.anchorsDetected} / 91 · ${visPct.toFixed(0)}% vis`
-    : `${st.anchorsDetected} / ${maxAnc} · ${st.saddlesTracked} saddles`;
-  el("rxPresetK1").textContent = isCont
-    ? `5-Shell Wavelet (${diag?.activeResampleGrid || 64}×${diag?.activeResampleGrid || 64}) · Continuous`
-    : `${GRID_NAMES[st.detectedGrid] || "?"} · ${PRESET_NAMES[st.detectedPreset] || "?"} (k1=${st.estimatedRadialK1.toFixed(2)})`;
-  el("rxScaleHud").textContent = (st.anchorsDetected >= 1 || st.measuredPxPerCell > 4.0)
-    ? `${st.measuredPxPerCell.toFixed(1)} px/tile · ${partialCropPct > 0 ? `Crop (${visPct.toFixed(0)}% vis / ${partialCropPct.toFixed(0)}% crop)` : "Full View (100%)"}`
+  const profLabel = st.detectedDisplayProfile === AirgapDisplayProfile.FAST_IPS_OLED
+    ? "Fast IPS/OLED"
+    : "Universal";
+  el("rxGeom").textContent = `${st.anchorsDetected} / 91 · ${visPct.toFixed(0)}% vis`;
+  el("rxPresetK1").textContent =
+    `5-Shell RM-Polar (${diag?.activeResampleGrid || 64}×${diag?.activeResampleGrid || 64}) · ${profLabel}`;
+  el("rxScaleHud").textContent = (st.anchorsDetected >= 1 || st.measuredPxPerTile > 4.0)
+    ? `${st.measuredPxPerTile.toFixed(1)} px/tile · ${partialCropPct > 0 ? `Crop (${visPct.toFixed(0)}% vis / ${partialCropPct.toFixed(0)}% crop)` : "Full View (100%)"}`
     : "Searching…";
 
   if (diag) {
-    const regCount = isCont ? 10 : 4;
-    const regStr = REGION_LABELS.slice(0, regCount)
+    const regStr = REGION_LABELS
       .map((nm, idx) => `${nm}${(diag.cornerMask & (1 << idx)) ? "✓" : "✗"}`)
       .join(" ");
     el("diagAnchors").textContent =
-      `bullseyes ${st.anchorsDetected}/${maxAnc} · ${LOCK_MODE_NAMES[diag.lockMode] || "None"} · rms ${diag.reprojRmsPx.toFixed(2)}px · ` +
+      `bullseyes ${st.anchorsDetected}/91 · ${LOCK_MODE_NAMES[diag.lockMode] || "None"} · rms ${diag.reprojRmsPx.toFixed(2)}px · ` +
       `tiles ${diag.tilesVisible}/${diag.tilesTotal} (${visPct.toFixed(1)}% vis, ${partialCropPct.toFixed(1)}% crop, ${diag.tilesGlared} glare) · ${regStr}`;
 
     const fseqParts = [];
@@ -645,7 +626,7 @@ function updateReceiverHud(st, frameW, frameH, diagOverride = null, bstateOverri
     if (diag.hdrPhasesValid & 2) fseqParts.push(`p1=${diag.hdrPhase1Fseq}`);
     const fseqStr = fseqParts.length ? fseqParts.join(",") : "—";
     const deltaStr = diag.fseqDelta >= 0 ? `+${diag.fseqDelta}` : `${diag.fseqDelta}`;
-    const gridStr = diag.activeResampleGrid ? `${diag.activeResampleGrid}×${diag.activeResampleGrid}` : "8×8";
+    const gridStr = diag.activeResampleGrid ? `${diag.activeResampleGrid}×${diag.activeResampleGrid}` : "64×64";
     el("diagHeaders").textContent =
       `Top${diag.hdrTopOk ? "✓" : "✗"} Mid${diag.hdrMidOk ? "✓" : "✗"} Bot${diag.hdrBotOk ? "✓" : "✗"} · ` +
       `fseq ${fseqStr} (Δ${deltaStr}) · grid ${gridStr} · grab ${rxEmaGrabMs.toFixed(1)}ms / wasm ${rxEmaWasmMs.toFixed(1)}ms`;
@@ -669,7 +650,7 @@ function updateReceiverHud(st, frameW, frameH, diagOverride = null, bstateOverri
     }
 
     lastDiagSnapshot = {
-      version: airgapMod ? airgapMod.versionString() : "3.0.0",
+      version: airgapMod ? airgapMod.versionString() : "4.0.0",
       ts: new Date().toISOString(),
       ua: navigator.userAgent,
       cam: {
@@ -691,7 +672,7 @@ function updateReceiverHud(st, frameW, frameH, diagOverride = null, bstateOverri
       },
       lattice: {
         visibleBullseyes: st.anchorsDetected,
-        maxBullseyes: maxAnc,
+        maxBullseyes: 91,
         visibleTiles: diag.tilesVisible,
         croppedTiles: diag.tilesCropped,
         glaredTiles: diag.tilesGlared,
@@ -709,10 +690,11 @@ function updateReceiverHud(st, frameW, frameH, diagOverride = null, bstateOverri
         snrDb: shellSnrDb,
         decodedFrame: shellDecodedFrame,
         decodedTotal: shellDecodedTotal,
-        crcRejectedTotal: diag.levelRejectedTotal[0],
+        macRejectedTotal: diag.levelRejectedTotal[0],
       },
       channel: {
-        pxPerTile: Number(st.measuredPxPerCell.toFixed(2)),
+        displayProfile: st.detectedDisplayProfile,
+        pxPerTile: Number(st.measuredPxPerTile.toFixed(2)),
         meanSnrDb: Number(st.meanPilotSnrDb.toFixed(2)),
         blendAlpha: Number(st.estimatedBlendAlpha.toFixed(3)),
         ghostBeta: Number(st.estimatedGhostBeta.toFixed(3)),
@@ -721,7 +703,7 @@ function updateReceiverHud(st, frameW, frameH, diagOverride = null, bstateOverri
     };
   }
   el("rxStripsHud").textContent =
-    `${st.stripsDecodedThisFrame} dec / ${st.stripsMrcCombinedThisFrame} mrc / ${st.stripsDfgcApplied} sic`;
+    `${st.unitsDecodedThisFrame} dec / ${st.unitsMrcCombined} mrc / ${st.unitsSicAssisted} sic`;
   el("rxChannelHud").textContent =
     `${st.meanPilotSnrDb.toFixed(1)} dB · α=${st.estimatedBlendAlpha.toFixed(2)}`;
 
@@ -734,7 +716,7 @@ function updateReceiverHud(st, frameW, frameH, diagOverride = null, bstateOverri
   }
   const octx = ov.getContext("2d");
   octx.clearRect(0, 0, frameW, frameH);
-  if (st.anchorsDetected >= 1 || st.measuredPxPerCell > 4.0) {
+  if (st.anchorsDetected >= 1 || st.measuredPxPerTile > 4.0) {
     octx.strokeStyle = st.status === AirgapStatus.COMPLETE ? "#22c55e" : "#38bdf8";
     octx.lineWidth = 4;
     octx.beginPath();
@@ -750,10 +732,11 @@ function updateReceiverHud(st, frameW, frameH, diagOverride = null, bstateOverri
     const man = manifestOverride || (receiver ? receiver.manifest() : null);
     const payload = payloadOverride || (receiver ? receiver.copyPayload() : null);
     if (!man || !payload) return;
-    const imgMime = detectImageMime(payload, man.filename || "");
+    const safeManFn = sanitizeDownloadFilename(man.filename, "");
+    const imgMime = detectImageMime(payload, safeManFn);
     const dlName = imgMime
-      ? ensureImageExtension(man.filename || "decoded-image", imgMime)
-      : (man.filename || "recovered.bin");
+      ? ensureImageExtension(safeManFn || "decoded-image", imgMime)
+      : (safeManFn || "recovered.bin");
     if (rxDownloadUrl) URL.revokeObjectURL(rxDownloadUrl);
     rxDownloadUrl = URL.createObjectURL(new Blob([payload], { type: imgMime || "application/octet-stream" }));
     const link = el("rxDownloadLink");
@@ -791,8 +774,6 @@ function updateNativeDisplayRoi(st, diag, vw, vh, sx, sy, sw, sh, cw, ch) {
   }
   rxRoiUnlockStreak = 0;
 
-  // Never trap close-up partial crops inside a sub-frame ROI: only crop empty room walls
-  // around a 100%-visible distant monitor (tilesCropped === 0 && >= 56 bullseyes).
   if (!diag || diag.tilesCropped > 0 || st.anchorsDetected < 56) {
     if (rxRoi?.active && diag && diag.tilesCropped > 0) {
       rxRoi = null;
@@ -851,7 +832,7 @@ function updateNativeDisplayRoi(st, diag, vw, vh, sx, sy, sw, sh, cw, ch) {
   rxRoi = { active: true, vw, vh, sx: nx0, sy: ny0, sw: Math.min(vw - nx0, nsw), sh: Math.min(vh - ny0, nsh) };
 }
 
-function rxCameraLoop(nowMs) {
+function rxCameraLoop() {
   if (!rxRunning || !camStream) return;
   try {
     const video = el("camVideo");
@@ -1013,7 +994,6 @@ function activateTab(mode, { primed = false } = {}) {
   }
 }
 
-// UI event wiring
 el("tabSendBtn").addEventListener("click", () => {
   activateTab("send");
 });
@@ -1042,12 +1022,7 @@ el("demoFileBtn").addEventListener("click", async () => {
   await loadSecretPhoto({ auto: false });
 });
 
-el("presetSelect").addEventListener("change", () => {
-  syncGridSelectState();
-  if (currentPayload) loadPayloadBytes(currentPayload, currentFilename);
-});
-
-el("gridSelect").addEventListener("change", () => {
+el("displaySelect").addEventListener("change", () => {
   if (currentPayload) loadPayloadBytes(currentPayload, currentFilename);
 });
 
@@ -1261,12 +1236,12 @@ el("loopbackBtn").addEventListener("click", () => {
     crypto.getRandomValues(lbBytes);
     lbName = "loopback.bin";
   }
-  const selectedGrid = Number(el("gridSelect").value) >>> 0;
-  const selectedPreset = Number(el("presetSelect").value) >>> 0;
+  const selectedProfile = (Number(el("displaySelect").value) >>> 0) === AirgapDisplayProfile.FAST_IPS_OLED
+    ? AirgapDisplayProfile.FAST_IPS_OLED
+    : AirgapDisplayProfile.UNIVERSAL;
   const lbSender = airgapMod.createSender(lbBytes, {
-    preset: selectedPreset,
-    grid: selectedGrid,
-    flags: AirgapFlags.ADAPTIVE_STREAM,
+    displayProfile: selectedProfile,
+    flags: AirgapFlags.ENABLE_BEACON_RX,
     maxCameraWidth: 640,
     maxCameraHeight: 320,
     filename: lbName,
@@ -1283,7 +1258,7 @@ el("loopbackBtn").addEventListener("click", () => {
   const bcnRgba = new Uint8Array(640 * 320 * 4);
 
   try {
-    for (let f = 0; f < 128; f++) {
+    for (let f = 0; f < 64; f++) {
       lbSender.renderFrame(f, rgba, AirgapPixelFormat.RGBA8);
       ctx.putImageData(img, 0, 0);
       const t0 = performance.now();

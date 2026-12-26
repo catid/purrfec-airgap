@@ -4,8 +4,8 @@
 
 ### README & Usage Editorial Standard
 - **Welcoming & product-facing:** Keep `README.md` crisp, educational, and immediately clear to an engineer discovering `purrfec-airgap` for the first time, with short 2–3 sentence paragraphs, compact tables, and a working Quick Start.
-- **Zero `$` math delimiters in `README.md` and `docs/USAGE.md`:** Never use LaTeX `$` tokens or `math` code blocks in `README.md` or `docs/USAGE.md`; use plain Unicode and inline code (`K = 2`, `V_{1,0}`, `2^-56`, `SHA-256`) so terminals, editors, and mobile views render cleanly. Reserve MathJax for `math.md`, `docs/BENCHMARKS.md`, and `proofs/airgap_bounds/README.md`.
-- **Zero internal workflow jargon:** Never leak internal workflow tags or ticket IDs into `README.md` or `docs/USAGE.md`.
+- **Zero `$` math delimiters in `README.md` and `docs/USAGE.md`:** Never use LaTeX `$` tokens or `math` code blocks in `README.md` or `docs/USAGE.md`; use plain Unicode and inline code (`2^-40`, `SHA-256`, `RM-Polar`) so terminals, editors, and mobile views render cleanly. Reserve MathJax for `math.md`, `docs/BENCHMARKS.md`, and `proofs/airgap_bounds/README.md`.
+- **Zero internal workflow jargon:** Never leak internal workflow tags, dev notes, or ticket IDs into `README.md` or `docs/USAGE.md`.
 
 ### Mandatory GitHub GFM + MathJax v3 Formatting Rules
 1. **Inline math MUST use backtick-protected syntax `` $`...`$ ``** (never plain `$...$`).
@@ -18,10 +18,10 @@
 ## 2. Build, ISA Isolation & Zero-Allocation Discipline
 
 ### Repo Spec Anchor (Compaction-Proof — Edit Only on Explicit User Instruction)
-- **Unified Single-ABI `AIRGAP_1.0` (`AIRGAP_ABI_VERSION == 1`):** Exact `29` C99 ABI symbol exports synchronized across `include/airgap/airgap.h`, `src/airgap.map`, `src/airgap.exports`, and `bindings/wasm/airgap.d.ts`, mechanically enforced by `scripts/verify_perf_gates.py --check-source .` and `tests/audit_airgap.py`.
+- **Unified Single-ABI `AIRGAP_4.0` (`AIRGAP_ABI_VERSION == 4`):** Exact `22` C99 ABI symbol exports synchronized across `include/airgap/airgap.h`, `src/airgap.map`, `src/airgap.exports`, and `bindings/wasm/airgap.d.ts`, mechanically enforced by `scripts/verify_perf_gates.py --check-source .` and `tests/audit_airgap.py`.
 - **Zero-Allocation & Stack Invariants:** `0` hot-path heap allocations (caller-owned 64-byte-aligned arenas enforced via `-Wl,--wrap=malloc`), `<= 12,288 B` per-function `.su` stack frames, `0` mutable `.bss` globals (`consteval` `.rodata` LUTs only), and `-fno-exceptions -fno-rtti -fno-lto`.
-- **Three-Cat Architecture (`CARACAL_1.0` + `BOBCAT_2.0` + `WIREHAIR_3.0`):**
-  - Spatial registration via `Caracal v1.0` (`CARACAL_1.0`) 4-corner `CARACAL_FAR` anchors (`120..180 px`) + self-calibrating radial `k_1` + multi-resolution interior `X`-saddle mesh across 4 discrete grids (`69x40` `24 px`, `104x60` `16 px`, `138x80` `12 px`, `208x120` `8 px`, every strip carrying `2,048` data cells).
-  - Photon-domain reflection-parity `8x8` Walsh modulation (`V_{1,0}`, `V_{0,1}`, `V_{1,1}`) with `YCoCg-R` lifting, 4 grids + 3 presets auto-detected from Corner BL `CARACAL_FAR` ID (`64..191`): `Safe` (`K = 3` monochrome `BOBCAT_LDPC_C2_1024_2048`, default `Wide 104x60`), `Balanced` (default `K = 2` `YCoCg-R` `BOBCAT_TPC_128X128_CRC32C`, default `Dense 208x120`), and `Turbo` (`K = 2` `YCoCg-R` `BOBCAT_CODEC_RS1B` `(255, 223)` `BOBCAT_RS_GMD_CHASE`), gated by `Bobcat` `VTC` + outer `CRC-32C` (`P_FA <= 2^-56` per strip).
-  - Outer rateless fountain recovery via `Wirehair V3` (`WIREHAIR_3.0`, `WHV3K002`) with `64 B` `"AGP1"` `SHA-256` manifest, plus optional live two-laptop optical return beacon (`CARACAL_FAR` IDs `512..2559` + `CRC-4`) for continuous `496 B`-subblock grid/preset auto-stepping and cryptographic `SHA-256` `DONE` auto-stop.
+- **Pure-Continuous 5-Shell Wavelet + `RM-Polar` + `SipHash-2-4` + `Wirehair V3` (`WIREHAIR_3.0`) Architecture:**
+  - Any-crop spatial & temporal registration via the `13 x 7 = 91` circular bullseye + `16`-cell `H8`-Hadamard collar lattice (locks onto any `>= 15%` screen patch with `0` outer corners visible, local CMOS rolling-shutter exposure weights, and `728`-chip far-field defocus matcher).
+  - Superposed 5-shell linear-radiance 2D Haar wavelet (`S-1`, `Sfar`, `S0`, `S1`, `S2`) carrying tail-shortened `RM-Polar` inner codewords (`B8 (224,104)`, `Boot142 (224,142)`, `H16 (224,168)`) with outlier-immune Winsorized-`L1` LLR normalization, vectorized `Fast-SSCL` (`L in {1, 4, 8}`), 3-tap temporal Wiener MRC, cross-shell + temporal Turbo-SIC, and 40-bit keyed `SipHash-2-4` integrity + whitening (`P_FA <= 2^-37` per unit; `AIRGAP_DISPLAY_UNIVERSAL` Period-2 `H16/B8` default + self-signaled `AIRGAP_DISPLAY_FAST_IPS_OLED` `Dual-H16` gear).
+  - Outer rateless fountain recovery via `Wirehair V3` (`WIREHAIR_3.0`, `WHV3K002`) with `64 B` `"AGP4"` `SHA-256` manifest and self-contained dual-bullseye `SipHash-2-4` optical return ACK beacon (`0` external vision/block-code dependencies).
 - **Strict Per-TU SIMD Isolation:** `Scalar`, `AVX2`, `AVX-512BW`, baseline `ARMv8.0-A NEON` (`0` SVE/Crypto/DotProd/SHA3 leaks), and freestanding zero-import `WASM SIMD128` (`0` relaxed-SIMD leaks, `0` host imports).

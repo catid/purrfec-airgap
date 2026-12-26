@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(purrfec_airgap VERSION 3.0.0 LANGUAGES C CXX)
+project(purrfec_airgap VERSION 4.0.0 LANGUAGES C CXX)
 
 set(CMAKE_C_STANDARD 99)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -21,15 +21,14 @@ if(_airgap_top_level AND NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
   set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
 endif()
 
-option(BUILD_SHARED_LIBS "Build libairgap as a shared library (AIRGAP_1.0)" ON)
+option(BUILD_SHARED_LIBS "Build libairgap as a shared library (AIRGAP_4.0)" ON)
 option(AIRGAP_BUILD_TESTS "Build purrfec-airgap unit and optical channel torture tests" ${_airgap_top_level})
 option(AIRGAP_BUILD_TOOLS "Build airgap_cli tool" ${_airgap_top_level})
 option(AIRGAP_WERROR "Treat compiler warnings as errors" ${_airgap_top_level})
 option(AIRGAP_ENABLE_WASM_SIMD128 "Enable WebAssembly SIMD128 kernel TU on wasm32" ON)
 option(AIRGAP_ANDROID_16K_PAGES "Align ELF PT_LOAD segments to >= 16 KiB (64 KiB on Linux AArch64)" ON)
+option(AIRGAP_ENABLE_ZERO_ALLOC_WRAP "Enable Linux --wrap=malloc zero-allocation enforcement in airgap_tests" ON)
 
-set(AIRGAP_CARACAL_DIR "" CACHE PATH "Optional local source path to catid/caracal")
-set(AIRGAP_BOBCAT_DIR "" CACHE PATH "Optional local source path to catid/bobcat")
 set(AIRGAP_WIREHAIR_DIR "" CACHE PATH "Optional local source path to catid/wirehair")
 
 if(_airgap_top_level AND AIRGAP_BUILD_TESTS)
@@ -54,19 +53,9 @@ if(NOT _airgap_is_wasm)
   set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 endif()
 
-# Resolve Caracal v1.0, Bobcat v2.0, and Wirehair V3 as embedded PIC static dependencies
+# Resolve Wirehair V3 as the sole embedded PIC static outer-fountain dependency
 set(_airgap_saved_shared "${BUILD_SHARED_LIBS}")
 set(BUILD_SHARED_LIBS OFF)
-
-set(CARACAL_BUILD_TESTS OFF CACHE BOOL "" FORCE)
-set(CARACAL_BUILD_TOOLS OFF CACHE BOOL "" FORCE)
-set(CARACAL_FUZZ OFF CACHE BOOL "" FORCE)
-
-set(BOBCAT_BUILD_SHARED OFF CACHE BOOL "" FORCE)
-set(BOBCAT_BUILD_TESTS OFF CACHE BOOL "" FORCE)
-set(BOBCAT_BUILD_BENCH OFF CACHE BOOL "" FORCE)
-set(BOBCAT_BUILD_FUZZERS OFF CACHE BOOL "" FORCE)
-set(BOBCAT_ENABLE_PGO OFF CACHE BOOL "" FORCE)
 
 set(BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(WIREHAIR_BUILD_BOTH OFF CACHE BOOL "" FORCE)
@@ -74,34 +63,6 @@ set(WIREHAIR_STATIC_PIC ON CACHE BOOL "" FORCE)
 set(WIREHAIR_BUILD_BENCHMARKS OFF CACHE BOOL "" FORCE)
 
 include(FetchContent)
-
-if(AIRGAP_CARACAL_DIR)
-  if(NOT EXISTS "${AIRGAP_CARACAL_DIR}/CMakeLists.txt")
-    message(FATAL_ERROR "AIRGAP_CARACAL_DIR='${AIRGAP_CARACAL_DIR}' does not contain CMakeLists.txt")
-  endif()
-  add_subdirectory("${AIRGAP_CARACAL_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/_deps/caracal-build" EXCLUDE_FROM_ALL)
-else()
-  FetchContent_Declare(
-    caracal
-    GIT_REPOSITORY https://github.com/catid/caracal.git
-    GIT_TAG        54c8233e59bd1102eb702b853396e1ba82e6f7b8
-  )
-  FetchContent_MakeAvailable(caracal)
-endif()
-
-if(AIRGAP_BOBCAT_DIR)
-  if(NOT EXISTS "${AIRGAP_BOBCAT_DIR}/CMakeLists.txt")
-    message(FATAL_ERROR "AIRGAP_BOBCAT_DIR='${AIRGAP_BOBCAT_DIR}' does not contain CMakeLists.txt")
-  endif()
-  add_subdirectory("${AIRGAP_BOBCAT_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/_deps/bobcat-build" EXCLUDE_FROM_ALL)
-else()
-  FetchContent_Declare(
-    bobcat
-    GIT_REPOSITORY https://github.com/catid/bobcat.git
-    GIT_TAG        a8ece3031c85f72fd69353d0109c2e5765e99bb5
-  )
-  FetchContent_MakeAvailable(bobcat)
-endif()
 
 if(AIRGAP_WIREHAIR_DIR)
   if(NOT EXISTS "${AIRGAP_WIREHAIR_DIR}/CMakeLists.txt")
@@ -137,7 +98,6 @@ endif()
 set(AIRGAP_CORE_SRCS
     abi/layout.c
     src/airgap_common.cpp
-    src/airgap_geometry.cpp
     src/airgap_sender.cpp
     src/airgap_receiver.cpp
     src/airgap_continuous.cpp
@@ -156,7 +116,7 @@ target_include_directories(airgap_core_obj
     PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
     PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src"
 )
-target_link_libraries(airgap_core_obj PRIVATE caracal::caracal bobcat::bobcat wirehair::wirehair)
+target_link_libraries(airgap_core_obj PRIVATE wirehair::wirehair)
 target_compile_options(airgap_core_obj PRIVATE
     $<$<COMPILE_LANGUAGE:C>:${AIRGAP_WARN_FLAGS} -Wpadded -fno-lto -fstack-usage ${AIRGAP_BASELINE_ISA_FLAGS}>
     $<$<COMPILE_LANGUAGE:CXX>:${AIRGAP_BASE_CXX_FLAGS} ${AIRGAP_BASELINE_ISA_FLAGS}>
@@ -209,7 +169,7 @@ add_library(airgap ${AIRGAP_OBJ_LIST})
 add_library(airgap::airgap ALIAS airgap)
 set_target_properties(airgap PROPERTIES
     VERSION ${PROJECT_VERSION}
-    SOVERSION 1
+    SOVERSION 4
     C_VISIBILITY_PRESET hidden
     CXX_VISIBILITY_PRESET hidden
     VISIBILITY_INLINES_HIDDEN ON
@@ -220,12 +180,9 @@ target_include_directories(airgap PUBLIC
     $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
 )
 if(BUILD_SHARED_LIBS)
-  target_link_libraries(airgap PRIVATE
-      $<BUILD_INTERFACE:caracal::caracal>
-      $<BUILD_INTERFACE:bobcat::bobcat>
-      $<BUILD_INTERFACE:wirehair::wirehair>)
+  target_link_libraries(airgap PRIVATE $<BUILD_INTERFACE:wirehair::wirehair>)
 else()
-  target_link_libraries(airgap PRIVATE caracal::caracal bobcat::bobcat wirehair::wirehair)
+  target_link_libraries(airgap PRIVATE wirehair::wirehair)
 endif()
 if(UNIX AND NOT APPLE AND NOT _airgap_is_wasm)
   target_link_libraries(airgap PRIVATE m)
@@ -280,7 +237,7 @@ if(AIRGAP_BUILD_TESTS AND NOT _airgap_is_wasm)
   add_executable(airgap_tests tests/airgap_tests.cpp)
   target_link_libraries(airgap_tests PRIVATE airgap)
   target_compile_options(airgap_tests PRIVATE ${AIRGAP_WARN_FLAGS} -fno-lto)
-  if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT _airgap_has_asan)
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND AIRGAP_ENABLE_ZERO_ALLOC_WRAP AND NOT _airgap_has_asan)
     target_compile_definitions(airgap_tests PRIVATE AIRGAP_ENABLE_MALLOC_WRAP=1)
     if(CMAKE_SIZEOF_VOID_P EQUAL 8)
       set(_airgap_new_wraps -Wl,--wrap=_Znwm -Wl,--wrap=_Znam)
