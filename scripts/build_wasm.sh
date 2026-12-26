@@ -260,6 +260,20 @@ while IFS= read -r sym; do
 done < "${REPO_ROOT}/src/airgap.exports"
 EXPORT_FLAGS+=("-Wl,--export=malloc" "-Wl,--export=free")
 
+HOT_FLAGS=(
+  --target=wasm32-wasi
+  "--sysroot="
+  
+  -O3
+  -fno-exceptions
+  -fno-lto
+  -fno-math-errno
+  -fvisibility=hidden
+  -ffunction-sections
+  -fdata-sections
+  -mno-relaxed-simd
+)
+
 COMMON_FLAGS=(
   --target=wasm32-wasi
   "--sysroot=${WASI_SYSROOT}"
@@ -401,11 +415,11 @@ build_variant() {
     -o "${out_wasm}"
 
   if [[ -n "${WASM_OPT:-}" && -x "${WASM_OPT}" ]]; then
-    local wopt_flags=(-Oz --enable-bulk-memory --enable-sign-ext --enable-mutable-globals --enable-nontrapping-float-to-int)
+    local wopt_flags=(-O2 --enable-bulk-memory --enable-sign-ext --enable-mutable-globals --enable-nontrapping-float-to-int)
     [[ "${mode}" == "simd128" ]] && wopt_flags+=(--enable-simd)
     "${WASM_OPT}" "${wopt_flags[@]}" "${out_wasm}" -o "${out_wasm}"
   elif command -v wasm-opt >/dev/null 2>&1; then
-    local wopt_flags=(-Oz --enable-bulk-memory --enable-sign-ext --enable-mutable-globals --enable-nontrapping-float-to-int)
+    local wopt_flags=(-O2 --enable-bulk-memory --enable-sign-ext --enable-mutable-globals --enable-nontrapping-float-to-int)
     [[ "${mode}" == "simd128" ]] && wopt_flags+=(--enable-simd)
     wasm-opt "${wopt_flags[@]}" "${out_wasm}" -o "${out_wasm}"
   fi

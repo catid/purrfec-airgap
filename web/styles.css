@@ -13,6 +13,11 @@
   box-sizing: border-box;
 }
 
+html, body {
+  max-width: 100%;
+  overflow-x: hidden;
+}
+
 body {
   margin: 0;
   font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
@@ -52,6 +57,8 @@ header h1 {
   background: #1b283d;
   border: 1px solid var(--border);
   color: var(--accent);
+  max-width: 100%;
+  overflow-wrap: anywhere;
 }
 
 main {
@@ -62,6 +69,7 @@ main {
 
 .tabs {
   display: flex;
+  flex-wrap: wrap;
   gap: 8px;
   margin-bottom: 16px;
 }
@@ -75,6 +83,7 @@ button, select, .file-label {
   font-size: 0.9rem;
   font-weight: 500;
   cursor: pointer;
+  max-width: 100%;
 }
 
 button:disabled {
@@ -118,7 +127,7 @@ button.primary, .tab-btn.active {
   display: flex;
   justify-content: center;
   align-items: center;
-  min-height: 320px;
+  min-height: 240px;
 }
 
 canvas, video {
@@ -179,6 +188,7 @@ canvas, video {
   border: 1px solid var(--border);
   border-radius: 8px;
   padding: 10px 12px;
+  min-width: 0;
 }
 
 .metric .k {
@@ -193,6 +203,7 @@ canvas, video {
   font-weight: 600;
   margin-top: 3px;
   font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
 }
 
 .progress-bar {
@@ -275,10 +286,12 @@ canvas, video {
   border: 1px solid rgba(148, 163, 184, 0.25);
   background: rgba(15, 23, 42, 0.65);
   font-size: 0.82rem;
+  max-width: 100%;
 }
 
 .diag-summary {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
@@ -306,6 +319,7 @@ canvas, video {
   padding: 4px 6px;
   border-radius: 5px;
   background: rgba(30, 41, 59, 0.55);
+  min-width: 0;
 }
 
 .diag-line .dk {
@@ -316,10 +330,12 @@ canvas, video {
 .diag-line .dv {
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   color: #f8fafc;
+  overflow-wrap: anywhere;
 }
 
 .diag-table-wrap {
   margin-top: 8px;
+  max-width: 100%;
   overflow-x: auto;
 }
 
@@ -335,6 +351,7 @@ canvas, video {
   padding: 4px 6px;
   text-align: right;
   border-bottom: 1px solid rgba(148, 163, 184, 0.16);
+  white-space: nowrap;
 }
 
 .diag-table th:first-child {
@@ -353,4 +370,23 @@ canvas, video {
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-size: 0.74rem;
   padding: 6px;
+}
+
+@media (max-width: 520px) {
+  header {
+    padding: 12px 14px;
+  }
+  main {
+    padding: 12px 12px 28px;
+  }
+  .panel {
+    padding: 12px;
+  }
+  .hud-grid {
+    grid-template-columns: repeat(auto-fit, minmax(138px, 1fr));
+  }
+  button, select, .file-label {
+    font-size: 0.84rem;
+    padding: 7px 10px;
+  }
 }

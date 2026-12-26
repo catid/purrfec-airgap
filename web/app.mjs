@@ -1,5 +1,5 @@
 /*
- * purrfec-airgap (AIRGAP_1.0 v2.0.0) — Zero-Dependency Offline Browser Multi-Grid & Duplex App
+ * purrfec-airgap (AIRGAP_1.0 v3.0.0) — Zero-Dependency Offline Browser Any-Crop & Duplex App
  * Copyright (c) 2026 Christopher A. Taylor.  All rights reserved.
  * SPDX-License-Identifier: BSD-3-Clause
  */
@@ -13,11 +13,10 @@ import {
   AirgapBackend,
   AirgapPixelFormat,
   AirgapStatus,
-  AirgapLockMode,
   loadAirgapWasm,
 } from "../bindings/wasm/airgap.mjs";
 
-const PRESET_NAMES = ["Safe (K=3)", "Balanced (K=2)", "Turbo (K=2)", "Naive", "Continuous (60 Hz DPW-Tree)"];
+const PRESET_NAMES = ["Safe (K=3)", "Balanced (K=2)", "Turbo (K=2)", "Naive", "Continuous (91-Hub 5-Shell)"];
 const GRID_NAMES = {
   0: "Auto",
   1: "Coarse 69×40 (24px)",
@@ -30,8 +29,9 @@ const MAX_CAMERA_AXIS = 1920;
 const FAST_MOBILE_AXIS = 1280;
 const ROI_MAX_AXIS = 1344;
 const MAX_TRANSFER_BYTES = 33554432;
-const LOCK_MODE_NAMES = ["None", "1-Anchor Close-Up", "2-Anchor Partial", "Multi-Anchor Lock", "4-Edge Border"];
-const ANCHOR_LABELS = ["TL", "TR", "BR", "BL", "CL", "CR", "CT", "CB", "QL", "QR"];
+const LOCK_MODE_NAMES = ["None", "1-Anchor Close-Up", "2-Hub Partial", "91-Hub Lattice Lock", "4-Edge Border"];
+const REGION_LABELS = ["TL", "TR", "BR", "BL", "CL", "CR", "CT", "CB", "QL", "QR"];
+const SHELL_KEYS = ["Sm1", "Sfar", "S0", "S1", "S2"];
 
 // Minimal valid WASM SIMD128 probe (v128.const 0; drop)
 const WASM_SIMD128_PROBE = new Uint8Array([
@@ -232,7 +232,7 @@ function syncGridSelectState() {
 function updateTxModeHud() {
   if (!airgapMod) return;
   if (txActivePreset === AirgapPreset.CONTINUOUS) {
-    el("txModeInfo").textContent = "64×64 DPW-Tree (6 Octaves · 4,095 DoF) · Continuous";
+    el("txModeInfo").textContent = "91 Bullseyes · 5 Wavelet Shells · 1,069 TPC Blocks/Frame";
     return;
   }
   const ginfo = airgapMod.gridInfo(txActiveGrid);
@@ -395,26 +395,35 @@ function updateReceiverHud(st, frameW, frameH) {
     ? Math.min(1000, Math.round((1000 * st.uniqueBlocksCollected) / st.blocksNeeded))
     : 0;
   el("rxProgress").value = permille;
+
   const diag = receiver ? receiver.diagnostics() : null;
-  const maxAnc = st.detectedPreset === AirgapPreset.CONTINUOUS ? 10 : 4;
-  const lockTag = diag ? (LOCK_MODE_NAMES[diag.lockMode] || "Locked") : "";
-  el("rxGeom").textContent = st.detectedPreset === AirgapPreset.CONTINUOUS
-    ? `${st.anchorsDetected} / ${maxAnc} · ${lockTag}`
+  const isCont = st.detectedPreset === AirgapPreset.CONTINUOUS;
+  const maxAnc = isCont ? 91 : 4;
+  const visPct = diag && diag.tilesTotal > 0
+    ? Number(((100 * diag.tilesVisible) / diag.tilesTotal).toFixed(1))
+    : 0;
+  const partialCropPct = diag && diag.tilesTotal > 0
+    ? Number(((100 * diag.tilesCropped) / diag.tilesTotal).toFixed(1))
+    : 0;
+
+  el("rxGeom").textContent = isCont
+    ? `${st.anchorsDetected} / 91 · ${visPct.toFixed(0)}% vis`
     : `${st.anchorsDetected} / ${maxAnc} · ${st.saddlesTracked} saddles`;
-  el("rxPresetK1").textContent = st.detectedPreset === AirgapPreset.CONTINUOUS
-    ? `${diag?.activeResampleGrid || 64}×${diag?.activeResampleGrid || 64} DPW-Tree · Continuous (k1=${st.estimatedRadialK1.toFixed(2)})`
+  el("rxPresetK1").textContent = isCont
+    ? `5-Shell Wavelet (${diag?.activeResampleGrid || 64}×${diag?.activeResampleGrid || 64}) · Continuous`
     : `${GRID_NAMES[st.detectedGrid] || "?"} · ${PRESET_NAMES[st.detectedPreset] || "?"} (k1=${st.estimatedRadialK1.toFixed(2)})`;
   el("rxScaleHud").textContent = (st.anchorsDetected >= 1 || st.measuredPxPerCell > 4.0)
-    ? `${st.measuredPxPerCell.toFixed(1)} px/tile · ${diag && diag.tilesCropped > 0 ? `Partial (${diag.tilesVisible}/${diag.tilesTotal})` : "Full View"}`
+    ? `${st.measuredPxPerCell.toFixed(1)} px/tile · ${partialCropPct > 0 ? `Crop (${visPct.toFixed(0)}% vis / ${partialCropPct.toFixed(0)}% crop)` : "Full View (100%)"}`
     : "Searching…";
 
   if (diag) {
-    const ancStr = ANCHOR_LABELS.slice(0, maxAnc)
+    const regCount = isCont ? 10 : 4;
+    const regStr = REGION_LABELS.slice(0, regCount)
       .map((nm, idx) => `${nm}${(diag.cornerMask & (1 << idx)) ? "✓" : "✗"}`)
       .join(" ");
     el("diagAnchors").textContent =
-      `${ancStr} · ${LOCK_MODE_NAMES[diag.lockMode] || "None"} · rms ${diag.reprojRmsPx.toFixed(2)}px · ` +
-      `vis ${diag.tilesVisible} / crop ${diag.tilesCropped} / glare ${diag.tilesGlared}`;
+      `bullseyes ${st.anchorsDetected}/${maxAnc} · ${LOCK_MODE_NAMES[diag.lockMode] || "None"} · rms ${diag.reprojRmsPx.toFixed(2)}px · ` +
+      `tiles ${diag.tilesVisible}/${diag.tilesTotal} (${visPct.toFixed(1)}% vis, ${partialCropPct.toFixed(1)}% crop, ${diag.tilesGlared} glare) · ${regStr}`;
 
     const fseqParts = [];
     if (diag.hdrPhasesValid & 1) fseqParts.push(`p0=${diag.hdrPhase0Fseq}`);
@@ -427,34 +436,69 @@ function updateReceiverHud(st, frameW, frameH) {
       `fseq ${fseqStr} (Δ${deltaStr}) · grid ${gridStr} · grab ${rxEmaGrabMs.toFixed(1)}ms / wasm ${rxEmaWasmMs.toFixed(1)}ms`;
 
     const dnWarn = diag.stairMaxDn >= 252 ? " [CLIP!]" : (diag.stairMaxDn > 0 && diag.stairMaxDn - diag.stairMinDn < 80 ? " [LOW-CTR]" : "");
-    const bStr = diag.bandSnrDb.map((v) => v > 0.05 ? v.toFixed(1) : "—").join(" / ");
     el("diagBands").textContent =
       `DN ${diag.stairMinDn.toFixed(0)}..${diag.stairMaxDn.toFixed(0)}${dnWarn} · glare ${diag.glarePct.toFixed(1)}% · ` +
-      `Bands(T→B): ${bStr} dB`;
+      `Collar SNR ${st.meanPilotSnrDb.toFixed(1)} dB · α=${st.estimatedBlendAlpha.toFixed(2)} β=${st.estimatedGhostBeta.toFixed(2)}`;
 
-    for (let lv = 0; lv < 6; lv++) {
-      el(`dSnr${lv}`).textContent = diag.levelSnrDb[lv] > 0.05 ? diag.levelSnrDb[lv].toFixed(1) : "—";
+    const shellSnrDb = {};
+    const shellDecodedFrame = {};
+    const shellDecodedTotal = {};
+    for (let lv = 0; lv < 5; lv++) {
+      const snrVal = diag.levelSnrDb[lv] > 0.05 ? Number(diag.levelSnrDb[lv].toFixed(2)) : 0;
+      el(`dSnr${lv}`).textContent = snrVal > 0 ? snrVal.toFixed(1) : "—";
       el(`dDec${lv}`).textContent = `${diag.levelDecodedFrame[lv]}/${diag.levelDecodedTotal[lv]}`;
       el(`dRej${lv}`).textContent = String(diag.levelRejectedTotal[lv]);
+      shellSnrDb[SHELL_KEYS[lv]] = snrVal;
+      shellDecodedFrame[SHELL_KEYS[lv]] = diag.levelDecodedFrame[lv];
+      shellDecodedTotal[SHELL_KEYS[lv]] = diag.levelDecodedTotal[lv];
     }
 
     lastDiagSnapshot = {
+      version: airgapMod ? airgapMod.versionString() : "3.0.0",
       ts: new Date().toISOString(),
       ua: navigator.userAgent,
-      cam: { frameW, frameH, roi: rxRoi?.active ? { sx: rxRoi.sx, sy: rxRoi.sy, sw: rxRoi.sw, sh: rxRoi.sh } : null, fps: Number(rxEmaFps.toFixed(1)), grabMs: Number(rxEmaGrabMs.toFixed(2)), wasmMs: Number(rxEmaWasmMs.toFixed(2)) },
-      progress: { uniqueBlocks: st.uniqueBlocksCollected, blocksNeeded: st.blocksNeeded, complete: st.transferComplete },
+      cam: {
+        frameW,
+        frameH,
+        roi: rxRoi?.active ? { sx: rxRoi.sx, sy: rxRoi.sy, sw: rxRoi.sw, sh: rxRoi.sh } : null,
+        fps: Number(rxEmaFps.toFixed(1)),
+        grabMs: Number(rxEmaGrabMs.toFixed(2)),
+        wasmMs: Number(rxEmaWasmMs.toFixed(2)),
+        msPerFrame: Number((rxEmaGrabMs + rxEmaWasmMs).toFixed(2)),
+      },
+      lattice: {
+        visibleBullseyes: st.anchorsDetected,
+        maxBullseyes: maxAnc,
+        visibleTiles: diag.tilesVisible,
+        croppedTiles: diag.tilesCropped,
+        glaredTiles: diag.tilesGlared,
+        totalTiles: diag.tilesTotal,
+        visibleScreenPct: visPct,
+        partialCropPct,
+        reprojRmsPx: Number(diag.reprojRmsPx.toFixed(3)),
+      },
+      wirehair: {
+        uniqueBlocks: st.uniqueBlocksCollected,
+        blocksNeeded: st.blocksNeeded,
+        complete: st.transferComplete,
+      },
+      shells: {
+        snrDb: shellSnrDb,
+        decodedFrame: shellDecodedFrame,
+        decodedTotal: shellDecodedTotal,
+        crcRejectedTotal: diag.levelRejectedTotal[0],
+      },
       channel: {
         pxPerTile: Number(st.measuredPxPerCell.toFixed(2)),
         meanSnrDb: Number(st.meanPilotSnrDb.toFixed(2)),
         blendAlpha: Number(st.estimatedBlendAlpha.toFixed(3)),
         ghostBeta: Number(st.estimatedGhostBeta.toFixed(3)),
-        radialK1: Number(st.estimatedRadialK1.toFixed(3)),
       },
       diag,
     };
   }
   el("rxStripsHud").textContent =
-    `${st.stripsDecodedThisFrame} dec / ${st.stripsMrcCombinedThisFrame} mrc / ${st.stripsDfgcApplied} dfgc`;
+    `${st.stripsDecodedThisFrame} dec / ${st.stripsMrcCombinedThisFrame} mrc / ${st.stripsDfgcApplied} sic`;
   el("rxChannelHud").textContent =
     `${st.meanPilotSnrDb.toFixed(1)} dB · α=${st.estimatedBlendAlpha.toFixed(2)}`;
 
@@ -553,8 +597,6 @@ function updateNativeDisplayRoi(st, vw, vh, sx, sy, sw, sh, cw, ch) {
   const nsw = Math.max(240, nx1 - nx0);
   const nsh = Math.max(180, ny1 - ny0);
 
-  // Only activate native ROI crop when display + 18% margin occupies < 76% of the sensor frame
-  // (e.g. portrait 1080x1920 iPhone viewing landscape monitor -> crops 1080x680 at 1:1 native pixels!).
   if (nsw * nsh >= 0.76 * vw * vh) {
     rxRoi = null;
     return;
@@ -708,6 +750,20 @@ el("gridSelect").addEventListener("change", () => {
   if (currentPayload) loadPayloadBytes(currentPayload, currentFilename);
 });
 
+const dropZone = el("dropZone");
+dropZone.addEventListener("dragover", (ev) => {
+  ev.preventDefault();
+});
+dropZone.addEventListener("drop", async (ev) => {
+  ev.preventDefault();
+  const f = ev.dataTransfer?.files?.[0];
+  if (!f) return;
+  const myGen = ++fileLoadGen;
+  const buf = new Uint8Array(await f.arrayBuffer());
+  if (myGen !== fileLoadGen) return;
+  loadPayloadBytes(buf, fitManifestFilename(f.name));
+});
+
 el("txBeaconCamBtn").addEventListener("click", async () => {
   const myGen = ++txBeaconGen;
   if (txBeaconEnabled || txBeaconStream) {
@@ -768,14 +824,20 @@ el("fullscreenBtn").addEventListener("click", () => {
 el("camStartBtn").addEventListener("click", async () => {
   const myGen = ++rxCamGen;
   clearRxImagePreview();
+  if (camStream) {
+    camStream.getTracks().forEach((t) => t.stop());
+    camStream = null;
+  }
+  rxRunning = false;
+  rxZeroLockStreak = 0;
+  rxUseFullAxis = false;
   rxRoi = null;
   rxRoiUnlockStreak = 0;
   el("camStartBtn").disabled = true;
   el("camStopBtn").disabled = false;
   setCamHud("Opening camera…");
+
   try {
-    camStream?.getTracks().forEach((t) => t.stop());
-    camStream = null;
     const stream = await navigator.mediaDevices.getUserMedia({
       video: {
         facingMode: { ideal: "environment" },
@@ -906,7 +968,9 @@ el("loopbackBtn").addEventListener("click", () => {
     for (let f = 0; f < 128; f++) {
       lbSender.renderFrame(f, rgba, AirgapPixelFormat.RGBA8);
       ctx.putImageData(img, 0, 0);
+      const t0 = performance.now();
       const st = receiver.ingestFrame(rgba, AIRGAP_DEFAULT_WIDTH, AIRGAP_DEFAULT_HEIGHT, AirgapPixelFormat.RGBA8);
+      rxEmaWasmMs = performance.now() - t0;
       setCamHud(`${AIRGAP_DEFAULT_WIDTH}×${AIRGAP_DEFAULT_HEIGHT} · Loopback`);
       updateReceiverHud(st, AIRGAP_DEFAULT_WIDTH, AIRGAP_DEFAULT_HEIGHT);
       const bstate = receiver.feedback();

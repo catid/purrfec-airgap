@@ -532,7 +532,7 @@ uint32_t airgap_abi_version(void) {
 }
 
 const char *airgap_version_string(void) {
-  return "2.0.0";
+  return "3.0.0";
 }
 
 const char *airgap_status_string(airgap_status_t status) {
@@ -642,12 +642,12 @@ airgap_status_t airgap_preset_info(uint32_t preset, airgap_preset_info_t *out) {
       break;
     case AIRGAP_PRESET_CONTINUOUS:
       info.phase_count = 2u;
-      info.bits_per_cell = 4095u;
-      info.strip_count = 6u; /* 6 dyadic DPW-Tree octave tiers (p = 32, 16, 8, 4, 2, 1) */
-      info.strip_payload_bytes = airgap::internal::kContinuousFineBlockBytes;
-      info.frame_payload_bytes = 52710u; /* Mean per-refresh close-up payload across Even/Odd (3.16 MB/s @ 60 Hz) */
-      info.inner_wire_bits = 521472u;    /* Mean coded wire bits per refresh across Even (86,688 B) & Odd (43,680 B) */
-      info.inner_data_bytes = 52710u;
+      info.bits_per_cell = 618u;         /* 2 (S-1) + 56 (S0) + 112 (S1) + 448 (S2) coded bits per 64x64 tile */
+      info.strip_count = 1069u;          /* 1,069 independent TPC(16,11,4)^2 micro-packets per refresh */
+      info.strip_payload_bytes = 8u;     /* 8 B base TPC(16,11,4)^2 micro-packet payload */
+      info.frame_payload_bytes = 8552u;  /* 1,069 TPC(16,11,4)^2 micro-packets x 8 B per refresh */
+      info.inner_wire_bits = 239456u;    /* 1,069 x 224 coded wire bits per refresh */
+      info.inner_data_bytes = 8552u;
       break;
     default:
       return AIRGAP_ERR_INVALID_ARG;

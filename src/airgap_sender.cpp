@@ -111,9 +111,13 @@ static bool compute_sender_layout(
   if (wirehair_v3_encoder_requirements(&L->wh_desc, &eopt, &L->wh_req) != WirehairV3_Success) {
     return false;
   }
-  const bool need_all_codecs = L->adaptive_subblocks || (cfg->preset == AIRGAP_PRESET_CONTINUOUS);
-  if (!query_sender_bobcat_ws(cfg->preset, need_all_codecs, &L->bobcat_ws_bytes)) {
-    return false;
+  if (cfg->preset == AIRGAP_PRESET_CONTINUOUS && !L->adaptive_subblocks) {
+    L->bobcat_ws_bytes = 64u;
+  } else {
+    const bool need_all_codecs = L->adaptive_subblocks;
+    if (!query_sender_bobcat_ws(cfg->preset, need_all_codecs, &L->bobcat_ws_bytes)) {
+      return false;
+    }
   }
 
   size_t cur = 0u;

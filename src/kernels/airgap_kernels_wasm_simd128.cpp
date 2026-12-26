@@ -219,6 +219,93 @@ static void dpw_tree64_batch_wasm(
   }
 }
 
+[[maybe_unused]] static inline int16_t hmax8_wasm(v128_t v) noexcept {
+  v = wasm_i16x8_max(v, wasm_i16x8_shuffle(v, v, 4, 5, 6, 7, 0, 1, 2, 3));
+  v = wasm_i16x8_max(v, wasm_i16x8_shuffle(v, v, 2, 3, 0, 1, 6, 7, 4, 5));
+  v = wasm_i16x8_max(v, wasm_i16x8_shuffle(v, v, 1, 0, 3, 2, 5, 4, 7, 6));
+  return static_cast<int16_t>(wasm_i16x8_extract_lane(v, 0));
+}
+
+static void pyr_down2x_q12_wasm(
+    const uint16_t *src, uint32_t src_w, uint16_t *dst, uint32_t dst_w, uint32_t dst_h) noexcept {
+  const v128_t v_two = wasm_i16x8_splat(2);
+  for (uint32_t y = 0u; y < dst_h; ++y) {
+    const uint16_t *r0 = src + static_cast<size_t>(2u * y) * src_w;
+    const uint16_t *r1 = r0 + src_w;
+    uint16_t *d = dst + static_cast<size_t>(y) * dst_w;
+    uint32_t x = 0u;
+    for (; x + 8u <= dst_w; x += 8u) {
+      const v128_t a0 = wasm_v128_load(r0 + 2u * x);
+      const v128_t a1 = wasm_v128_load(r0 + 2u * x + 8u);
+      const v128_t b0 = wasm_v128_load(r1 + 2u * x);
+      const v128_t b1 = wasm_v128_load(r1 + 2u * x + 8u);
+      const v128_t r0_ev = wasm_i16x8_shuffle(a0, a1, 0, 2, 4, 6, 8, 10, 12, 14);
+      const v128_t r0_od = wasm_i16x8_shuffle(a0, a1, 1, 3, 5, 7, 9, 11, 13, 15);
+      const v128_t r1_ev = wasm_i16x8_shuffle(b0, b1, 0, 2, 4, 6, 8, 10, 12, 14);
+      const v128_t r1_od = wasm_i16x8_shuffle(b0, b1, 1, 3, 5, 7, 9, 11, 13, 15);
+      const v128_t sum = wasm_i16x8_add(wasm_i16x8_add(r0_ev, r0_od),
+                                        wasm_i16x8_add(wasm_i16x8_add(r1_ev, r1_od), v_two));
+      wasm_v128_store(d + x, wasm_u16x8_shr(sum, 2));
+    }
+    for (; x < dst_w; ++x) {
+      const uint32_t s = static_cast<uint32_t>(r0[2u * x]) + static_cast<uint32_t>(r0[2u * x + 1u]) +
+                         static_cast<uint32_t>(r1[2u * x]) + static_cast<uint32_t>(r1[2u * x + 1u]) + 2u;
+      d[x] = static_cast<uint16_t>(s >> 2u);
+    }
+  }
+}
+
+static void eham16_siso_q5_wasm(
+    const int16_t r_q5[16], int16_t ext_out_q5[16], int32_t alpha_q8) noexcept {
+  int16_t r_clamped[16];
+  uint16_t cands[16];
+  int16_t metrics[16];
+  int16_t best_m = kEhamNegInfQ5;
+  uint16_t best_cw = 0u;
+  eham16_build_candidates_q5(r_q5, r_clamped, cands, metrics, best_m, best_cw);
+
+  const v128_t vbits_lo = wasm_i16x8_const(1, 2, 4, 8, 16, 32, 64, 128);
+  const v128_t vbits_hi = wasm_i16x8_const(256, 512, 1024, 2048, 4096, 8192, 16384, -32768);
+  const v128_t vneg = wasm_i16x8_splat(kEhamNegInfQ5);
+  v128_t comp_lo = vneg;
+  v128_t comp_hi = vneg;
+  const int32_t fallback_mag = (static_cast<int32_t>(best_m) * 56 + 128) >> 8;
+
+  for (int c = 0; c < 16; ++c) {
+    const uint16_t diff = static_cast<uint16_t>(cands[c] ^ best_cw);
+    if (diff == 0u) continue;
+    const v128_t vm = wasm_i16x8_splat(metrics[c]);
+    const v128_t vd = wasm_i16x8_splat(static_cast<int16_t>(diff));
+    const v128_t m_lo = wasm_i16x8_eq(wasm_v128_and(vd, vbits_lo), vbits_lo);
+    const v128_t m_hi = wasm_i16x8_eq(wasm_v128_and(vd, vbits_hi), vbits_hi);
+    comp_lo = wasm_i16x8_max(comp_lo, wasm_v128_bitselect(vm, vneg, m_lo));
+    comp_hi = wasm_i16x8_max(comp_hi, wasm_v128_bitselect(vm, vneg, m_hi));
+  }
+  int16_t comp[16];
+  wasm_v128_store(comp, comp_lo);
+  wasm_v128_store(comp + 8, comp_hi);
+  for (int i = 0; i < 16; ++i) {
+    const uint16_t b_win = static_cast<uint16_t>((best_cw >> i) & 1u);
+    ext_out_q5[i] = eham16_finalize_extrinsic_q5(
+        best_m, comp[i], b_win, r_clamped[i], fallback_mag, alpha_q8);
+  }
+}
+
+static bool tpc16_siso_grid256_q5_wasm(
+    int16_t llr_q5[256], uint8_t out_msg15[15]) noexcept {
+  return tpc16_siso_grid256_q5_common(eham16_siso_q5_wasm, llr_q5, out_msg15);
+}
+
+static uint32_t resample_tile56_q12_wasm(
+    const uint16_t *lin_q12, uint32_t w, uint32_t h, const int32_t uv_corners_q8[8],
+    int32_t mid_q12, int32_t inv_amp_q10, int32_t glare_q12,
+    const uint8_t cell_cx[56], const uint8_t cell_cy[56],
+    int8_t out_q4_q5[224], int16_t *out_dpw4096) noexcept {
+  return resample_tile56_q12_common(
+      lin_q12, w, h, uv_corners_q8, mid_q12, inv_amp_q10, glare_q12,
+      cell_cx, cell_cy, out_q4_q5, out_dpw4096);
+}
+
 static const KernelTable kWasmTable = {
     AIRGAP_BACKEND_WASM_SIMD128,
     &fwht8x8_wasm,
@@ -226,6 +313,9 @@ static const KernelTable kWasmTable = {
     &mrc_accum_wasm,
     &dpw_tree64_wasm,
     &dpw_tree64_batch_wasm,
+    &pyr_down2x_q12_wasm,
+    &tpc16_siso_grid256_q5_wasm,
+    &resample_tile56_q12_wasm,
 };
 
 } // namespace

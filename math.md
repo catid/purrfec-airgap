@@ -1,88 +1,85 @@
-# `purrfec-airgap` — Mathematical Overview
+# `purrfec-airgap` — Mathematical Overview (`v3.0.0`)
 
-`purrfec-airgap` transmits arbitrary binary files across a display-to-camera optical air gap (**zero radio/wired channel**, supporting pure 1-way operation and an optional 2-laptop optical return beacon) by diagonalizing the physical impairments of real screens and cameras directly in linear photon space.
-
-Prior screen-camera systems address isolated slices of this channel — frequency-domain spatial OFDM (`PixNet`), close-up color barcodes (`COBRA`), high-frame-rate phase/alpha modulation (`LightSync`, `InFrame++`, `HiLight`, `ChromaCode`), or coarse-to-fine layered coding without cross-frame exposure orthogonality (`Strata`). `purrfec-airgap` unifies **reflection-parity Klein-$`4`$ ($`\mathbb{F}_2^2`$) Walsh orthogonality** with a **scale-continuous `6`-octave `4,095`-DoF Dyadic Parity-Walsh Tree (`DPW-Tree`)**, a **zero-parameter `5`-knot piecewise-linear (`PWL-5`) radiometric inverter**, and a **`2`-patch $`(\tau_r, \tau_f)`$ VA-LCD ghost equalizer**.
-
-Every core algebraic identity below is machine-checked over exact `Int` arithmetic (`0` floats, `0` external dependencies, `0` `sorry`, `4` independent proof kernels) in [`proofs/airgap_bounds/`](proofs/airgap_bounds/README.md) (`11/11` theorems).
+`purrfec-airgap` transfers files across an optical display-to-camera air gap (**zero radio or wired connection**, with pure one-way streaming and an optional two-laptop optical return beacon) by matching its spatial geometry, waveform hierarchy, and soft-decision decoder to the physics of real displays and CMOS cameras.
 
 ---
 
-## 1. Physical Display-to-Camera Channel Model
+## 1. Why Screen-to-Camera Links Blur, Blend & Crop
 
-During an asynchronous rolling-shutter scanline exposure $`[t_y - T_{\mathrm{exp}},\, t_y]`$ on row $`y`$, a CMOS pixel integrates **physical photon radiance** over its projected display footprint under electro-optical transfer function $`\mathcal{E}_{\mathrm{disp}}`$, asymmetric liquid-crystal transition dynamics $`(\tau_r, \tau_f)`$, optical defocus PSF $`h_{\mathrm{PSF}}`$, projective + radial-distortion warp $`\mathcal{W}_t`$, ambient veil $`L_{\mathrm{veil}}`$, and camera ISP tone curve $`\mathcal{O}_{\mathrm{cam}}`$:
+When a phone or webcam observes a `60 Hz` display on CMOS scanline row $`y`$ over shutter interval $`[t_y - T_{\mathrm{exp}},\, t_y]`$, each pixel integrates **physical linear photon radiance** across time and space:
 
 ```math
-I_{\mathrm{cam}}(u, v) = \mathcal{O}_{\mathrm{cam}}\!\left(\left(h_{\mathrm{PSF}} * \mathcal{W}_t\!\left[\frac{1}{T_{\mathrm{exp}}}\int_{t_y - T_{\mathrm{exp}}}^{t_y} L_{\mathrm{LCD}}(\tau)\,d\tau\right]\right)(u, v) + L_{\mathrm{veil}}(u, v) + \eta(u, v)\right).
+I_{\mathrm{cam}}(u, v) = \mathcal{O}_{\mathrm{cam}}\!\left(\left(h_{\mathrm{PSF}} * \mathcal{W}_t\!\left[\frac{1}{T_{\mathrm{exp}}}\int_{t_y - T_{\mathrm{exp}}}^{t_y} L_{\mathrm{disp}}(\tau)\,d\tau\right]\right)(u, v) + L_{\mathrm{veil}}(u, v) + \eta(u, v)\right).
 ```
 
-Naive animated barcodes reuse the same spatial basis on consecutive `60 Hz` refreshes $`L_t`$ and $`L_{t+1}`$. Whenever $`T_{\mathrm{exp}} \approx 1/30\text{ s}`$ (`50/50` pair blend), opposite-polarity symbols superpose to mid-gray ($`0.5(+A) + 0.5(-A) = 0`$), erasing half of every frame even at infinite SNR.
+Three physical mechanisms break naive animated QR codes:
+
+1. **Temporal exposure averaging & slow LCD smear:** A `16.7 ms` shutter blends adjacent `60 Hz` refreshes $`L_t`$ and $`L_{t+1}`$ with row-dependent rolling-shutter weights $`(w_{\mathrm{main}}(y), w_{\mathrm{alt}}(y), w_{\mathrm{prev}}(y))`$ plus `18 ms` asymmetric `VA-LCD` persistence, turning opposite-sign binary pixels into flat mid-gray ($`0.5(+A) + 0.5(-A) = 0`$).
+2. **Optical defocus & `16:1` viewing-distance scaling:** Stepping across a desk or losing autofocus convolves the screen with a 2D low-pass point-spread function $`h_{\mathrm{PSF}}`$, erasing fine cells below a fixed-grid barcode's Nyquist cliff.
+3. **Partial-view framing:** Holding a phone close to read fine detail crops off one or all four outer corners of the monitor, blinding corner-dependent perspective trackers.
+
+`purrfec-airgap` solves all three directly in linear photon radiance ($`\gamma = 2.2`$ `Q12` LUT inversion at both transmitter and receiver so physical light superposition and spatial box-averaging commute linearly).
 
 ---
 
-## 2. Reflection-Parity Walsh Grading & $`\mathbb{F}_2^2`$ Algebra (Theorems `01`–`04`)
+## 2. Self-Synchronizing `91`-Bullseye Lattice & `16`-Cell Cross-Collars
 
-On $`\{0, \dots, N-1\}`$ ($`N \in \{8, 64\}`$), center reflection $`(R f)(x) = f(N - 1 - x)`$ satisfies $`R^2 = \mathrm{id}`$. For 1D Sylvester Walsh rows $`w_u(x) = (-1)^{\mathrm{popcnt}(u \mathbin{\&} x)}`$ on $`N = 8`$, $`7 - x = 7 \oplus x`$ yields an exact $`\pm 1`$ eigenspace split:
+To lock onto **any $`\ge 15\%`$ patch of the screen with zero outer corners visible**, `AIRGAP_PRESET_CONTINUOUS` tiles the `1664 x 960` canvas into $`26 \times 15 = 390`$ tiles of $`64 \times 64\text{ px}`$ and places a circular $`32 \times 32\text{ px}`$ concentric bullseye at every $`2 \times 2`$-tile vertex $`(X_u, Y_v) = (64 + 128u,\, 64 + 128v)`$ for $`u \in \{0,\dots,12\}`$, $`v \in \{0,\dots,6\}`$ (**$`13 \times 7 = 91`$ hubs**).
+
+Around each bullseye's $`4 \times 4`$-cell core sits an L-shaped **`16`-cell cross-collar** of $`8 \times 8\text{ px}`$ squares ($`\pm 0.96`$ linear swing), interleaved into two orthogonal `8`-cell sub-collars:
+
+1. **Static Spatial Coordinate Collar (`8` even cells):** Encodes a balanced zero-mean signature $`s_{\mathrm{coord}}(h) \in \{\pm 1\}^8`$ unique to hub $`h = 13v + u`$. From any $`\ge 4`$ visible bullseyes (`2D` BFS over nearest-neighbor lattice vectors across $`4`$ rotations and $`13 \times 7`$ translations), normalized cross-correlation against $`s_{\mathrm{coord}}`$ locks absolute $`(u, v)`$ display coordinates without ever seeing a screen edge, fits a global 8-DOF homography $`H`$ plus inverse-distance-diffused per-hub lens-distortion residuals $`(\Delta u_h, \Delta v_h)`$, and provides a `728`-chip static matched filter ($`Z \ge 8.5\sigma`$) under heavy far-field defocus.
+2. **Dynamic `H8` Hadamard Phase & Epoch Collar (`8` odd cells):** On display frame $`q`$, let $`r = q \bmod 8`$ and $`e = \lfloor q / 8 \rfloor \bmod 512`$. Odd collar cell $`k \in \{0,\dots,7\}`$ transmits
 
 ```math
-R w_u = (-1)^{\mathrm{popcnt}(u)} w_u, \qquad E_8 = \{0, 3, 5, 6\} \text{ (}+1\text{)}, \qquad O_8 = \{1, 2, 4, 7\} \text{ (}-1\text{)}.
+b_{h,k}(q) = \sigma_{\mathrm{ep}}(e, h)\,\sigma_{\mathrm{scr}}(h, k)\,H_8(r, k) \in \{\pm 1\},
 ```
 
-Tensor products $`W_{u, v} = w_u \otimes w_v`$ partition the cell space into four pairwise-orthogonal joint reflection-parity eigenspaces $`V_a`$ indexed by $`a = (a_x, a_y) \in \mathbb{F}_2^2`$:
+where $`H_8(r, k) = (-1)^{\mathrm{popcnt}(r \mathbin{\&} k)}`$ is the $`8 \times 8`$ Sylvester Hadamard matrix, $`\sigma_{\mathrm{scr}}(h, k)`$ whitens spatial patterns, and $`\sigma_{\mathrm{ep}}(e, h)`$ spreads the `9`-bit epoch across all `91` hubs. Despreading by $`\sigma_{\mathrm{scr}}`$ and applying an `8`-point `FWHT` at each hub yields an `8`-bin temporal impulse response $`P_h[0..7]`$:
+- Coherently summing $`\sigma_{\mathrm{ep}}(e, h)\,P_h[r]`$ over visible hubs identifies global $`(e, r)`$ while the `5` non-adjacent `H8` bins give an exact local noise floor $`\hat{\sigma}_h`$.
+- Smoothing $`P_h`$ across each hub's $`3 \times 3`$ lattice neighborhood resolves **spatially varying CMOS rolling-shutter tear lines and `VA-LCD` persistence weights** $`(q_{\mathrm{main}}, q_{\mathrm{alt}}, w_{\mathrm{main}}, w_{\mathrm{alt}}, w_{\mathrm{prev}})`$ locally for every tile.
+- On tiny $`15\%`$ keyhole crops ($`\le 6`$ visible hubs) where `9`-bit $`\sigma_{\mathrm{ep}}`$ could alias, the first converged inner FEC codeword tests $`e \in \{0,\dots,511\}`$ against its `56`-bit `CRC-32C + pkt_id` whitened tag ($`P_{\mathrm{FA}} \le 512 \cdot 2^{-56} = 2^{-47}`$) to lock the exact epoch on frame `0`.
 
-- **Symmetric PSF Invariance (`02`):** Every radial or reflection-even spatial blur $`h`$ commutes with $`(R_x, R_y)`$, so $`h(V_a) \subseteq V_a`$ and $`\langle v_b,\, h(u_a) \rangle = 0`$ for all $`a \neq b`$.
-- **$`\mathbb{F}_2^2`$-Graded Quadratic-Gamma Immunity (`03`):** Under pointwise multiplication, reflection eigenvalues multiply ($`V_a \cdot V_b \subseteq V_{a \oplus b}`$). For $`u_0 \in V_{1,0}`$ and $`u_1 \in V_{0,1}`$, expanding $`\Phi(a_0 u_0 + a_1 u_1) = c_0 + c_1(a_0 u_0 + a_1 u_1) + c_2(a_0 u_0 + a_1 u_1)^2`$ routes $`c_0, u_0^2, u_1^2 \in V_{0,0}`$ and $`2 c_2 a_0 a_1 u_0 u_1 \in V_{1,1}`$, giving **exact zero second-order crosstalk** on $`V_{1,0}`$ and $`V_{0,1}`$:
+---
+
+## 3. Five-Shell Zero-Interference Linear-Radiance Wavelet Hierarchy
+
+Inside each $`64 \times 64\text{ px}`$ tile, deleting the $`2 \times 2`$ bullseye corner (`4` cells) and `2` collar arms (`4` cells) leaves exactly **`56` active $`8 \times 8\text{ px}`$ data cells**. In linear radiance $`L \in [-1, +1]`$, five mutually orthogonal 2D Haar/Walsh shells superpose with amplitudes $`(a_{-1}, a_0, a_1, a_2) = (0.12, 0.46, 0.28, 0.14)`$ ($`\sum a = 1.00`$, zero rail clipping!):
+
+| Shell | Spatial Support (`1664 x 960`) | Orthogonal Basis on $`8 \times 8\text{ px}`$ Cell $`c`$ | Active Camera Scale | `TPC` Units / Frame |
+| :---: | :--- | :--- | :---: | ---: |
+| **`S-1`** | $`32 \times 64\text{ px}`$ half-tiles (`3` bands $`\times 112`$ tiles) | Half-tile `28`-cell DC offset ($`4`$-frame coherent macro-symbol $`q \mathbin{\&} \neg 3`$) | $`\ge 11\text{ px/tile}`$ | `3` (every `4` frames) |
+| **`Sfar`** | $`16 \times 16\text{ px}`$ (`18` $`4 \times 4`$-tile quads, $`q \bmod 3 = 0`$) | `4`-cell $`2 \times 2`$ block constant $`\pm a_0`$ (zero-sum neutralized per half-tile) | $`\ge 13\text{ px/tile}`$ | `18` ($`q \bmod 3 = 0`$) |
+| **`S0`** | $`8 \times 8\text{ px}`$ cells (`91` $`2 \times 2`$-tile hubs, $`q \bmod 3 \neq 0`$) | Individual $`8 \times 8`$ cell mean $`\pm a_0 - \frac{a_0}{28}\sum_{j \in \mathrm{half}} s_0(j)`$ | $`\ge 16\text{ px/tile}`$ | `91` ($`q \bmod 3 \neq 0`$) |
+| **`S1`** | $`4 \times 4\text{ px}`$ quadrants (`195` `2`-tile H/V dominoes) | Zero-mean $`2 \times 2`$ Haar detail $`(+b_1, +b_2, -b_2, -b_1)\,a_1`$ | $`\ge 21\text{ px/tile}`$ | `195` (`1,560 B`) |
+| **`S2`** | $`2 \times 4`$ & $`2 \times 2\text{ px}`$ micro-cells (`390` tiles $`\times 2`$) | Even/Odd `Sub-0` ($`W_{01}`$ on even $`q`$, $`W_{10}`$ on odd $`q`$) + `Sub-1` ($`W_{11}`$) | $`\ge 42.5\text{ px/tile}`$ | `780` (`6,240 B`) |
+
+**Exact Zero Cross-Shell Interference:**
+1. Within every $`4 \times 4\text{ px}`$ quadrant, `S2` modulates zero-mean $`2 \times 2`$ Walsh differences $`W_{01}, W_{10}, W_{11}`$, integrating to **`0`** over each $`4 \times 4`$ quadrant (`0` leak into `S1`, `S0`, `Sfar`, `S-1`). Notice that `S2 Sub-0` alternates orthogonal spatial axes between even ($`W_{01}`$) and odd ($`W_{10}`$) refreshes, suffering **`0%` inter-frame interference** under `50/50` shutter blending.
+2. Within every $`8 \times 8\text{ px}`$ cell, `S1`'s quadrant tuple $`(+b_1, +b_2, -b_2, -b_1)`$ sums to **`0`** (`0` leak into `S0`, `Sfar`, `S-1`), while subtracting the `28`-cell half-tile mean from `S0`/`Sfar` makes their half-tile DC identically **`0`** (`0` leak into `S-1`).
+3. At the receiver, `4`-point interior box quadrature over each $`4 \times 4\text{ px}`$ quadrant suppresses boundary blur across all scales, while `dpw_tree64_q12` runs only when $`\text{tile pitch} \ge 42.5\text{ px}`$.
+
+---
+
+## 4. `TPC(16,11,4)^2` Chase-16 SISO, Wiener `MRC` & `Turbo-SIC`
+
+Every inner unit carries `120` bits = `64`-bit payload (`8 B`) + `24`-bit `pkt_id` + `32`-bit `CRC-32C`, whitened by `SplitMix64(seed, frame_seq, shell, unit)` and encoded as a shortened/punctured **$`\mathrm{TPC}(16, 11, 4)^2`$ extended-Hamming product code** (`11 x 11 = 121` data bits -> `16 x 16 = 256` coded bits, puncturing `1` fixed bit and `31` parity-on-parity bits to **`224` transmitted bits**, rate $`120/224 = 0.536`$).
+
+1. **3-Tap Temporal Wiener `MRC`:** For target refresh $`q`$ with self weight $`w_{\mathrm{self}}`$, uncancelled blend/ghost weight $`w_{\mathrm{int}}`$, shell amplitude $`a_s`$, and local noise $`\hat{\sigma}`$, each observation accumulates into persistent per-unit ring buffers with matched Wiener LLR gain
 
 ```math
-\Pi_{1,0}\!\left(h\!\left(\Phi(a_0 u_0 + a_1 u_1)\right)\right) = c_1 a_0\, h(u_0), \qquad \Pi_{0,1}\!\left(h\!\left(\Phi(a_0 u_0 + a_1 u_1)\right)\right) = c_1 a_1\, h(u_1).
+g_{\mathrm{LLR}} = \frac{2\,a_s\,w_{\mathrm{self}}}{\max\!\bigl(10^{-4},\; \hat{\sigma}^2 + (a_s\,w_{\mathrm{int}})^2\bigr)}.
 ```
 
-- **Three-Phase Cyclic Separation (`04`):** In discrete `Safe` (`K = 3`), cycling $`\phi(t \bmod 3) \in \{V_{1,0}, V_{0,1}, V_{1,1}\}`$ separates $`\beta F_{t-1} + (1 - \alpha - \beta) F_t + \alpha F_{t+1}`$ orthogonally in one `8x8` `FWHT`.
+2. **SIMD Chase-16 Turbo-SISO & Cross-Shell / Temporal `Turbo-SIC`:** Four half-iterations of `16`-test-pattern Chase SISO over the `2,048`-codeword extended Hamming `(16, 11, 4)` codebook (`AVX-512BW`, `AVX2`, `ARMv8 NEON`, and `WASM SIMD128`) converge in microseconds. Whenever a unit passes `CRC-32C`, its re-encoded `224` BPSK signs are immediately subtracted from:
+   - **Cross-shell `Sfar -> S0` straddles:** On `2/3` of all `50/50` frame-pair captures, one refresh is an `Sfar` frame ($`q \bmod 3 = 0`$) and the adjacent refresh is an `S0` frame ($`q \bmod 3 \neq 0`$). Decoding `Sfar` first (+`6 dB` `4`-cell spatial gain) cancels `100%` of the $`q \bmod 3 = 0`$ waveform across all `390` tiles, unlocking all `91` `S0` hubs in a single blended capture.
+   - **Intra-frame & backward `prev_frame` ghost/blend `Turbo-SIC`:** Converged `S0` and `S2 Sub-1` units cancel their interference out of both the co-blended partner refresh $`q_{\mathrm{alt}}`$ and the stored previous camera capture, defeating `18 ms` `VA-LCD` smear and asynchronous rolling-shutter blends before feeding verified slices into **`Wirehair V3`**.
 
 ---
 
-## 3. Scale-Continuous `60 Hz` `4,095`-DoF `DPW-Tree` (Theorems `05`–`10`)
+## 5. Discrete Reflection-Parity Walsh Algebra & Lean 4 Proofs (`11 / 11`)
 
-To eliminate fixed-grid Nyquist cliffs across a **`16:1` (`0.125x` to `3.6x+`)** camera scale and close-up zoom span while supporting **any-crop partial-view lock** (`1..10` anchors, including `0` outer corners and `0` Golay bars via pilot auto-sync) and **2D diagonal rolling-shutter tear stitching**, `AIRGAP_PRESET_CONTINUOUS` tiles the interior of the `1664 x 960` canvas with `278` active $`64 \times 64`$ super-cells (`256` payload + `22` 2D-distributed pilot super-cells, `0.00 dB` pilot amplitude tax on data super-cells) alongside `10` `CARACAL_FAR` anchors (`4` outer $`180 \times 180`$, `2` interior $`128 \times 128`$, and `4` close-up $`64 \times 64`$ micro-anchors).
-
-1. **Six-Octave Dyadic Basis & Row-Ramp Orthogonality (`08`):**
-   Across levels $`\ell \in \{0, 1, 2, 3, 4, 5\}`$ with half-block pitch $`p_\ell = 32 \cdot 2^{-\ell} \in \{32, 16, 8, 4, 2, 1\}\text{ px}`$ and $`M_\ell = 2^\ell`$ squares per axis ($`\sum_{\ell=0}^5 4^\ell = 1,365`$ dyadic squares):
-   - **Even refreshes (`2t`, $`V_{1,0}`$):** Modulate horizontal-odd left-minus-right modes (`1` mode/square on $`\ell \le 2`$, and top/bottom split `2` modes/square on $`\ell \in \{3, 4, 5\}`$: $`1 + 4 + 16 + 128 + 512 + 2048 = 2,688 + 21 = 2,709`$ active modes out of `2,730` Even basis DoF).
-   - **Odd refreshes (`2t+1`, $`V_{0,1}`$):** Modulate vertical-odd top-minus-bottom modes ($`1 + 4 + 16 + 64 + 256 + 1024 = 1,365`$ active modes).
-   Together with DC, $`2,730 + 1,365 + 1 = 4,096 = 64 \times 64`$ forms a complete orthogonal integer hierarchy, and any row-dependent rolling-shutter exposure profile $`\alpha(y)`$ preserves **exact zero Even/Odd cross-talk** because every Even basis function sums to zero along every individual row $`y`$.
-
-2. **$`V_{0,0}`$ Even-Envelope Headroom & Concave Tube Invariance (`05`–`07`, `10`):**
-   Direct linear superposition of `6` octaves violates peak pixel bounds unless scaled down by $`1/6`$ ($`-15.6\text{ dB}`$). Instead, coarse octaves $`\ell \in \{0, 1, 2, 3\}`$ construct a $`4 \times 4`$-block coarse field $`C_4(b) \in [-\gamma_c, +\gamma_c]`$, and fine octaves $`\ell \in \{4, 5\}`$ scale inside the **reflection-even envelope** $`\Phi(C_4(b)) = 1 - \lvert C_4(b)\rvert`$:
-
-```math
-X(x, y) = C_4(b) + \bigl(1 - \lvert C_4(b)\rvert\bigr)\,\bigl(w_{f,0}\,F_4(x, y) + w_{f,1}\,F_5(x, y)\bigr) \in [-1, +1].
-```
-
-   Because $`\lvert -u \rvert = \lvert u \rvert`$, $`1 - \lvert C_4 \rvert \in V_{0,0}`$ even when $`C_4 \in V_{1,0}`$ or $`V_{0,1}`$; by graded multiplication $`V_{0,0} \cdot V_a \subseteq V_a`$, envelope modulation **preserves exact `60 Hz` Even/Odd orthogonality** (Theorem `05`). The default unified profile uses additive coarse weights $`w_c = \{0.310, 0.150, 0.110, 0.090\}`$ ($`\sum w_c = 0.66`$, guaranteeing $`1 - \lvert C_4\rvert \ge 0.34 \gt 0`$) and fine split $`w_f = \{0.48, 0.52\}`$ (`L4` `TPC 128x128` + `L5` `Soft RS(255,223)`), while `AIRGAP_FLAG_CONTINUOUS_FAR` selects the constant-$`\gamma_c = 0.72`$ concave split $`\Delta_\ell(C) = 2 g_\ell \gamma_c (1 - C^2/\gamma_c^2)`$ (Theorems `06`–`07`), certified near minimax optimality via `Q24` LP weak duality (Theorem `10`).
-
-3. **Straddle-Invariant `6`-Band Klein-Parity Golay Headers & Rank-Adaptive Resampling (`09`):**
-   Six redundant `24`-cell `M17(24, 12)` Golay bands (`FullTop`, `AuxTopL`, `AuxTopR`, `Mid`, `BotL`, `BotR`; `8`-bit `pair_idx`, `far` bit, `CRC-3`) encode Even headers with left-minus-right halves and Odd headers with top-minus-bottom halves, recovering $`(b_{\mathrm{even}}, b_{\mathrm{odd}})`$ across aligned $`(2t, 2t+1)`$ blends, straddled $`(2t+1, 2t+2)`$ blends, `60 FPS` mid-screen rolling-shutter tears, and arbitrary single-corner or center crops. Because every active octave $`\ell`$ with $`2^{\ell+1} \le R`$ is piecewise-constant on $`(64/R) \times (64/R)`$ sub-blocks, rank-adaptive resampling at $`R \in \{64, 32, 16, 8\}`$ forms an exact sufficient statistic for all Nyquist-resolvable octaves while cutting per-tile work by up to $`64\times`$ at medium/far range.
-
----
-
-## 4. Zero-Parameter `PWL-5` LUT & `2`-Patch VA-LCD Smear DFE (Theorem `11`)
-
-1. **Monotone `5`-Knot Piecewise-Linear (`PWL-5`) Radiometric Inversion:**
-   Five static bezel patches at normalized levels $`X_k = \{-1.0, -0.5, 0.0, +0.5, +1.0\}`$ (`Q12` targets $`T_k = \{-1760, -880, 0, +880, +1760\}`$) measure observed camera codevalues $`D_0 \le \dots \le D_4`$ per RGB channel and build a parameter-free `256`-entry `PWL-5` LUT **prior** to bilinear/projective resampling — linearizing composite $`\mathcal{O}_{\mathrm{cam}}(\mathcal{E}_{\mathrm{disp}}(\cdot) + L_{\mathrm{veil}})`$ without power-law fitting (Theorem `11`).
-2. **Blind `2`-Patch $`(\tau_r, \tau_f)`$ Step Pilot & `2`-Slope VA-LCD RC Cancellation:**
-   Two complementary bezel patches cycling `0 -> 1 -> 1 -> 0` and `1 -> 0 -> 0 -> 1` (mod `4` refreshes) isolate rising and falling step integrals $`w(u) = u(1 - e^{-1/u})`$ ($`u = \tau / T`$, $`T = 1/60\text{ s}`$), estimating $`(\hat{\tau}_r, \hat{\tau}_f)`$ and persistence tap $`\hat{c}_P`$ live:
-   - For fast/moderate IPS panels ($`0.025 \lt \hat{c}_P \le 0.15`$), `1`-tap temporal DFE subtracts $`\hat{c}_P(\hat{m}_{\mathrm{prev}} - 0.5)`$ (Theorem `11`).
-   - For slow asymmetric `VA-LCD` panels ($`\hat{c}_P \gt 0.15`$, e.g. $`\tau_r = 4\text{ ms},\, \tau_f = 18\text{ ms}`$), given $`(\hat{m}_{\mathrm{prev}}, \hat{m}_1)`$, first-refresh end state $`e_A = \hat{m}_1 + (\hat{m}_{\mathrm{prev}} - \hat{m}_1) e_1`$ and average $`a_A = \hat{m}_1 + (\hat{m}_{\mathrm{prev}} - \hat{m}_1) w_1`$ define a strictly increasing `2`-slope piecewise-linear pair response with pivot $`y_{\mathrm{piv}} = \frac{1}{2}(a_A + e_A)`$ and slopes $`\frac{1}{2}(1 - w_f)`$ ($`y \lt y_{\mathrm{piv}}`$) vs $`\frac{1}{2}(1 - w_r)`$ ($`y \ge y_{\mathrm{piv}}`$), inverted in closed form prior to second-refresh `dpw_tree64_q12` projection.
-
----
-
-## 5. Soft LLR Calibration, `VTC + CRC-32C` Gate & Return Beacon
-
-Across `4` horizontal perspective zones, pilot residuals calibrate interior/boundary variance and parent-step optical blur leakage, emitting `Q8` log-base-2 soft LLRs into multi-frame SIMD `MRC` slots (`DN >= 250` glare masked to `LLR = 0`). Every decoded `LDPC`, `TPC`, and `RS1B` unit must pass both `Bobcat` `VTC` ($`P_{\mathrm{FA}} \le 2^{-20}`$) and outer `32`-bit `CRC-32C` ($`2^{-32}`$, combined $`P_{\mathrm{FA}} \le 2^{-52}`$ to $`2^{-84}`$) before entering `Wirehair V3`. When two laptops face each other, a `2`-tag `CARACAL_FAR` return beacon (`IDs 512..2559` + `CRC-4`) adapts discrete grids live and halts transmission on a verified `10`-bit `SHA-256` `DONE` tag.
-
----
-
-## 6. Zero-Mathlib Lean 4 Formal Theorem Ledger (`11/11` Verified)
+For the discrete `Safe`, `Balanced`, and `Turbo` `8 x 8` presets (and the formal dyadic parity-Walsh foundations in [`proofs/airgap_bounds/`](proofs/airgap_bounds/README.md)), center reflection $`(R f)(x) = f(7 - x)`$ splits `1D` Sylvester Walsh rows into $`E_8 = \{0,3,5,6\}`$ ($`+1`$) and $`O_8 = \{1,2,4,7\}`$ ($`-1`$), grading $`\mathbb{Z}^{8 \times 8}`$ into four orthogonal subspaces $`V_a`$ ($`a \in \mathbb{F}_2^2`$) that commute with every symmetric defocus PSF $`h(V_a) \subseteq V_a`$ and satisfy $`V_a \cdot V_b \subseteq V_{a \oplus b}`$ (`0` second-order quadratic-gamma crosstalk between $`V_{1,0}`$ and $`V_{0,1}`$). All **11** foundational theorems are verified in **Zero-Mathlib Lean 4** (`0` `sorry`, `0` custom axioms, `4` independent proof kernels):
 
 | ID | Lean 4 Theorem (`AirgapBounds.*`) | Module | Verified Property |
 | :-: | :--- | :--- | :--- |

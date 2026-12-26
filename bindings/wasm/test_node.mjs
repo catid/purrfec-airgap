@@ -1,6 +1,6 @@
 import zlib from "node:zlib";
 /*
- * purrfec-airgap (AIRGAP_1.0 v1.1.0) — Node V8 Bit-Exact SIMD128 == Scalar & Hostile Contract Suite
+ * purrfec-airgap (AIRGAP_1.0 v3.0.0) — Node V8 Bit-Exact SIMD128 == Scalar & Hostile Contract Suite
  * Copyright (c) 2026 Christopher A. Taylor.  All rights reserved.
  * SPDX-License-Identifier: BSD-3-Clause
  */
@@ -92,7 +92,7 @@ async function main() {
     `${(scalBrotli.byteLength / 1024).toFixed(1)} KiB brotli)`
   );
   ensure(
-    simdBrotli.byteLength < 600 * 1024 && simdBytes.byteLength < 1792 * 1024,
+    simdBrotli.byteLength < 650 * 1024 && simdBytes.byteLength < 1792 * 1024,
     `purrfec_airgap_simd128.wasm size regression (${simdBytes.byteLength} B raw, ${simdBrotli.byteLength} B brotli)!`
   );
 
@@ -101,12 +101,12 @@ async function main() {
 
   ensure(modSimd.abiVersion() === AIRGAP_ABI_VERSION, "SIMD ABI version mismatch");
   ensure(modScal.abiVersion() === AIRGAP_ABI_VERSION, "Scalar ABI version mismatch");
-  ensure(modSimd.versionString() === "2.0.0", `Version string mismatch: ${modSimd.versionString()}`);
-  ensure(modScal.versionString() === "2.0.0", `Scalar version string mismatch: ${modScal.versionString()}`);
+  ensure(modSimd.versionString() === "3.0.0", `Version string mismatch: ${modSimd.versionString()}`);
+  ensure(modScal.versionString() === "3.0.0", `Scalar version string mismatch: ${modScal.versionString()}`);
   const piContS = modSimd.presetInfo(AirgapPreset.CONTINUOUS);
   const piContC = modScal.presetInfo(AirgapPreset.CONTINUOUS);
   ensure(JSON.stringify(piContS) === JSON.stringify(piContC), "presetInfo(CONTINUOUS) SIMD != Scalar");
-  ensure(piContS.phaseCount === 2 && piContS.bitsPerCell === 4095 && piContS.framePayloadBytes > 50000,
+  ensure(piContS.phaseCount === 2 && piContS.bitsPerCell === 618 && piContS.stripCount === 1069 && piContS.framePayloadBytes === 8552,
          `Unexpected CONTINUOUS presetInfo: ${JSON.stringify(piContS)}`);
   ensure(modSimd.activeBackend(AirgapBackend.AUTO) === AirgapBackend.WASM_SIMD128, "Expected WASM_SIMD128 active");
   ensure(modScal.activeBackend(AirgapBackend.AUTO) === AirgapBackend.SCALAR, "Expected SCALAR active");
@@ -502,6 +502,83 @@ async function main() {
       s32.destroy();
     }
     console.log("  WASM Detached-Buffer Growth Safety, 32 MiB Boundary & frameSeq=600 Cold-Join: PASS");
+  }
+
+
+  // 6. V8 WASM SIMD128 1080x768 Continuous Latency Gate (<= 8.0 ms/frame) & frameSeq=65536 Rollover Parity
+  {
+    const camW = 1080, camH = 768;
+    const dw = 796, dh = 460, x0 = 142, y0 = 154; // ~30.6 px/tile mobile viewport
+    const payload = new Uint8Array(crypto.randomBytes(16384));
+    const tx = modSimd.createSender(payload, { preset: AirgapPreset.CONTINUOUS, filename: "lat.bin" });
+    const rxSimd = modSimd.createReceiver({ preset: AirgapPreset.CONTINUOUS, maxCameraWidth: camW, maxCameraHeight: camH, maxTransferBytes: 65536 });
+    const rxScal = modScal.createReceiver({ preset: AirgapPreset.CONTINUOUS, maxCameraWidth: camW, maxCameraHeight: camH, maxTransferBytes: 65536 });
+    try {
+      const disp = new Uint8Array(AIRGAP_DEFAULT_WIDTH * AIRGAP_DEFAULT_HEIGHT * 4);
+      const camFrames = [];
+      for (let f = 0; f < 16; f++) {
+        tx.renderFrame(65534 + f, disp, AirgapPixelFormat.RGBA8);
+        const cam = new Uint8Array(camW * camH * 4);
+        cam.fill(20);
+        for (let cy = 0; cy < camH; cy++) {
+          for (let cx = 0; cx < camW; cx++) {
+            cam[(cy * camW + cx) * 4 + 3] = 255;
+          }
+        }
+        // Box-area downsample 1664x960 -> 796x460 inside 1080x768
+        for (let dy = 0; dy < dh; dy++) {
+          const sy0 = Math.floor((dy * AIRGAP_DEFAULT_HEIGHT) / dh);
+          const sy1 = Math.max(sy0 + 1, Math.min(AIRGAP_DEFAULT_HEIGHT, Math.ceil(((dy + 1) * AIRGAP_DEFAULT_HEIGHT) / dh)));
+          for (let dx = 0; dx < dw; dx++) {
+            const sx0 = Math.floor((dx * AIRGAP_DEFAULT_WIDTH) / dw);
+            const sx1 = Math.max(sx0 + 1, Math.min(AIRGAP_DEFAULT_WIDTH, Math.ceil(((dx + 1) * AIRGAP_DEFAULT_WIDTH) / dw)));
+            let sr = 0, sg = 0, sb = 0, cnt = 0;
+            for (let sy = sy0; sy < sy1; sy++) {
+              for (let sx = sx0; sx < sx1; sx++) {
+                const si = (sy * AIRGAP_DEFAULT_WIDTH + sx) * 4;
+                sr += disp[si]; sg += disp[si + 1]; sb += disp[si + 2];
+                cnt++;
+              }
+            }
+            const di = ((y0 + dy) * camW + (x0 + dx)) * 4;
+            cam[di] = Math.round(sr / cnt);
+            cam[di + 1] = Math.round(sg / cnt);
+            cam[di + 2] = Math.round(sb / cnt);
+            cam[di + 3] = 255;
+          }
+        }
+        camFrames.push(cam);
+      }
+
+      // Warm V8 TurboFan JIT
+      const rxWarm = modSimd.createReceiver({ preset: AirgapPreset.CONTINUOUS, maxCameraWidth: camW, maxCameraHeight: camH, maxTransferBytes: 65536 });
+      for (let i = 0; i < 4; i++) rxWarm.ingestFrame(camFrames[i], camW, camH);
+      rxWarm.destroy();
+
+      const times = [];
+      let doneS = false, doneC = false;
+      for (let i = 0; i < camFrames.length; i++) {
+        const t0 = performance.now();
+        const stS = rxSimd.ingestFrame(camFrames[i], camW, camH);
+        times.push(performance.now() - t0);
+        const stC = rxScal.ingestFrame(camFrames[i], camW, camH);
+        ensure(stS.status === stC.status && stS.stripsDecodedThisFrame === stC.stripsDecodedThisFrame,
+               `1080x768 SIMD128 != Scalar parity mismatch at frameSeq=${65534 + i}`);
+        if (stS.status === AirgapStatus.COMPLETE) doneS = true;
+        if (stC.status === AirgapStatus.COMPLETE) doneC = true;
+        if (doneS && doneC) break;
+      }
+      ensure(doneS && doneC, "1080x768 frameSeq=65534.. rollover failed to complete");
+      ensure(Buffer.compare(rxSimd.copyPayload(), payload) === 0, "1080x768 payload mismatch");
+      const steady = times.length > 1 ? times.slice(1) : times;
+      const steadyMeanMs = steady.reduce((a, b) => a + b, 0) / steady.length;
+      console.log(`  WASM SIMD128 1080x768 Continuous Latency (${steadyMeanMs.toFixed(2)} ms/frame <= 8.00 ms) & frameSeq=65536 Rollover: PASS`);
+      ensure(steadyMeanMs <= 8.0, `WASM SIMD128 1080x768 steady latency ${steadyMeanMs.toFixed(2)} ms exceeded 8.0 ms budget`);
+    } finally {
+      tx.destroy();
+      rxSimd.destroy();
+      rxScal.destroy();
+    }
   }
 
   console.log("test_node.mjs: ALL WASM SIMD128 == SCALAR & HOSTILE CONTRACT GATES PASSED");

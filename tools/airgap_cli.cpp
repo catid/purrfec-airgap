@@ -1,5 +1,5 @@
 /*
- * purrfec-airgap (AIRGAP_1.0 v2.0.0) — Command-Line Optical File Sender, Receiver & Benchmark Tool
+ * purrfec-airgap (AIRGAP_1.0 v3.0.0) — Command-Line Optical File Sender, Receiver & Benchmark Tool
  * Copyright (c) 2026 Christopher A. Taylor.  All rights reserved.
  * SPDX-License-Identifier: BSD-3-Clause
  */
@@ -111,7 +111,7 @@ static int run_bench() {
       "Safe (K=3 LDPC-1/2)",
       "Balanced (K=2 TPC-128x128)",
       "Turbo (K=2 RS1B-255,223)",
-      "Continuous (60Hz DPW-Tree)",
+      "Continuous (91-Hub 5-Shell)",
   };
   for (uint32_t i = 0u; i < 4u; ++i) {
     airgap_config_t cfg = airgap::default_config(presets[i], AIRGAP_BACKEND_AUTO);
@@ -142,7 +142,8 @@ static int run_bench() {
     if (sender.manifest(man) != AIRGAP_OK) return 1;
     airgap_preset_info_t pinfo{};
     if (airgap_preset_info(presets[i], &pinfo) != AIRGAP_OK) return 1;
-    const uint32_t max_frames = (man.total_blocks + pinfo.strip_count - 1u) / pinfo.strip_count + 32u;
+    const uint32_t blks_per_frm = std::max(1u, (presets[i] == AIRGAP_PRESET_CONTINUOUS) ? (pinfo.frame_payload_bytes / std::max(1u, man.block_bytes)) : pinfo.strip_count);
+    const uint32_t max_frames = (man.total_blocks + blks_per_frm - 1u) / blks_per_frm + 32u;
     uint32_t rx_frames = 0u;
     bool completed = false;
     double rx_sum_ms = 0.0;

@@ -1,2871 +1,2336 @@
 /*
- * purrfec-airgap (AIRGAP_1.0 v2.1.0) — Flagship 60 Hz 4,095-DoF Klein-Parity DPW-Tree Engine
- *   - 6-Anchor (4 Corners + 2 Interior 128x128) + 5-Band Golay Header Any-Crop Partial-View Lock
- *   - 2D Rolling-Shutter Per-Row Pilot Envelope & Row-Gated Temporal VA-LCD DFE
- *   - Spatially Compact Micro-Chunk FEC (4-tile L4 LDPC, 8-tile L5 RSx8, 112 B Wirehair up to 4 MiB)
- *   - Rank-Adaptive Sufficient-Statistic Resampling (64 / 32 / 16 / 8) + Cropped-Tile Fast Skip
+ * purrfec-airgap (AIRGAP_1.0 v3.0.0) — 91-Bullseye 5-Shell Linear-Radiance Haar Wavelet Engine
  * Copyright (c) 2026 Christopher A. Taylor.  All rights reserved.
  * SPDX-License-Identifier: BSD-3-Clause
  */
 
+#if defined(__clang__)
+#pragma STDC FP_CONTRACT OFF
+#endif
+
 #include "airgap_state.hpp"
 #include "kernels/airgap_dpw_common.hpp"
-#include <algorithm>
-#include <array>
+
 #if !defined(__wasm__)
 #include <chrono>
 #endif
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
 
 namespace airgap::internal {
 namespace {
 
-struct ContTileInfo {
-  uint8_t tx;
-  uint8_t ty;
-  uint8_t zone;     // 0..3 horizontal perspective zone (tx / 6)
-  uint8_t vband;    // 0..3 vertical row band (for 2D rolling-shutter & diagnostics)
-  uint8_t is_pilot; // 1 for 26 pilot super-cells (2 per row), 0 for 256 data super-cells
-  uint16_t role_ord;// 0..25 for pilot, 0..255 for spatially clustered data super-cells
+static constexpr uint32_t kDispW       = 1664u;
+static constexpr uint32_t kDispH       = 960u;
+static constexpr uint32_t kTilesX      = 26u;  // 26 * 64 = 1664
+static constexpr uint32_t kTilesY      = 15u;  // 15 * 64 = 960
+static constexpr uint32_t kNumTiles    = kTilesX * kTilesY; // 390
+static constexpr uint32_t kHubsX       = 13u;  // X_u = 64 + 128*u (u = 0..12)
+static constexpr uint32_t kHubsY       = 7u;   // Y_v = 64 + 128*v (v = 0..6)
+static constexpr uint32_t kNumHubs     = kHubsX * kHubsY;   // 91
+static constexpr uint32_t kNumFarQuads = 18u;
+
+// Multi-shell linear-radiance amplitudes (sum = 1.000 -> zero clipping, zero inter-shell crosstalk)
+static constexpr float kAmpSm1 = 0.115f;
+static constexpr float kAmpS0  = 0.400f;
+static constexpr float kAmpS1  = 0.330f;
+static constexpr float kAmpS2  = 0.155f;
+
+// 24-bit TPC16 pkt_id bit 23 marks self-describing bootstrap manifest packets
+static constexpr uint32_t kManifestBit = 0x800000u;
+static constexpr uint32_t kLatticeSeed = 0x41474650u;
+
+consteval uint64_t splitmix64_ce(uint64_t x) noexcept {
+  x += 0x9E3779B97F4A7C15ULL;
+  x = (x ^ (x >> 30u)) * 0xBF58476D1CE4E5B9ULL;
+  x = (x ^ (x >> 27u)) * 0x94D049BB133111EBULL;
+  return x ^ (x >> 31u);
+}
+
+static inline uint64_t splitmix64_rt(uint64_t x) noexcept {
+  x += 0x9E3779B97F4A7C15ULL;
+  x = (x ^ (x >> 30u)) * 0xBF58476D1CE4E5B9ULL;
+  x = (x ^ (x >> 27u)) * 0x94D049BB133111EBULL;
+  return x ^ (x >> 31u);
+}
+
+consteval double sqrt_ce(double x) noexcept {
+  if (x <= 0.0) return 0.0;
+  double r = (x >= 1.0) ? x * 0.5 : 1.0;
+  for (int i = 0; i < 28; ++i) {
+    r = 0.5 * (r + x / r);
+  }
+  return r;
+}
+
+// ============================================================================
+// Compile-Time .rodata Tables (0 .bss bytes, 0 startup cost!)
+// ============================================================================
+struct Tpc16ConstTables {
+  static constexpr uint8_t kDataPos[11] = {3, 5, 6, 7, 9, 10, 11, 12, 13, 14, 15};
+  uint16_t encode_lut[2048];
+  uint8_t  perm224_to_256[224];
+  uint16_t gamma22_to_q12[256];
+  uint8_t  q12_to_gamma22[4097];
 };
 
-struct ContTileMap {
-  ContTileInfo active[kContinuousActiveTiles];
-  uint16_t pilot_active_idx[kContinuousPilotTiles];
-  uint16_t data_active_idx[kContinuousDataTiles];
+consteval Tpc16ConstTables build_tpc16_tables() noexcept {
+  Tpc16ConstTables T{};
+  for (uint32_t d = 0u; d < 2048u; ++d) {
+    uint16_t cw = 0u;
+    for (int i = 0; i < 11; ++i) {
+      if ((d >> i) & 1u) cw |= static_cast<uint16_t>(1u << Tpc16ConstTables::kDataPos[i]);
+    }
+    uint16_t syn = 0u;
+    for (int p = 1; p < 16; ++p) {
+      if ((cw >> p) & 1u) syn ^= static_cast<uint16_t>(p);
+    }
+    for (int b = 0; b < 4; ++b) {
+      if ((syn >> b) & 1u) cw |= static_cast<uint16_t>(1u << (1 << b));
+    }
+    uint32_t pc = 0u;
+    for (int b = 0; b < 16; ++b) pc += (cw >> b) & 1u;
+    if (pc & 1u) cw |= 1u;
+    T.encode_lut[d] = cw;
+  }
+
+  uint32_t idx = 0u;
+  for (uint32_t r = 0u; r < 16u; ++r) {
+    for (uint32_t c = 0u; c < 16u; ++c) {
+      if (c == r || c == ((r + 8u) & 15u)) continue;
+      T.perm224_to_256[idx++] = static_cast<uint8_t>(r * 16u + c);
+    }
+  }
+  uint64_t rng = 0x545043313650524DULL;
+  for (uint32_t i = 223u; i > 0u; --i) {
+    rng = splitmix64_ce(rng);
+    const uint32_t j = static_cast<uint32_t>(rng % (i + 1u));
+    const uint8_t tmp = T.perm224_to_256[i];
+    T.perm224_to_256[i] = T.perm224_to_256[j];
+    T.perm224_to_256[j] = tmp;
+  }
+
+  // Exact gamma 2.2 = 11/5 EOTF: x^(11/5) via warm-started 5th-root Newton-Raphson
+  T.gamma22_to_q12[0] = 0u;
+  T.gamma22_to_q12[255] = 4096u;
+  double r5 = 0.33;
+  for (uint32_t i = 1u; i < 255u; ++i) {
+    const double x = static_cast<double>(i) / 255.0;
+    const int n_it = (i == 1u) ? 8 : 4;
+    for (int it = 0; it < n_it; ++it) {
+      const double r2 = r5 * r5;
+      const double r4 = r2 * r2;
+      r5 = (4.0 * r5 + x / r4) * 0.2;
+    }
+    const double r2 = r5 * r5;
+    const double r4 = r2 * r2;
+    const double r8 = r4 * r4;
+    const double L = r8 * r2 * r5;
+    int32_t q = static_cast<int32_t>(L * 4096.0 + 0.5);
+    if (q < 0) q = 0;
+    if (q > 4096) q = 4096;
+    T.gamma22_to_q12[i] = static_cast<uint16_t>(q);
+  }
+
+  // Exact inverse gamma 1/2.2 = 5/11: L^(5/11) via warm-started 11th-root Newton-Raphson
+  T.q12_to_gamma22[0] = 0u;
+  T.q12_to_gamma22[4096] = 255u;
+  double r11 = 0.47;
+  for (uint32_t q = 1u; q < 4096u; ++q) {
+    const double L = static_cast<double>(q) / 4096.0;
+    const int n_it = (q == 1u) ? 8 : 3;
+    for (int it = 0; it < n_it; ++it) {
+      const double r2 = r11 * r11;
+      const double r4 = r2 * r2;
+      const double r8 = r4 * r4;
+      const double r10 = r8 * r2;
+      r11 = (10.0 * r11 + L / r10) / 11.0;
+    }
+    const double r2 = r11 * r11;
+    const double s = r2 * r2 * r11;
+    int32_t u = static_cast<int32_t>(s * 255.0 + 0.5);
+    if (u < 0) u = 0;
+    if (u > 255) u = 255;
+    T.q12_to_gamma22[q] = static_cast<uint8_t>(u);
+  }
+  return T;
+}
+
+static constexpr Tpc16ConstTables kTpc16Tables = build_tpc16_tables();
+
+struct LatticeConstTables {
+  uint8_t data_cell_cx[2][2][56];
+  uint8_t data_cell_cy[2][2][56];
+  int8_t  beacon_off_dx[16];
+  int8_t  beacon_off_dy[16];
+  int8_t  static_coord_signs[kNumHubs][8];
+  int8_t  dyn_scramble_signs[kNumHubs][8];
+  int8_t  H8[8][8];
+  int8_t  epoch_hub_signs[512][kNumHubs];
+  uint8_t far_quad_tx[kNumFarQuads][16];
+  uint8_t far_quad_ty[kNumFarQuads][16];
+  int8_t  tile_far_q[kNumTiles];
+  uint8_t tile_far_ti[kNumTiles];
+  int16_t bullseye_q12[32][32];
 };
 
-consteval ContTileMap build_cont_tile_map() noexcept {
-  ContTileMap m{};
-
-  uint16_t row_left[kContinuousSuperRows][12] = {};
-  uint16_t row_right[kContinuousSuperRows][12] = {};
-  uint32_t cnt_left[kContinuousSuperRows] = {};
-  uint32_t cnt_right[kContinuousSuperRows] = {};
-
-  uint32_t a_idx = 0u;
-  for (uint32_t ty = 0u; ty < kContinuousSuperRows; ++ty) {
-    for (uint32_t tx = 0u; tx < kContinuousSuperCols; ++tx) {
-      const bool in_corner = ((tx < 2u || tx >= 22u) && (ty < 2u || ty >= 11u));
-      const bool in_cl     = (tx >= 7u && tx <= 8u && ty >= 5u && ty <= 6u);
-      const bool in_cr     = (tx >= 15u && tx <= 16u && ty >= 5u && ty <= 6u);
-      const bool in_midbar = (tx >= 9u && tx <= 14u && ty == 6u);
-      const bool in_micro  = (tx == 10u && ty == 2u) || (tx == 12u && ty == 9u) ||
-                             (tx == 3u  && ty == 6u) || (tx == 20u && ty == 6u);
-      if (in_corner || in_cl || in_cr || in_midbar || in_micro) continue;
-
-      const uint32_t z = tx / 6u;
-      const uint32_t vb = (ty <= 2u) ? 0u : ((ty <= 5u) ? 1u : ((ty <= 9u) ? 2u : 3u));
-      m.active[a_idx] = {
-          static_cast<uint8_t>(tx),
-          static_cast<uint8_t>(ty),
-          static_cast<uint8_t>(z),
-          static_cast<uint8_t>(vb),
-          0u,
-          0u,
-      };
-      if (tx < 12u) {
-        row_left[ty][cnt_left[ty]++] = static_cast<uint16_t>(a_idx);
-      } else {
-        row_right[ty][cnt_right[ty]++] = static_cast<uint16_t>(a_idx);
-      }
-      ++a_idx;
-    }
-  }
-
-  // Distribute 22 pilot super-cells across all 13 rows & 4 quadrants (11 Left + 11 Right, staggered in 2D):
-  bool is_pil[kContinuousActiveTiles] = {};
-  uint32_t p_ord = 0u;
-  for (uint32_t ty = 0u; ty < kContinuousSuperRows; ++ty) {
-    const bool want_left  = (ty != 4u && ty != 11u);
-    const bool want_right = (ty != 1u && ty != 8u);
-    if (want_left) {
-      const uint16_t pL = row_left[ty][(ty * 3u + 1u) % cnt_left[ty]];
-      is_pil[pL] = true;
-      m.pilot_active_idx[p_ord] = pL;
-      m.active[pL].is_pilot = 1u;
-      m.active[pL].role_ord = static_cast<uint16_t>(p_ord);
-      ++p_ord;
-    }
-    if (want_right) {
-      const uint16_t pR = row_right[ty][(ty * 3u + 2u) % cnt_right[ty]];
-      is_pil[pR] = true;
-      m.pilot_active_idx[p_ord] = pR;
-      m.active[pR].is_pilot = 1u;
-      m.active[pR].role_ord = static_cast<uint16_t>(p_ord);
-      ++p_ord;
-    }
-  }
-
-  // Collect all 256 data tiles in row-major (ty, tx) order, then cluster into:
-  //   4 vertical bands (64 tiles) x 4 horizontal patches (16 tiles) x 2 half-patches (8 tiles) x 2 micro-quads (4 tiles)!
-  uint16_t raw_data[kContinuousDataTiles] = {};
-  uint32_t raw_n = 0u;
-  for (uint32_t i = 0u; i < kContinuousActiveTiles; ++i) {
-    if (!is_pil[i]) raw_data[raw_n++] = static_cast<uint16_t>(i);
-  }
-
-  auto sort_by_tx_ty = [&](uint16_t *arr, uint32_t n) {
-    for (uint32_t i = 1u; i < n; ++i) {
-      const uint16_t key = arr[i];
-      const uint32_t k_ord = (static_cast<uint32_t>(m.active[key].tx) << 8u) | m.active[key].ty;
-      uint32_t j = i;
-      while (j > 0u) {
-        const uint16_t prv = arr[j - 1u];
-        const uint32_t p_ord_k = (static_cast<uint32_t>(m.active[prv].tx) << 8u) | m.active[prv].ty;
-        if (p_ord_k <= k_ord) break;
-        arr[j] = prv;
-        --j;
-      }
-      arr[j] = key;
-    }
-  };
-
-  auto sort_by_ty_tx = [&](uint16_t *arr, uint32_t n) {
-    for (uint32_t i = 1u; i < n; ++i) {
-      const uint16_t key = arr[i];
-      const uint32_t k_ord = (static_cast<uint32_t>(m.active[key].ty) << 8u) | m.active[key].tx;
-      uint32_t j = i;
-      while (j > 0u) {
-        const uint16_t prv = arr[j - 1u];
-        const uint32_t p_ord_k = (static_cast<uint32_t>(m.active[prv].ty) << 8u) | m.active[prv].tx;
-        if (p_ord_k <= k_ord) break;
-        arr[j] = prv;
-        --j;
-      }
-      arr[j] = key;
-    }
-  };
-
-  for (uint32_t vb = 0u; vb < 4u; ++vb) {
-    uint16_t *band64 = raw_data + vb * 64u;
-    sort_by_tx_ty(band64, 64u);
-    for (uint32_t hb = 0u; hb < 4u; ++hb) {
-      uint16_t *patch16 = band64 + hb * 16u;
-      // patch16 is already sorted by tx -> split into left 8 and right 8, and sort each 8 by (ty, tx) into 2x 4-tile micro-quads!
-      sort_by_ty_tx(patch16 + 0u, 8u);
-      sort_by_ty_tx(patch16 + 8u, 8u);
-    }
-  }
-
-  for (uint32_t d = 0u; d < kContinuousDataTiles; ++d) {
-    const uint16_t tidx = raw_data[d];
-    m.data_active_idx[d] = tidx;
-    m.active[tidx].is_pilot = 0u;
-    m.active[tidx].role_ord = static_cast<uint16_t>(d);
-    m.active[tidx].vband = static_cast<uint8_t>(d >> 6u); // Exact 64-tile vertical band 0..3
-  }
-  return m;
-}
-
-static constexpr ContTileMap kContMap = build_cont_tile_map();
-static_assert(kContMap.active[kContinuousActiveTiles - 1u].tx < kContinuousSuperCols,
-              "Exact 282 = 256 data + 26 pilot 64x64 super-cells verified");
-
-struct DpwProfile {
-  bool additive_coarse;
-  double gamma_c;
-  double c_param[4];
-  double wf[2];
-};
-
-static constexpr DpwProfile kProfileUnified = {
-    true,  0.66, {0.310, 0.150, 0.110, 0.090}, {0.48, 0.52}};
-static constexpr DpwProfile kProfileFar = {
-    false, 0.72, {0.255, 0.190, 0.155, 0.140}, {0.48, 0.52}};
-
-static inline const DpwProfile &select_dpw_profile(bool far_mode) noexcept {
-  return far_mode ? kProfileFar : kProfileUnified;
-}
-
-static inline double dpw_coarse_step(
-    const DpwProfile &prof, uint32_t level, double cur) noexcept {
-  if (prof.additive_coarse) {
-    return prof.c_param[level];
-  }
-  const double ratio = cur / prof.gamma_c;
-  return 2.0 * prof.c_param[level] * prof.gamma_c * std::max(0.0, 1.0 - ratio * ratio);
-}
-
-static constexpr double kPwl5TargetQ12[5] = {-1760.0, -880.0, 0.0, +880.0, +1760.0};
-
-static constexpr uint8_t kStepPilotSeq[2][4] = {
-    {0u, 1u, 1u, 0u},
-    {1u, 0u, 0u, 1u},
-};
-
-// 6 Redundant 24-bit Klein-parity M17 Golay headers:
-// - Band 0 (FullTop 1280x36, 26.7px half-cells!) + Band 5 (BotR 528x36): sampled at ALL scales down to 16:1 (0.125x) heavy defocus!
-// - Bands 1..2 (AuxTopL/AuxTopR 640x12) + Band 3 (Mid 384x32) + Band 4 (BotL 336x36): sampled at medium/close-up partial crops!
-static constexpr uint32_t kNumGolayBands = 6u;
-struct GolayBandGeom {
-  uint32_t bx_base;
-  uint32_t bx_span;
-  uint32_t by0;
-  uint32_t bh;
-  uint32_t mult;
-  uint32_t add;
-  double   weight;
-  double   min_px_per_cell;
-};
-static constexpr GolayBandGeom kGolayBands[kNumGolayBands] = {
-    { 192u, 1280u,  26u, 36u,  1u, 0u, 2.0,  0.0}, // 0: Full-Top (exact v2.0 26.7px half-cells for 16:1 far-field!)
-    { 192u,  384u,  12u, 12u,  5u, 1u, 1.0, 20.0}, // 1: Aux Top-Left (Left-Half / single-corner TL close-up!)
-    {1088u,  384u,  12u, 12u, 17u, 4u, 1.0, 20.0}, // 2: Aux Top-Right (Right-Half / single-corner TR close-up!)
-    { 640u,  384u, 448u, 32u, 11u, 2u, 1.0, 18.0}, // 3: Mid-Center (0-outer-corner Dead-Center crop!)
-    { 192u,  336u, 898u, 36u, 13u, 5u, 0.8, 18.0}, // 4: Bottom-Left (Left-Half / BL close-up!)
-    { 944u,  528u, 898u, 36u,  7u, 3u, 1.0,  0.0}, // 5: Bottom-Right (all-scale 2:1 diversity!)
-};
-
-static inline uint32_t golay_band_bit_idx(uint32_t band, uint32_t cell) noexcept {
-  return (cell * kGolayBands[band].mult + kGolayBands[band].add) % 24u;
-}
-
-static constexpr uint32_t kEvenHistBytes = 86688u;
-static constexpr uint32_t kOddHistBytes  = 43680u;
-static constexpr uint32_t kEvenLevelByteOff[6] = {0u, 32u, 160u, 672u, 4768u, 21152u};
-static constexpr uint32_t kOddLevelByteOff[6]  = {0u, 32u, 160u, 672u, 2720u, 10912u};
-
-static inline uint32_t cont_hdr_crc2(uint32_t pair8, bool far_mode, bool large_blk, uint32_t phase) noexcept {
-  const uint32_t msg11 = ((pair8 & 0xFFu) << 3u) |
-                         ((far_mode ? 1u : 0u) << 2u) |
-                         ((large_blk ? 1u : 0u) << 1u) |
-                         (phase & 1u);
-  uint32_t crc = 0x2u;
-  for (int b = 10; b >= 0; --b) {
-    const uint32_t bit = (msg11 >> static_cast<uint32_t>(b)) & 1u;
-    const uint32_t msb = (crc >> 1u) & 1u;
-    crc = ((crc << 1u) & 0x3u) ^ ((bit ^ msb) ? 0x3u : 0u);
-  }
-  return crc & 0x3u;
-}
-
-static inline uint32_t cont_pilot_bit(
-    uint32_t fseq16, uint32_t level, uint32_t pilot_ord, uint32_t mode_idx) noexcept {
-  const uint64_t key = (static_cast<uint64_t>(fseq16 & 0x1FFu) << 36u) |
-                       (static_cast<uint64_t>(level & 0x7u) << 32u) |
-                       (static_cast<uint64_t>(pilot_ord & 0xFFu) << 16u) |
-                       static_cast<uint64_t>(mode_idx & 0xFFFFu);
-  return static_cast<uint32_t>(splitmix64(key ^ 0x4450575452454532ULL) & 1ULL);
-}
-
-static inline int32_t bit_to_sign(uint32_t bit) noexcept {
-  return (bit != 0u) ? -1 : +1;
-}
-
-// Strictly disjoint Wirehair V3 packet IDs across all micro-units:
-// - fine_blk (112 B, <= 4 MiB):
-//   L0: [0..1], L1: [2..3], L2: [4..7], L3: [8..23]/[24..31], L4: [32..143]/[144..199], L5: [200..679]/[680..919] (< 1024)
-// - large_blk (496 B, > 4 MiB):
-//   L0: [0..1], L1: [2..3], L2: [4..5], L3: [6..9]/[10..11],  L4: [12..35]/[36..47],    L5: [48..143]/[144..191]  (< 256)
-static inline uint32_t cont_unit_base_packet_id(
-    uint32_t total_blocks, uint32_t blk_sz, uint32_t pair_idx, uint32_t phase,
-    uint32_t level, uint32_t unit_idx) noexcept {
-  if (blk_sz == kContinuousFineBlockBytes) {
-    switch (level) {
-      case 0u: return total_blocks + (pair_idx & ~7u) * 1024u + phase;
-      case 1u: return total_blocks + (pair_idx & ~1u) * 1024u + 2u + phase;
-      case 2u: return total_blocks + pair_idx * 1024u + 4u + phase * 2u + unit_idx;
-      case 3u: return total_blocks + pair_idx * 1024u + (phase ? 24u : 8u) + unit_idx;
-      case 4u: return total_blocks + pair_idx * 1024u + (phase ? 144u : 32u) + unit_idx * 14u;
-      default: return total_blocks + pair_idx * 1024u + (phase ? 680u : 200u) + unit_idx * 15u;
-    }
-  }
-  switch (level) {
-    case 0u: return total_blocks + (pair_idx & ~31u) * 256u + phase;
-    case 1u: return total_blocks + (pair_idx & ~7u)  * 256u + 2u + phase;
-    case 2u: return total_blocks + (pair_idx & ~1u)  * 256u + 4u + phase;
-    case 3u: return total_blocks + pair_idx * 256u + (phase ? 10u : 6u) + unit_idx;
-    case 4u: return total_blocks + pair_idx * 256u + (phase ? 36u : 12u) + unit_idx * 3u;
-    default: return total_blocks + pair_idx * 256u + (phase ? 144u : 48u) + unit_idx * 3u;
-  }
-}
-
-// Spatial patch selectors for 2-patch (32-tile) and 8-patch (128-tile) multi-patch units:
-// Alternating `pair_idx` geometry ensures Left-Half, Right-Half, Top-Half, Bottom-Half, AND Dead-Center crops
-// all receive 100%-intact multi-patch units in addition to single-patch L3/L4/L5 micro-units!
-// Staggered 8-tile half-patch pairing for L3 Even (16 units x 16 tiles = 2 x 8-tile micro-clusters):
-// - Even pair_idx: standard [0+1], [2+3], [4+5], [6+7] per vertical band
-// - Odd pair_idx:  shifted  [1+2], [3+4] (dead-center x=640..1024!), [5+6], [7+0] -> eliminates ALL seam blind spots at 3x-4x zoom!
-static inline void get_l3_even_q8_pair(uint32_t pair_idx, uint32_t unit16, uint32_t out_q8[2]) noexcept {
-  const uint32_t vb  = unit16 >> 2u;
-  const uint32_t sub = unit16 & 3u;
-  const uint32_t base8 = vb * 8u;
-  if ((pair_idx & 1u) == 0u) {
-    out_q8[0] = base8 + sub * 2u;
-    out_q8[1] = base8 + sub * 2u + 1u;
-  } else {
-    out_q8[0] = base8 + ((sub * 2u + 1u) & 7u);
-    out_q8[1] = base8 + ((sub * 2u + 2u) & 7u);
-  }
-}
-
-// 2D-staggered compact 384x416 px (4 x 8-tile = 32-tile) TPC(128x128) box for L4 Even (14 fine blocks / unit):
-// Cycles horizontal & vertical half-patch offsets across `pair_idx & 3` so ANY >= 400x430 close-up or 9-position crop
-// (including dead-center `x = 640..1024`) receives 100%-unclipped 32-tile TPC units while preserving 3.16 MB/s full-frame capacity!
-static inline void get_l4_even_q8_quad(uint32_t pair_idx, uint32_t unit8, uint32_t out_q8[4]) noexcept {
-  if ((pair_idx & 1u) == 0u) {
-    // Landscape 768x192 single-row-band 4-half-patch strips:
-    // Keep outer bands (vb=0,3) at h_shift=0 for single-corner quadrant crops while shifting interior bands (vb=1,2) to dead-center x=448..1216!
-    const uint32_t vb      = unit8 >> 1u;
-    const uint32_t h_shift = (((pair_idx & 2u) != 0u) && (vb == 1u || vb == 2u)) ? 2u : 0u;
-    const uint32_t base_h  = (((unit8 & 1u) * 4u) + h_shift) & 7u;
-    for (uint32_t k = 0u; k < 4u; ++k) {
-      out_q8[k] = vb * 8u + ((base_h + k) & 7u);
-    }
-  } else {
-    // Portrait 384x416 2x2 half-patch close-up boxes:
-    // - mode 1 (`(pair_idx & 3) == 1`): dead-center both horizontally (`x = 640..1024`) AND vertically (`vb = {1, 2}`, `y = 256..704`)!
-    // - mode 3 (`(pair_idx & 3) == 3`): outer/quadrant (`h_shift = 0`, `vb = {0, 1}` & `{2, 3}`)!
-    const bool is_center_box = ((pair_idx & 2u) == 0u);
-    const uint32_t v_shift = is_center_box ? 1u : 0u;
-    const uint32_t h_shift = is_center_box ? 1u : 0u;
-    const uint32_t vb0     = (((unit8 >> 2u) * 2u) + v_shift) & 3u;
-    const uint32_t vb1     = (vb0 + 1u) & 3u;
-    const uint32_t h80     = (((unit8 & 3u) * 2u) + h_shift) & 7u;
-    const uint32_t h81     = (h80 + 1u) & 7u;
-    out_q8[0] = vb0 * 8u + h80;
-    out_q8[1] = vb0 * 8u + h81;
-    out_q8[2] = vb1 * 8u + h80;
-    out_q8[3] = vb1 * 8u + h81;
-  }
-}
-
-// Alternating Horizontal Row-Band (1664x208) vs Portrait Vertical Column-Band (384x832) 64-tile TPC(128x128) for L4 Odd:
-static inline void get_l4_odd_q8_oct(uint32_t pair_idx, uint32_t unit4, uint32_t out_q8[8]) noexcept {
-  if ((pair_idx & 1u) == 0u) {
-    for (uint32_t k = 0u; k < 8u; ++k) out_q8[k] = unit4 * 8u + k;
-  } else {
-    const uint32_t h_shift = (pair_idx & 2u) ? 1u : 0u;
-    const uint32_t h80 = (unit4 * 2u + h_shift) & 7u;
-    const uint32_t h81 = (h80 + 1u) & 7u;
-    for (uint32_t vb = 0u; vb < 4u; ++vb) {
-      out_q8[vb * 2u + 0u] = vb * 8u + h80;
-      out_q8[vb * 2u + 1u] = vb * 8u + h81;
-    }
-  }
-}
-
-static inline void get_l2_eight_patches(uint32_t pair_idx, uint32_t unit2, uint32_t out_patches[8]) noexcept {
-  // Invariant mod 256: balanced across portrait Left/Right CMOS RS, landscape Top/Bot RS, Center crop, and Diagonal RS!
-  const uint32_t mode = pair_idx & 3u;
-  if (mode == 0u) {
-    // Left Half (hb=0,1) vs Right Half (hb=2,3) -> 100% immune to portrait iPhone Left-to-Right CMOS rolling shutter!
-    for (uint32_t vb = 0u; vb < 4u; ++vb) {
-      out_patches[vb * 2u + 0u] = vb * 4u + (unit2 ? 2u : 0u);
-      out_patches[vb * 2u + 1u] = vb * 4u + (unit2 ? 3u : 1u);
-    }
-  } else if (mode == 1u) {
-    // Top Half (vb=0,1) vs Bottom Half (vb=2,3) -> 100% immune to landscape webcam Top-to-Bottom rolling shutter!
-    const uint32_t base = unit2 * 8u;
-    for (uint32_t i = 0u; i < 8u; ++i) out_patches[i] = base + i;
-  } else if (mode == 2u) {
-    // Center Half (hb=1,2) vs Outer Half (hb=0,3) -> 0-outer-corner Dead-Center crop friendly!
-    for (uint32_t vb = 0u; vb < 4u; ++vb) {
-      out_patches[vb * 2u + 0u] = vb * 4u + (unit2 ? 0u : 1u);
-      out_patches[vb * 2u + 1u] = vb * 4u + (unit2 ? 3u : 2u);
-    }
-  } else {
-    // Upper-Right Diagonal Triangle (hb >= vb) vs Lower-Left Diagonal Triangle (hb <= vb):
-    // 100% aligned with physical Portrait-CMOS (+x/W) x Monitor-Raster (-y/H) level sets `x/W - y/H = const`!
-    static constexpr uint32_t kDiagUR[8] = {0u, 1u, 2u, 3u, 5u, 6u, 7u, 11u};
-    static constexpr uint32_t kDiagLL[8] = {4u, 8u, 9u, 10u, 12u, 13u, 14u, 15u};
-    const uint32_t *src = unit2 ? kDiagLL : kDiagUR;
-    for (uint32_t i = 0u; i < 8u; ++i) out_patches[i] = src[i];
-  }
-}
-
-struct alignas(64) ContinuousTxScratch {
-  uint32_t cached_g0[2];
-  uint32_t cached_g1[2];
-  uint32_t cached_g2[2];
-  alignas(64) uint8_t l0_cache[2][1024];
-  alignas(64) uint8_t l1_cache[2][1024];
-  alignas(64) uint8_t l2_cache[2][1024];
-
-  alignas(64) uint8_t l0_slice[32];
-  alignas(64) uint8_t l1_slice[128];
-  alignas(64) uint8_t l2_slice[512];
-  alignas(64) uint8_t l3_wire[4096];
-  alignas(64) uint8_t l4_wire[16384];
-  alignas(64) uint8_t l5_wire[65536];
-
-  alignas(64) uint8_t msg_buf[2048];
-  alignas(64) uint8_t cw_buf[2048];
-  alignas(64) uint8_t unit_interleaved[2048];
-  alignas(64) float tile_c4[256];
-};
-
-template <size_t WireBits>
-struct ContMrcSlot {
-  uint32_t key_group;
-  uint8_t occupied;
-  uint8_t committed;
-  uint8_t large_blk;
-  uint8_t pad0;
-  uint16_t obs_count;
-  uint16_t pad1;
-  uint32_t slice_seen_mask;
-  uint64_t unit_done_mask; // Supports up to 64 independent micro-units per octave!
-  alignas(64) int16_t llr[WireBits];
-};
-
-struct alignas(64) ContinuousRxState {
-  uint32_t last_pair_idx;
-  bool has_last_pair;
-  double prev_gray_dn[3][5];
-  bool has_prev_gray_knot[5];
-
-  bool has_lcd_ema;
-  double ema_u_r;
-  double ema_u_f;
-
-  bool hist_valid[2];
-  bool hist_far[2];
-  uint32_t hist_fseq[2];
-  float hist_mtf[2][6];
-  alignas(64) uint8_t hist_even_bits[kEvenHistBytes];
-  alignas(64) uint8_t hist_odd_bits[kOddHistBytes];
-  alignas(64) float dfe_c4[2][256];
-  alignas(64) float dfe_f[2][4096];
-  alignas(64) int16_t eq_tile[4096];
-
-  uint32_t active_grid_r; // 64, 32, 16, or 8
-  alignas(64) int16_t tile_in_q12[kContinuousActiveTiles * 4096u];
-  alignas(64) int16_t tile_modes[kContinuousActiveTiles * 4096u];
-  alignas(64) float chat_grid[kContinuousSuperRows * 16u * kContinuousSuperCols * 16u];
-  uint8_t tile_glare[kContinuousActiveTiles];   // 1 if cropped OR specularly glared
-  uint8_t tile_cropped[kContinuousActiveTiles]; // 1 if off-camera
-
-  // True 2D (tx, ty) per-tile rolling-shutter envelope + per-tile Klein-parity energy filter
-  double row_q[2][kContinuousSuperRows];
-  uint8_t row_active[2][kContinuousSuperRows];
-  double tile_q_2d[2][kContinuousActiveTiles];
-  uint8_t tile_active_2d[2][kContinuousActiveTiles];
-  bool band_in_frame[kNumGolayBands];
-  uint8_t band_cell_erased[kNumGolayBands][24];
-  uint8_t group_bit_seen[4][24];
-  double hq[kNumGolayBands][24][4];
-  double obs_band[kNumGolayBands][2][2][24];
-  double obs_all[2][2][24];
-  double obs_top[2][2][24];
-  double obs_mid[2][2][24];
-  double obs_bot[2][2][24];
-
-  // Coherent multi-capture & multi-refresh MRC accumulators across levels l=0..4
-  ContMrcSlot<8192>   l0_slots[2][2];
-  ContMrcSlot<8192>   l1_slots[2][4];
-  ContMrcSlot<8192>   l2_slots[2][8];
-  ContMrcSlot<32768>  l3_slots[2][8];
-  ContMrcSlot<131072> l4_slots[2][4];
-
-  alignas(64) int16_t slice_llr[32768];
-  alignas(64) int16_t unit_llr[16384];
-  alignas(64) uint8_t unit_erasure[2048];
-  alignas(64) uint8_t dec_wire[2048];
-  alignas(64) uint8_t dec_msg[2048];
-};
-
-static inline uint8_t *hist_level_ptr(ContinuousRxState *st, uint32_t phase, uint32_t level) noexcept {
-  return (phase == 0u)
-      ? (st->hist_even_bits + kEvenLevelByteOff[level])
-      : (st->hist_odd_bits + kOddLevelByteOff[level]);
-}
-
-static inline const uint8_t *hist_level_cptr(const ContinuousRxState *st, uint32_t phase, uint32_t level) noexcept {
-  return (phase == 0u)
-      ? (st->hist_even_bits + kEvenLevelByteOff[level])
-      : (st->hist_odd_bits + kOddLevelByteOff[level]);
-}
-
-static inline int16_t clamp2044(int32_t v) noexcept {
-  return static_cast<int16_t>(std::clamp(v, -2044, +2044));
-}
-
-// Reduced-octave DPW-Tree step matching airgap_kernels_scalar.cpp::dpw_reduce_scalar(fine_mode=true) bit-for-bit!
-static inline void dpw_reduce_fine_step(
-    const int16_t *src, int16_t *nxt, int16_t *dst_modes, size_t N, int shift) noexcept {
-  const size_t M = N >> 1u;
-  const size_t sq = M * M;
-  int16_t *out_a0 = dst_modes;
-  int16_t *out_a1 = dst_modes + sq;
-  int16_t *out_b  = dst_modes + 2u * sq;
-  for (size_t my = 0u; my < M; ++my) {
-    const int16_t *r0 = src + (2u * my) * N;
-    const int16_t *r1 = src + (2u * my + 1u) * N;
-    for (size_t mx = 0u; mx < M; ++mx) {
-      const int16_t d00 = r0[2u * mx], d10 = r0[2u * mx + 1u];
-      const int16_t d01 = r1[2u * mx], d11 = r1[2u * mx + 1u];
-      const int16_t dx0 = static_cast<int16_t>(d00 - d10);
-      const int16_t dx1 = static_cast<int16_t>(d01 - d11);
-      const int16_t sx0 = static_cast<int16_t>(d00 + d10);
-      const int16_t sx1 = static_cast<int16_t>(d01 + d11);
-      const int16_t s   = static_cast<int16_t>(sx0 + sx1);
-      const size_t q = my * M + mx;
-      nxt[q]    = static_cast<int16_t>(s >> shift);
-      out_a0[q] = dx0;
-      out_a1[q] = dx1;
-      out_b[q]  = static_cast<int16_t>(sx0 - sx1);
-    }
-  }
-}
-
-// Rank-adaptive sufficient-statistic DPW-Tree reduction from R x R (R in {64, 32, 16, 8})
-static inline void run_dpw_tree_adaptive(
-    const airgap_receiver_t *r, uint32_t grid_r, const int16_t *in_q12, int16_t *out_modes) noexcept {
-  if (grid_r == 64u) {
-    r->kt->dpw_tree64_q12(in_q12, out_modes);
-    return;
-  }
-  if (grid_r == 32u) {
-    int16_t l1[32 * 32];
-    int16_t l2[16 * 16];
-    int16_t l3[8 * 8];
-    for (uint32_t i = 0u; i < 1024u; ++i) {
-      l1[i] = static_cast<int16_t>(clamp2044(in_q12[i]) << 1);
-    }
-    dpw_reduce_fine_step(l1, l2, out_modes + 3072u, 32u, 1);
-    dpw_reduce_fine_step(l2, l3, out_modes + 3840u, 16u, 2);
-    airgap::kernels::dpw_reduce_small_tail(l3, out_modes);
-    return;
-  }
-  if (grid_r == 16u) {
-    int16_t l2[16 * 16];
-    int16_t l3[8 * 8];
-    for (uint32_t i = 0u; i < 256u; ++i) {
-      l2[i] = static_cast<int16_t>(clamp2044(in_q12[i]) << 2);
-    }
-    dpw_reduce_fine_step(l2, l3, out_modes + 3840u, 16u, 2);
-    airgap::kernels::dpw_reduce_small_tail(l3, out_modes);
-    return;
-  }
-  // grid_r == 8u:
-  int16_t l3[8 * 8];
-  for (uint32_t i = 0u; i < 64u; ++i) {
-    l3[i] = static_cast<int16_t>(clamp2044(in_q12[i]) << 2);
-  }
-  airgap::kernels::dpw_reduce_small_tail(l3, out_modes);
-}
-
-static bool encode_ldpc_bundle(
-    airgap_sender_t *s, ContinuousTxScratch *tx,
-    uint32_t base_pkt_id, uint32_t n_cw, uint32_t level, uint8_t *out_raw_cw_bytes) noexcept {
-  (void)level;
-  const uint32_t blk_sz = s->fountain_block_bytes;
-  const uint32_t payload_bytes = (n_cw == 1u) ? 112u : 496u;
-  const uint32_t inner_bytes = n_cw * 128u;
-  std::memset(tx->msg_buf, 0, inner_bytes);
-
-  uint32_t emitted = 0u;
-  if (wirehair_v3_encoder_emit_packet(
-          s->wh_enc, base_pkt_id, tx->msg_buf + kStripFrameHdrBytes, blk_sz, &emitted) != WirehairV3_Success) {
-    return false;
-  }
-  write_le32(tx->msg_buf + 0u, base_pkt_id);
-  write_le32(tx->msg_buf + 4u, s->raw_fountain_bytes);
-  write_le32(tx->msg_buf + 8u, s->eff_session_seed);
-  uint32_t crc = airgap_crc32c(0u, tx->msg_buf, 12u);
-  crc = airgap_crc32c(crc, tx->msg_buf + kStripFrameHdrBytes, payload_bytes);
-  write_le32(tx->msg_buf + 12u, crc);
-  whiten_strip_bytes(tx->msg_buf, inner_bytes, base_pkt_id, s->eff_session_seed);
-
-  bobcat_ldpc_hf_params_t lp{};
-  lp.graph = BOBCAT_LDPC_C2_1024_2048;
-  lp.iterations = 25u;
-  for (uint32_t cw = 0u; cw < n_cw; ++cw) {
-    if (bobcat_ldpc_hf_encode(
-            &s->bobcat_ctx, &lp,
-            {tx->msg_buf + cw * 128u, 128u},
-            {s->bobcat_ws, s->bobcat_ws_bytes},
-            {out_raw_cw_bytes + cw * 256u, 256u}) != BOBCAT_OK) {
-      return false;
-    }
-  }
-  return true;
-}
-
-// Spatially localized 16,384-bit TPC(128x128, d_min=36, CRC-32C) L4 sub-band unit (32 tiles Even = 12.5% screen, 64 tiles Odd = 25% screen!)
-static bool encode_tpc_subband_unit(
-    airgap_sender_t *s, ContinuousTxScratch *tx,
-    uint32_t base_pkt_id, uint8_t *out_raw_cw2048) noexcept {
-  const uint32_t blk_sz = s->fountain_block_bytes;
-  const uint32_t n_sub  = (blk_sz == kContinuousFineBlockBytes) ? 14u : 3u;
-  const uint32_t pay_sz = n_sub * blk_sz;
-  std::memset(tx->msg_buf, 0, 1600u);
-
-  for (uint32_t sb = 0u; sb < n_sub; ++sb) {
-    uint32_t emitted = 0u;
-    if (wirehair_v3_encoder_emit_packet(
-            s->wh_enc, base_pkt_id + sb,
-            tx->msg_buf + kStripFrameHdrBytes + sb * blk_sz,
-            blk_sz, &emitted) != WirehairV3_Success) {
-      return false;
-    }
-  }
-  write_le32(tx->msg_buf + 0u, base_pkt_id);
-  write_le32(tx->msg_buf + 4u, s->raw_fountain_bytes);
-  write_le32(tx->msg_buf + 8u, s->eff_session_seed);
-  uint32_t crc = airgap_crc32c(0u, tx->msg_buf, 12u);
-  crc = airgap_crc32c(crc, tx->msg_buf + kStripFrameHdrBytes, pay_sz);
-  write_le32(tx->msg_buf + 12u, crc);
-  whiten_strip_bytes(tx->msg_buf, 1592u, base_pkt_id, s->eff_session_seed);
-  tx->msg_buf[1592] = 0u;
-
-  bobcat_tpc_params_t tp{BOBCAT_TPC_128X128_CRC32C, 8u, 4u, 0u};
-  return bobcat_tpc_encode(
-             &s->bobcat_ctx, &tp,
-             {tx->msg_buf, 1593u},
-             {s->bobcat_ws, s->bobcat_ws_bytes},
-             {out_raw_cw2048, 2048u}) == BOBCAT_OK;
-}
-
-// Compact 8 x RS(255, 223) = 2,048 B micro-unit (8 tiles Even = 3.1% screen, 16 tiles Odd = 6.2% screen!)
-static bool encode_rs8_micro_unit(
-    airgap_sender_t *s, ContinuousTxScratch *tx,
-    uint32_t base_pkt_id, uint8_t *out_interleaved2048) noexcept {
-  const uint32_t blk_sz = s->fountain_block_bytes;
-  const uint32_t n_sub  = (blk_sz == kContinuousFineBlockBytes) ? 15u : 3u;
-  const uint32_t pay_sz = n_sub * blk_sz;
-  const uint32_t wht_sz = kStripFrameHdrBytes + pay_sz;
-  std::memset(tx->msg_buf, 0, 8u * 223u);
-
-  for (uint32_t sb = 0u; sb < n_sub; ++sb) {
-    uint32_t emitted = 0u;
-    if (wirehair_v3_encoder_emit_packet(
-            s->wh_enc, base_pkt_id + sb,
-            tx->msg_buf + kStripFrameHdrBytes + sb * blk_sz,
-            blk_sz, &emitted) != WirehairV3_Success) {
-      return false;
-    }
-  }
-  write_le32(tx->msg_buf + 0u, base_pkt_id);
-  write_le32(tx->msg_buf + 4u, s->raw_fountain_bytes);
-  write_le32(tx->msg_buf + 8u, s->eff_session_seed);
-  uint32_t crc = airgap_crc32c(0u, tx->msg_buf, 12u);
-  crc = airgap_crc32c(crc, tx->msg_buf + kStripFrameHdrBytes, pay_sz);
-  write_le32(tx->msg_buf + 12u, crc);
-  whiten_strip_bytes(tx->msg_buf, wht_sz, base_pkt_id, s->eff_session_seed);
-
-  bobcat_rs1b_params_t rp{};
-  rp.n = 255u;
-  rp.k = 223u;
-  rp.polynomial = 0x11Du;
-  rp.fcr = 1u;
-  rp.prim = 1u;
-  rp.basis = BOBCAT_BASIS_POLY;
-  rp.soft_mode = BOBCAT_RS_GMD_CHASE;
-  if (bobcat_rs1b_encode(
-          &s->bobcat_ctx, &rp, 8u,
-          {tx->msg_buf, 8u * 223u},
-          {s->bobcat_ws, s->bobcat_ws_bytes},
-          {tx->cw_buf, 8u * 255u}) != BOBCAT_OK) {
-    return false;
-  }
-  for (uint32_t j = 0u; j < 255u; ++j) {
-    for (uint32_t cw = 0u; cw < 8u; ++cw) {
-      const uint32_t src_b = j * 8u + cw;
-      out_interleaved2048[(src_b * 997u) & 2047u] = tx->cw_buf[cw * 255u + j];
-    }
-  }
-  for (uint32_t p = 2040u; p < 2048u; ++p) {
-    out_interleaved2048[(p * 997u) & 2047u] = 0xA5u;
-  }
-  return true;
-}
-
-__attribute__((noinline)) static bool build_continuous_tx_bitstreams(
-    airgap_sender_t *s, ContinuousTxScratch *tx, uint32_t pair_idx, uint32_t phase) noexcept {
-  const uint32_t K = s->manifest.total_blocks;
-  const uint32_t blk_sz = s->fountain_block_bytes;
-  const bool fine_blk = (blk_sz == kContinuousFineBlockBytes);
-  const uint32_t n_cw_ldpc = fine_blk ? 1u : 4u;
-  const uint32_t ldpc_bits = n_cw_ldpc * 2048u;
-  const uint32_t ldpc_bytes = ldpc_bits >> 3u;
-
-  // 1. L0 (256 bits/refresh, full-screen far-field 8/32-pair MRC)
-  const uint32_t span0 = fine_blk ? 8u : 32u;
-  const uint32_t g0 = pair_idx & ~(span0 - 1u);
-  const uint32_t s0 = pair_idx & (span0 - 1u);
-  if (tx->cached_g0[phase] != (g0 | 0x80000000u)) {
-    const uint32_t pid0 = cont_unit_base_packet_id(K, blk_sz, pair_idx, phase, 0u, 0u);
-    if (!encode_ldpc_bundle(s, tx, pid0, n_cw_ldpc, 0u, tx->cw_buf)) return false;
-    interleave_bits_997_msb(tx->cw_buf, tx->l0_cache[phase], ldpc_bits);
-    tx->cached_g0[phase] = g0 | 0x80000000u;
-  }
-  std::memcpy(tx->l0_slice, tx->l0_cache[phase] + s0 * 32u, 32u);
-
-  // 2. L1 (1024 bits/refresh, full-screen far-field 2/8-pair MRC)
-  const uint32_t span1 = fine_blk ? 2u : 8u;
-  const uint32_t g1 = pair_idx & ~(span1 - 1u);
-  const uint32_t s1 = pair_idx & (span1 - 1u);
-  if (tx->cached_g1[phase] != (g1 | 0x80000000u)) {
-    const uint32_t pid1 = cont_unit_base_packet_id(K, blk_sz, pair_idx, phase, 1u, 0u);
-    if (!encode_ldpc_bundle(s, tx, pid1, n_cw_ldpc, 1u, tx->cw_buf)) return false;
-    interleave_bits_997_msb(tx->cw_buf, tx->l1_cache[phase], ldpc_bits);
-    tx->cached_g1[phase] = g1 | 0x80000000u;
-  }
-  std::memcpy(tx->l1_slice, tx->l1_cache[phase] + s1 * 128u, 128u);
-
-  // 3. L2 (4096 bits = 512 B/refresh; fine_blk: 2 localized 8-patch 128-tile units cycling Top/Bot, Left/Right, Center/Outer!)
-  if (fine_blk) {
-    for (uint32_t u = 0u; u < 2u; ++u) {
-      const uint32_t pid2 = cont_unit_base_packet_id(K, blk_sz, pair_idx, phase, 2u, u);
-      if (!encode_ldpc_bundle(s, tx, pid2, 1u, 2u, tx->cw_buf)) return false;
-      interleave_bits_997_msb(tx->cw_buf, tx->unit_interleaved, 2048u);
-      uint32_t patches[8];
-      get_l2_eight_patches(pair_idx, u, patches);
-      for (uint32_t pi = 0u; pi < 8u; ++pi) {
-        // Each 16-tile patch at L2 (16 bits = 2 B/tile) is 32 contiguous bytes!
-        std::memcpy(tx->l2_slice + patches[pi] * 32u, tx->unit_interleaved + pi * 32u, 32u);
-      }
-    }
-  } else {
-    const uint32_t g2 = pair_idx & ~1u;
-    const uint32_t s2 = pair_idx & 1u;
-    if (tx->cached_g2[phase] != (g2 | 0x80000000u)) {
-      const uint32_t pid2 = cont_unit_base_packet_id(K, blk_sz, pair_idx, phase, 2u, 0u);
-      if (!encode_ldpc_bundle(s, tx, pid2, 4u, 2u, tx->cw_buf)) return false;
-      interleave_bits_997_msb(tx->cw_buf, tx->l2_cache[phase], 8192u);
-      tx->cached_g2[phase] = g2 | 0x80000000u;
-    }
-    std::memcpy(tx->l2_slice, tx->l2_cache[phase] + s2 * 512u, 512u);
-  }
-
-  // 4. L3 (4096 B Even / 2048 B Odd):
-  // - fine_blk: 16 staggered 16-tile LDPC units Even; 8 two-patch (32-tile) LDPC units Odd!
-  // - large_blk: 4 vertical-band (64-tile) bundles Even; 2 half-screen (128-tile) bundles Odd!
-  const uint32_t l3_bytes = phase ? 2048u : 4096u;
-  const uint32_t l3_units = l3_bytes / ldpc_bytes;
-  for (uint32_t u = 0u; u < l3_units; ++u) {
-    const uint32_t pid3 = cont_unit_base_packet_id(K, blk_sz, pair_idx, phase, 3u, u);
-    if (!encode_ldpc_bundle(s, tx, pid3, n_cw_ldpc, 3u, tx->cw_buf)) return false;
-    interleave_bits_997_msb(tx->cw_buf, tx->unit_interleaved, ldpc_bits);
-    if (fine_blk && phase == 0u) {
-      // Each 8-tile micro-cluster at L3 Even (16 B/tile * 8 tiles) = 128 B!
-      uint32_t q8[2];
-      get_l3_even_q8_pair(pair_idx, u, q8);
-      std::memcpy(tx->l3_wire + q8[0] * 128u, tx->unit_interleaved +   0u, 128u);
-      std::memcpy(tx->l3_wire + q8[1] * 128u, tx->unit_interleaved + 128u, 128u);
-    } else if (fine_blk && phase == 1u) {
-      // Each 8-tile micro-cluster at L3 Odd (8 B/tile * 8 tiles) = 64 B (4 x 64 B = 256 B)!
-      uint32_t q8[4];
-      get_l4_even_q8_quad(pair_idx, u, q8);
-      for (uint32_t k = 0u; k < 4u; ++k) {
-        std::memcpy(tx->l3_wire + q8[k] * 64u, tx->unit_interleaved + k * 64u, 64u);
-      }
-    } else {
-      std::memcpy(tx->l3_wire + u * ldpc_bytes, tx->unit_interleaved, ldpc_bytes);
-    }
-  }
-
-  // 5. L4 (16384 B Even = 8 2D-staggered 384x416 32-tile TPC units / 8192 B Odd = 4 alternating row/col 64-tile TPC units!)
-  const uint32_t l4_units = phase ? 4u : 8u;
-  for (uint32_t u = 0u; u < l4_units; ++u) {
-    const uint32_t pid4 = cont_unit_base_packet_id(K, blk_sz, pair_idx, phase, 4u, u);
-    if (!encode_tpc_subband_unit(s, tx, pid4, tx->cw_buf)) return false;
-    interleave_bits_997_msb(tx->cw_buf, tx->unit_interleaved, 16384u);
-    if (phase == 0u) {
-      uint32_t q8[4];
-      get_l4_even_q8_quad(pair_idx, u, q8);
-      for (uint32_t k = 0u; k < 4u; ++k) {
-        std::memcpy(tx->l4_wire + q8[k] * 512u, tx->unit_interleaved + k * 512u, 512u);
-      }
-    } else {
-      uint32_t q8[8];
-      get_l4_odd_q8_oct(pair_idx, u, q8);
-      for (uint32_t k = 0u; k < 8u; ++k) {
-        std::memcpy(tx->l4_wire + q8[k] * 256u, tx->unit_interleaved + k * 256u, 256u);
-      }
-    }
-  }
-
-  // 6. L5 (65536 B Even = 32 x 8-tile RSx8 micro-units / 32768 B Odd = 16 x 16-tile RSx8 patch units!)
-  const uint32_t l5_units = phase ? 16u : 32u;
-  for (uint32_t u = 0u; u < l5_units; ++u) {
-    const uint32_t pid5 = cont_unit_base_packet_id(K, blk_sz, pair_idx, phase, 5u, u);
-    if (!encode_rs8_micro_unit(s, tx, pid5, tx->l5_wire + u * 2048u)) return false;
-  }
-  return true;
-}
-
-static void fill_rect_q12(
-    uint8_t *fb, ptrdiff_t stride, uint32_t pixfmt,
-    uint32_t x0, uint32_t y0, uint32_t w, uint32_t h, int32_t lin_q12) noexcept {
-  const uint8_t v = airgap_srgb_encode_q12(lin_q12);
-  if (pixfmt == AIRGAP_PIXFMT_RGBA8 || pixfmt == AIRGAP_PIXFMT_BGRA8) {
-    const uint32_t px32 = 0xFF000000u | (static_cast<uint32_t>(v) << 16u) |
-                          (static_cast<uint32_t>(v) << 8u) | static_cast<uint32_t>(v);
-    for (uint32_t dy = 0u; dy < h; ++dy) {
-      uint8_t *row = fb + static_cast<ptrdiff_t>(y0 + dy) * stride + static_cast<size_t>(x0) * 4u;
-      for (uint32_t dx = 0u; dx < w; ++dx) {
-        std::memcpy(row + static_cast<size_t>(dx) * 4u, &px32, 4u);
-      }
-    }
-    return;
-  }
-  for (uint32_t dy = 0u; dy < h; ++dy) {
-    uint8_t *row = fb + static_cast<ptrdiff_t>(y0 + dy) * stride;
-    for (uint32_t dx = 0u; dx < w; ++dx) {
-      write_pixel_any(row, x0 + dx, pixfmt, v, v, v);
-    }
-  }
-}
-
-static bool encode_cont_golay_hdr24(
-    const bobcat_context_t &bctx, uint8_t *bws, size_t bws_bytes,
-    uint32_t pair8, bool far_mode, bool large_blk, uint32_t phase, uint8_t out_cw3[3]) noexcept {
-  const uint32_t crc2 = cont_hdr_crc2(pair8, far_mode, large_blk, phase);
-  const uint16_t word12 = static_cast<uint16_t>(((pair8 & 0xFFu) << 4u) |
-                                                ((far_mode ? 1u : 0u) << 3u) |
-                                                ((large_blk ? 1u : 0u) << 2u) |
-                                                crc2);
-  uint8_t in_msb2[2] = {
-      static_cast<uint8_t>((word12 >> 4u) & 0xFFu),
-      static_cast<uint8_t>((word12 & 0xFu) << 4u),
-  };
-  bobcat_golay_short_params_t gp{};
-  gp.profile = BOBCAT_SHORT_M17;
-  gp.algorithm = BOBCAT_SHORT_ML;
-  return bobcat_golay_short_encode(
-             &bctx, &gp, {in_msb2, 2u}, {bws, bws_bytes}, {out_cw3, 3u}) == BOBCAT_OK;
-}
-
-static inline bool sample_luma_q12_lut(
-    const void *pixels, uint32_t pixfmt, uint32_t w, uint32_t h, size_t stride,
-    const int16_t lut_r[256], const int16_t lut_g[256], const int16_t lut_b[256],
-    double u, double v, int32_t *out_q12) noexcept {
-  if (!(u >= -0.75 && v >= -0.75 &&
-        u <= static_cast<double>(w) - 0.25 && v <= static_cast<double>(h) - 0.25)) {
-    *out_q12 = 0;
-    return true;
-  }
-  if (u < 0.0) u = 0.0;
-  if (v < 0.0) v = 0.0;
-  if (u > static_cast<double>(w - 1u)) u = static_cast<double>(w - 1u);
-  if (v > static_cast<double>(h - 1u)) v = static_cast<double>(h - 1u);
-  int32_t x0 = static_cast<int32_t>(u);
-  int32_t y0 = static_cast<int32_t>(v);
-  if (x0 >= static_cast<int32_t>(w) - 1) x0 = static_cast<int32_t>(w) - 2;
-  if (y0 >= static_cast<int32_t>(h) - 1) y0 = static_cast<int32_t>(h) - 2;
-  const int32_t fx = static_cast<int32_t>((u - static_cast<double>(x0)) * 256.0 + 0.5);
-  const int32_t fy = static_cast<int32_t>((v - static_cast<double>(y0)) * 256.0 + 0.5);
-  const int32_t wx0 = 256 - fx, wx1 = fx;
-  const int32_t wy0 = 256 - fy, wy1 = fy;
-
-  const auto *base = static_cast<const uint8_t *>(pixels);
-  const ptrdiff_t st = static_cast<ptrdiff_t>(stride);
-  const uint8_t *row0 = base + static_cast<ptrdiff_t>(y0) * st;
-  const uint8_t *row1 = row0 + st;
-
-  uint8_t r00, g00, b00, r10, g10, b10, r01, g01, b01, r11, g11, b11;
-  switch (pixfmt) {
-    case AIRGAP_PIXFMT_RGBA8: {
-      const uint8_t *p00 = row0 + static_cast<size_t>(x0) * 4u;
-      const uint8_t *p01 = row1 + static_cast<size_t>(x0) * 4u;
-      r00 = p00[0]; g00 = p00[1]; b00 = p00[2];
-      r10 = p00[4]; g10 = p00[5]; b10 = p00[6];
-      r01 = p01[0]; g01 = p01[1]; b01 = p01[2];
-      r11 = p01[4]; g11 = p01[5]; b11 = p01[6];
-      break;
-    }
-    case AIRGAP_PIXFMT_BGRA8: {
-      const uint8_t *p00 = row0 + static_cast<size_t>(x0) * 4u;
-      const uint8_t *p01 = row1 + static_cast<size_t>(x0) * 4u;
-      b00 = p00[0]; g00 = p00[1]; r00 = p00[2];
-      b10 = p00[4]; g10 = p00[5]; r10 = p00[6];
-      b01 = p01[0]; g01 = p01[1]; r01 = p01[2];
-      b11 = p01[4]; g11 = p01[5]; r11 = p01[6];
-      break;
-    }
-    case AIRGAP_PIXFMT_RGB8: {
-      const uint8_t *p00 = row0 + static_cast<size_t>(x0) * 3u;
-      const uint8_t *p01 = row1 + static_cast<size_t>(x0) * 3u;
-      r00 = p00[0]; g00 = p00[1]; b00 = p00[2];
-      r10 = p00[3]; g10 = p00[4]; b10 = p00[5];
-      r01 = p01[0]; g01 = p01[1]; b01 = p01[2];
-      r11 = p01[3]; g11 = p01[4]; b11 = p01[5];
-      break;
-    }
-    default: {
-      r00 = g00 = b00 = row0[x0];
-      r10 = g10 = b10 = row0[x0 + 1];
-      r01 = g01 = b01 = row1[x0];
-      r11 = g11 = b11 = row1[x0 + 1];
-      break;
-    }
-  }
-
-  const int32_t w00 = wy0 * wx0, w10 = wy0 * wx1, w01 = wy1 * wx0, w11 = wy1 * wx1;
-  const bool glare =
-      (w00 > 0 && (r00 >= kGlareThresholdDn || g00 >= kGlareThresholdDn || b00 >= kGlareThresholdDn)) ||
-      (w10 > 0 && (r10 >= kGlareThresholdDn || g10 >= kGlareThresholdDn || b10 >= kGlareThresholdDn)) ||
-      (w01 > 0 && (r01 >= kGlareThresholdDn || g01 >= kGlareThresholdDn || b01 >= kGlareThresholdDn)) ||
-      (w11 > 0 && (r11 >= kGlareThresholdDn || g11 >= kGlareThresholdDn || b11 >= kGlareThresholdDn));
-
-  const int32_t q00 = (lut_r[r00] + 2 * lut_g[g00] + lut_b[b00]) >> 2;
-  const int32_t q10 = (lut_r[r10] + 2 * lut_g[g10] + lut_b[b10]) >> 2;
-  const int32_t q01 = (lut_r[r01] + 2 * lut_g[g01] + lut_b[b01]) >> 2;
-  const int32_t q11 = (lut_r[r11] + 2 * lut_g[g11] + lut_b[b11]) >> 2;
-  *out_q12 = (w00 * q00 + w10 * q10 + w01 * q01 + w11 * q11 + 32768) >> 16;
-  return glare;
-}
-
-static inline void sample_luma_q12_plane(
-    const uint16_t *lin_plane, uint32_t w, uint32_t h,
-    double u, double v, int32_t *out_q12, bool *out_off_cam, bool *out_px_glare) noexcept {
-  if (!(u >= -0.75 && v >= -0.75 &&
-        u <= static_cast<double>(w) - 0.25 && v <= static_cast<double>(h) - 0.25)) {
-    *out_q12 = 0;
-    *out_off_cam = true;
-    *out_px_glare = false;
-    return;
-  }
-  if (u < 0.0) u = 0.0;
-  if (v < 0.0) v = 0.0;
-  if (u > static_cast<double>(w - 1u)) u = static_cast<double>(w - 1u);
-  if (v > static_cast<double>(h - 1u)) v = static_cast<double>(h - 1u);
-  int32_t x0 = static_cast<int32_t>(u);
-  int32_t y0 = static_cast<int32_t>(v);
-  if (x0 >= static_cast<int32_t>(w) - 1) x0 = static_cast<int32_t>(w) - 2;
-  if (y0 >= static_cast<int32_t>(h) - 1) y0 = static_cast<int32_t>(h) - 2;
-  const int32_t fx = static_cast<int32_t>((u - static_cast<double>(x0)) * 256.0 + 0.5);
-  const int32_t fy = static_cast<int32_t>((v - static_cast<double>(y0)) * 256.0 + 0.5);
-  const int32_t wx0 = 256 - fx, wx1 = fx;
-  const int32_t wy0 = 256 - fy, wy1 = fy;
-  const int32_t w00 = wy0 * wx0, w10 = wy0 * wx1, w01 = wy1 * wx0, w11 = wy1 * wx1;
-
-  const size_t idx0 = static_cast<size_t>(y0) * w + static_cast<size_t>(x0);
-  const uint16_t p00 = lin_plane[idx0];
-  const uint16_t p10 = lin_plane[idx0 + 1u];
-  const uint16_t p01 = lin_plane[idx0 + w];
-  const uint16_t p11 = lin_plane[idx0 + w + 1u];
-
-  *out_off_cam = false;
-  *out_px_glare =
-      (w00 > 0 && (p00 & 0x8000u) != 0u) ||
-      (w10 > 0 && (p10 & 0x8000u) != 0u) ||
-      (w01 > 0 && (p01 & 0x8000u) != 0u) ||
-      (w11 > 0 && (p11 & 0x8000u) != 0u);
-  const int32_t acc = w00 * static_cast<int32_t>(p00 & 0x1FFFu) +
-                      w10 * static_cast<int32_t>(p10 & 0x1FFFu) +
-                      w01 * static_cast<int32_t>(p01 & 0x1FFFu) +
-                      w11 * static_cast<int32_t>(p11 & 0x1FFFu);
-  *out_q12 = ((acc + 32768) >> 16) - 2048;
-}
-
-static void build_linearized_camera_plane(
-    const void *pixels, uint32_t pixfmt, uint32_t w, size_t stride,
-    uint32_t y_lo, uint32_t y_hi, uint32_t x_lo, uint32_t x_hi,
-    const int16_t lut_r[256], const int16_t lut_g[256], const int16_t lut_b[256],
-    uint16_t *out_plane) noexcept {
-  const auto *base = static_cast<const uint8_t *>(pixels);
-  const ptrdiff_t st = static_cast<ptrdiff_t>(stride);
-  for (uint32_t y = y_lo; y <= y_hi; ++y) {
-    const uint8_t *row = base + static_cast<ptrdiff_t>(y) * st;
-    uint16_t *dst = out_plane + static_cast<size_t>(y) * w;
-    switch (pixfmt) {
-      case AIRGAP_PIXFMT_RGBA8:
-        for (uint32_t x = x_lo; x <= x_hi; ++x) {
-          const uint8_t *p = row + static_cast<size_t>(x) * 4u;
-          const uint8_t r = p[0], g = p[1], b = p[2];
-          const int32_t q = (lut_r[r] + 2 * lut_g[g] + lut_b[b]) >> 2;
-          const uint16_t gl = (r >= kGlareThresholdDn || g >= kGlareThresholdDn || b >= kGlareThresholdDn) ? 0x8000u : 0u;
-          dst[x] = static_cast<uint16_t>(static_cast<uint32_t>(q + 2048) & 0x1FFFu) | gl;
-        }
-        break;
-      case AIRGAP_PIXFMT_BGRA8:
-        for (uint32_t x = x_lo; x <= x_hi; ++x) {
-          const uint8_t *p = row + static_cast<size_t>(x) * 4u;
-          const uint8_t b = p[0], g = p[1], r = p[2];
-          const int32_t q = (lut_r[r] + 2 * lut_g[g] + lut_b[b]) >> 2;
-          const uint16_t gl = (r >= kGlareThresholdDn || g >= kGlareThresholdDn || b >= kGlareThresholdDn) ? 0x8000u : 0u;
-          dst[x] = static_cast<uint16_t>(static_cast<uint32_t>(q + 2048) & 0x1FFFu) | gl;
-        }
-        break;
-      case AIRGAP_PIXFMT_RGB8:
-        for (uint32_t x = x_lo; x <= x_hi; ++x) {
-          const uint8_t *p = row + static_cast<size_t>(x) * 3u;
-          const uint8_t r = p[0], g = p[1], b = p[2];
-          const int32_t q = (lut_r[r] + 2 * lut_g[g] + lut_b[b]) >> 2;
-          const uint16_t gl = (r >= kGlareThresholdDn || g >= kGlareThresholdDn || b >= kGlareThresholdDn) ? 0x8000u : 0u;
-          dst[x] = static_cast<uint16_t>(static_cast<uint32_t>(q + 2048) & 0x1FFFu) | gl;
-        }
-        break;
-      default:
-        for (uint32_t x = x_lo; x <= x_hi; ++x) {
-          const uint8_t g = row[x];
-          const int32_t q = (lut_r[g] + 2 * lut_g[g] + lut_b[g]) >> 2;
-          const uint16_t gl = (g >= kGlareThresholdDn) ? 0x8000u : 0u;
-          dst[x] = static_cast<uint16_t>(static_cast<uint32_t>(q + 2048) & 0x1FFFu) | gl;
-        }
-        break;
-    }
-  }
-}
-
-static void build_cont_pwl5_lut(const double dn_anc[5], int16_t out_lut[256]) noexcept {
-  if (!(dn_anc[0] >= 0.5 &&
-        dn_anc[1] > dn_anc[0] + 1.5 &&
-        dn_anc[2] > dn_anc[1] + 1.5 &&
-        dn_anc[3] > dn_anc[2] + 1.5 &&
-        dn_anc[4] > dn_anc[3] + 1.5 &&
-        dn_anc[4] <= 255.0)) {
-    const int16_t *nom = nominal_srgb_to_centered_q12_lut();
-    for (int i = 0; i < 256; ++i) {
-      out_lut[i] = static_cast<int16_t>(std::clamp<int32_t>(nom[i], -2044, +2044));
-    }
-    return;
-  }
-
-  double slope[4];
-  for (int k = 0; k < 4; ++k) {
-    slope[k] = (kPwl5TargetQ12[k + 1] - kPwl5TargetQ12[k]) / (dn_anc[k + 1] - dn_anc[k]);
-  }
-  for (int dn = 0; dn < 256; ++dn) {
-    const double x = static_cast<double>(dn);
-    double val = 0.0;
-    if (x <= dn_anc[0]) {
-      val = kPwl5TargetQ12[0] + (x - dn_anc[0]) * slope[0];
-    } else if (x >= dn_anc[4]) {
-      val = kPwl5TargetQ12[4] + (x - dn_anc[4]) * slope[3];
-    } else {
+consteval LatticeConstTables build_lattice_tables() noexcept {
+  LatticeConstTables L{};
+  for (int qy = 0; qy < 2; ++qy) {
+    for (int qx = 0; qx < 2; ++qx) {
       int k = 0;
-      while (k < 3 && x > dn_anc[k + 1]) ++k;
-      val = kPwl5TargetQ12[k] + (x - dn_anc[k]) * slope[k];
-    }
-    out_lut[dn] = static_cast<int16_t>(std::clamp(static_cast<int32_t>(std::lround(val)), -2044, +2044));
-  }
-}
-
-static inline void lcd_rc_coeffs(double u, double *out_w, double *out_e) noexcept {
-  if (u <= 1e-4) {
-    *out_w = 0.0;
-    *out_e = 0.0;
-    return;
-  }
-  const double e = std::exp(-1.0 / u);
-  *out_e = e;
-  *out_w = u * (1.0 - e);
-}
-
-static double invert_lcd_w(double w_obs) noexcept {
-  if (w_obs <= 0.020) return 0.0;
-  double lo = 0.0, hi = 4.0;
-  for (int it = 0; it < 20; ++it) {
-    const double mid = 0.5 * (lo + hi);
-    double w = 0.0, e = 0.0;
-    lcd_rc_coeffs(mid, &w, &e);
-    if (w < w_obs) lo = mid;
-    else hi = mid;
-  }
-  return 0.5 * (lo + hi);
-}
-
-static double invert_lcd_g(double g_obs) noexcept {
-  if (g_obs <= 0.003) return 0.0;
-  double lo = 0.0, hi = 4.0;
-  for (int it = 0; it < 20; ++it) {
-    const double mid = 0.5 * (lo + hi);
-    double w = 0.0, e = 0.0;
-    lcd_rc_coeffs(mid, &w, &e);
-    const double g = 0.5 * w * (1.0 + e);
-    if (g < g_obs) lo = mid;
-    else hi = mid;
-  }
-  return 0.5 * (lo + hi);
-}
-
-static void estimate_lcd_step_taus(
-    uint32_t fseq_first, double y_step0, double y_step1, double blend_alpha,
-    double *out_u_r, double *out_u_f, double *out_c_p) noexcept {
-  const double alpha = std::clamp(blend_alpha, 0.15, 0.85);
-  const uint32_t m1 = fseq_first & 3u;
-  double u_r = 0.0, u_f = 0.0;
-  double w_r = 0.0, e_r = 0.0, w_f = 0.0, e_f = 0.0;
-  if ((m1 & 1u) == 0u) {
-    const double y_rise = (m1 == 0u) ? y_step0 : y_step1;
-    const double y_fall = (m1 == 0u) ? y_step1 : y_step0;
-    const double wf_obs = (y_fall - (1.0 - alpha)) / std::max(0.15, alpha);
-    u_f = invert_lcd_w(std::clamp(wf_obs, 0.0, 0.90));
-    lcd_rc_coeffs(u_f, &w_f, &e_f);
-    const double wr_obs = ((alpha - y_rise) + (1.0 - alpha) * e_f * w_f) /
-                          std::max(0.15, alpha * (1.0 - e_f * e_f));
-    u_r = invert_lcd_w(std::clamp(wr_obs, 0.0, 0.90));
-    lcd_rc_coeffs(u_r, &w_r, &e_r);
-  } else {
-    const double y_rise = (m1 == 1u) ? y_step0 : y_step1;
-    const double y_fall = (m1 == 1u) ? y_step1 : y_step0;
-    for (int it = 0; it < 3; ++it) {
-      const double gf_obs = y_fall / std::max(0.15, 1.0 - e_r * e_r);
-      u_f = invert_lcd_g(std::clamp(gf_obs, 0.0, 0.85));
-      lcd_rc_coeffs(u_f, &w_f, &e_f);
-      const double gr_obs = (1.0 - y_rise) / std::max(0.15, 1.0 - e_f * e_f);
-      u_r = invert_lcd_g(std::clamp(gr_obs, 0.0, 0.85));
-      lcd_rc_coeffs(u_r, &w_r, &e_r);
-    }
-  }
-  const double w_m = 0.5 * (w_r + w_f);
-  const double e_m = 0.5 * (e_r + e_f);
-  *out_u_r = u_r;
-  *out_u_f = u_f;
-  *out_c_p = 0.5 * w_m * (1.0 + e_m);
-}
-
-static inline double cancel_lcd_ghost_q12(
-    double q_obs, double m_prev, double m_first,
-    double w_r, double e_r, double w_f, double e_f, double c_p) noexcept {
-  if (c_p <= 0.15) {
-    return q_obs - 3520.0 * c_p * (m_prev - 0.5);
-  }
-  const bool rise1 = (m_first >= m_prev);
-  const double w1  = rise1 ? w_r : w_f;
-  const double e1  = rise1 ? e_r : e_f;
-  const double aa  = m_first + (m_prev - m_first) * w1;
-  const double ea  = m_first + (m_prev - m_first) * e1;
-  const double y_obs = 0.5 + q_obs * (1.0 / 3520.0);
-  const double y_piv = 0.5 * (aa + ea);
-  const double slope = (y_obs >= y_piv)
-      ? std::max(0.08, 0.5 * (1.0 - w_r))
-      : std::max(0.08, 0.5 * (1.0 - w_f));
-  const double m_hat = std::clamp(ea + (y_obs - y_piv) / slope, -0.15, 1.15);
-  return 1760.0 * (m_hat - 0.5);
-}
-
-struct ContHeaderHyp {
-  bool valid;
-  uint32_t pair_idx;
-  uint32_t fseq;
-  bool far_profile;
-  bool large_block;
-  int32_t pair_delta;
-  double rms;
-};
-
-static bool try_decode_cont_golay_band(
-    const bobcat_context_t &bctx, uint8_t *bws, size_t bws_bytes,
-    const double obs_h0[24], const double obs_h1[24], uint32_t phase,
-    bool has_last_pair, uint32_t last_pair_idx,
-    ContHeaderHyp *out_hyp,
-    const uint8_t *bit_erased = nullptr) noexcept {
-  uint32_t vis_bits = 0u;
-  double sum_h0 = 0.0, sum_h1 = 0.0;
-  for (uint32_t i = 0u; i < 24u; ++i) {
-    if (bit_erased != nullptr && bit_erased[i] != 0u) continue;
-    sum_h0 += obs_h0[i];
-    sum_h1 += obs_h1[i];
-    ++vis_bits;
-  }
-  if (vis_bits < 16u) return false;
-  const double mean0 = sum_h0 / static_cast<double>(vis_bits);
-  const double mean1 = sum_h1 / static_cast<double>(vis_bits);
-
-  bobcat_verify_policy_t pol{};
-  if (bobcat_verify_policy_init(&pol) != BOBCAT_OK) return false;
-  pol.fa_bits = 20u;
-  bobcat_golay_short_params_t gp{};
-  gp.profile = BOBCAT_SHORT_M17;
-  gp.algorithm = BOBCAT_SHORT_ML;
-
-  // Pass 0: raw differential observations; Pass 1 (phase 1 vertical cells only): DC-balanced (cancels uniform white-border defocus bleed!).
-  const uint32_t max_pass = (phase == 1u && vis_bits >= 18u) ? 2u : 1u;
-  for (uint32_t dc_pass = 0u; dc_pass < max_pass; ++dc_pass) {
-    const double sub0 = (dc_pass == 1u) ? mean0 : 0.0;
-    const double sub1 = (dc_pass == 1u) ? mean1 : 0.0;
-    double obs24[24];
-    double e2 = 0.0;
-    for (uint32_t i = 0u; i < 24u; ++i) {
-      if (bit_erased != nullptr && bit_erased[i] != 0u) {
-        obs24[i] = 0.0;
-        continue;
-      }
-      obs24[i] = (obs_h0[i] - sub0) + (obs_h1[i] - sub1);
-      e2 += obs24[i] * obs24[i];
-    }
-    const double rms = std::sqrt(e2 / static_cast<double>(vis_bits));
-    if (!(rms > 4.5)) continue;
-
-    const double sc = 2400.0 / rms;
-    const double rsc = 3600.0 / rms;
-    int16_t llr[24];
-    int16_t ref_agree[24];
-    for (uint32_t i = 0u; i < 24u; ++i) {
-      if (bit_erased != nullptr && bit_erased[i] != 0u) {
-        llr[i] = 0;
-        ref_agree[i] = 0;
-        continue;
-      }
-      int32_t q = static_cast<int32_t>(std::lround(obs24[i] * sc));
-      if (q == 0) q = (obs24[i] >= 0.0) ? 1 : -1;
-      llr[i] = static_cast<int16_t>(std::clamp(q, -24000, +24000));
-
-      const double a = obs_h0[i] - sub0;
-      const double c = obs_h1[i] - sub1;
-      const double mag = std::min(std::abs(a), std::abs(c));
-      const double smag = (a * c >= 0.0) ? mag : -mag;
-      ref_agree[i] = static_cast<int16_t>(
-          std::clamp(static_cast<int32_t>(std::lround(smag * rsc)), -16000, +16000));
-    }
-
-    bobcat_rx_t rx{&pol, bobcat_llr_i16(llr, 24u), bobcat_llr_i16(ref_agree, 24u)};
-    uint8_t out2[2] = {};
-    bobcat_soft_result_t rep{};
-    if (bobcat_golay_short_decode_soft(
-            &bctx, &gp, &rx, {bws, bws_bytes}, {out2, 2u}, &rep) != BOBCAT_OK ||
-        rep.verify.accepted != 1u) {
-      continue;
-    }
-
-    const uint16_t word12 = static_cast<uint16_t>((static_cast<uint16_t>(out2[0]) << 4u) |
-                                                  (static_cast<uint16_t>(out2[1]) >> 4u));
-    const uint32_t pair8   = (word12 >> 4u) & 0xFFu;
-    const bool far_mode    = ((word12 >> 3u) & 1u) != 0u;
-    const bool large_blk   = ((word12 >> 2u) & 1u) != 0u;
-    const uint32_t rx_crc2 = word12 & 0x3u;
-    if (cont_hdr_crc2(pair8, far_mode, large_blk, phase) != rx_crc2) {
-      continue;
-    }
-
-    uint32_t full_pair = pair8;
-    int32_t delta = 0;
-    if (has_last_pair) {
-      delta = static_cast<int8_t>(static_cast<uint8_t>(pair8 - (last_pair_idx & 0xFFu)));
-      const int32_t cand = static_cast<int32_t>(last_pair_idx) + delta;
-      if (cand >= 0) {
-        full_pair = static_cast<uint32_t>(cand);
-      } else {
-        full_pair = pair8;
-        delta = static_cast<int32_t>(full_pair) - static_cast<int32_t>(last_pair_idx);
-      }
-    }
-
-    // All-ones Golay codeword (word12 == 0xFFF, weight 24) on raw pass 0 is triggered by uniform white-border defocus bleed
-    // whenever |mean0 + mean1| dominates rms; retry with DC-balanced pass 1 unless tracking right at pair8 ~ 255!
-    if (dc_pass == 0u && word12 == 0xFFFu && max_pass > 1u &&
-        !(has_last_pair && delta >= -2 && delta <= 4) &&
-        std::abs(mean0 + mean1) > 0.42 * rms) {
-      continue;
-    }
-
-    out_hyp->valid = true;
-    out_hyp->pair_idx = full_pair;
-    out_hyp->fseq = full_pair * 2u + phase;
-    out_hyp->far_profile = far_mode;
-    out_hyp->large_block = large_blk;
-    out_hyp->pair_delta = delta;
-    out_hyp->rms = rms;
-    return true;
-  }
-  return false;
-}
-
-static bool decode_and_push_ldpc_bundle(
-    airgap_receiver_t *r, ContinuousRxState *st,
-    const int16_t *interleaved_llr, uint32_t total_bits, uint32_t n_cw,
-    uint32_t level, airgap_frame_stats_t *stats) noexcept {
-  // Fast active-LLR pre-check: skip unresolvable cropped/torn units in O(1) without wasting Bobcat LDPC iterations!
-  uint32_t active_bits = 0u;
-  for (uint32_t b = 0u; b < total_bits; b += 4u) {
-    if (interleaved_llr[b] != 0) active_bits += 4u;
-  }
-  if (active_bits * 100u < total_bits * 54u) {
-    return false;
-  }
-
-  const uint32_t mask = total_bits - 1u;
-  for (uint32_t b = 0u; b < total_bits; ++b) {
-    st->unit_llr[b] = interleaved_llr[(b * 997u) & mask];
-  }
-
-  const uint32_t pay_bytes = (n_cw == 1u) ? 112u : 496u;
-  bobcat_verify_policy_t pol{};
-  if (bobcat_verify_policy_init(&pol) != BOBCAT_OK) return false;
-  pol.fa_bits = 20u;
-  pol.odds_bits = 0u;
-  pol.looks = n_cw;
-
-  bobcat_ldpc_hf_params_t lp{};
-  lp.graph = BOBCAT_LDPC_C2_1024_2048;
-  lp.iterations = 32u;
-  lp.order = 0u;
-  for (uint32_t cw = 0u; cw < n_cw; ++cw) {
-    bobcat_rx_t rx{&pol, bobcat_llr_i16(st->unit_llr + cw * 2048u, 2048u), bobcat_llr_empty()};
-    bobcat_soft_result_t rep{};
-    const bobcat_status_t bst = bobcat_ldpc_hf_decode(
-        &r->bobcat_ctx, &lp, &rx,
-        {r->bobcat_ws, r->bobcat_ws_bytes},
-        {st->dec_msg + cw * 128u, 128u}, &rep);
-    if (bst != BOBCAT_OK || rep.verify.accepted != 1u) {
-      if (bst == BOBCAT_ERR_REJECTED_UNVERIFIED) {
-        stats->strips_vtc_rejected++;
-        r->diag.level_rejected_total[level]++;
-      }
-      return false;
-    }
-  }
-
-  const uint32_t inner_bytes = n_cw * 128u;
-  const uint32_t base_pkt_id = read_le32(st->dec_msg + 0u);
-  const uint32_t raw_fbytes  = read_le32(st->dec_msg + 4u);
-  const uint32_t wh_seed     = read_le32(st->dec_msg + 8u);
-  if (r->fountain_initialized && wh_seed != r->session_seed) {
-    stats->strips_vtc_rejected++;
-    r->diag.level_rejected_total[level]++;
-    return false;
-  }
-  whiten_strip_bytes(st->dec_msg, inner_bytes, base_pkt_id, wh_seed);
-
-  const uint32_t rx_crc = read_le32(st->dec_msg + 12u);
-  uint32_t calc_crc = airgap_crc32c(0u, st->dec_msg, 12u);
-  calc_crc = airgap_crc32c(calc_crc, st->dec_msg + kStripFrameHdrBytes, pay_bytes);
-  if (calc_crc != rx_crc) {
-    stats->strips_vtc_rejected++;
-    r->diag.level_rejected_total[level]++;
-    return false;
-  }
-
-  const uint32_t blk_sz = continuous_fountain_block_bytes(raw_fbytes);
-  if (blk_sz != pay_bytes) {
-    stats->strips_vtc_rejected++;
-    r->diag.level_rejected_total[level]++;
-    return false;
-  }
-
-  stats->strips_decoded_this_frame++;
-  r->diag.level_decoded_frame[level]++;
-  r->diag.level_decoded_total[level]++;
-  if (r->transfer_complete) return true;
-  if (!ensure_receiver_fountain(r, AIRGAP_PRESET_CONTINUOUS, false, blk_sz, raw_fbytes, wh_seed)) {
-    return false;
-  }
-  return push_verified_fountain_packets(r, base_pkt_id, 1u, st->dec_msg + kStripFrameHdrBytes);
-}
-
-static bool decode_and_push_tpc_subband_unit(
-    airgap_receiver_t *r, ContinuousRxState *st,
-    const int16_t *interleaved_llr16384, airgap_frame_stats_t *stats) noexcept {
-  uint32_t active_bits = 0u;
-  for (uint32_t b = 0u; b < 16384u; b += 16u) {
-    if (interleaved_llr16384[b] != 0) active_bits += 16u;
-  }
-  if (active_bits * 100u < 16384u * 78u) {
-    return false;
-  }
-  for (uint32_t b = 0u; b < 16384u; ++b) {
-    st->unit_llr[b] = interleaved_llr16384[(b * 997u) & 16383u];
-  }
-
-  bobcat_verify_policy_t pol{};
-  if (bobcat_verify_policy_init(&pol) != BOBCAT_OK) return false;
-  pol.fa_bits = 20u;
-  pol.odds_bits = 0u;
-
-  bobcat_tpc_params_t tp{BOBCAT_TPC_128X128_CRC32C, 8u, 4u, 0u};
-  bobcat_rx_t rx{&pol, bobcat_llr_i16(st->unit_llr, 16384u), bobcat_llr_empty()};
-  bobcat_soft_result_t rep{};
-  const bobcat_status_t bst = bobcat_tpc_decode_soft(
-      &r->bobcat_ctx, &tp, &rx,
-      {r->bobcat_ws, r->bobcat_ws_bytes},
-      {st->dec_msg, 1593u}, &rep);
-  if (bst != BOBCAT_OK || rep.verify.accepted != 1u) {
-    if (bst == BOBCAT_ERR_REJECTED_UNVERIFIED) {
-      stats->strips_vtc_rejected++;
-      r->diag.level_rejected_total[4]++;
-    }
-    return false;
-  }
-
-  const uint32_t base_pkt_id = read_le32(st->dec_msg + 0u);
-  const uint32_t raw_fbytes  = read_le32(st->dec_msg + 4u);
-  const uint32_t wh_seed     = read_le32(st->dec_msg + 8u);
-  if (r->fountain_initialized && wh_seed != r->session_seed) {
-    stats->strips_vtc_rejected++;
-    r->diag.level_rejected_total[4]++;
-    return false;
-  }
-  whiten_strip_bytes(st->dec_msg, 1592u, base_pkt_id, wh_seed);
-  const uint32_t rx_crc = read_le32(st->dec_msg + 12u);
-  const uint32_t blk_sz = continuous_fountain_block_bytes(raw_fbytes);
-  const uint32_t n_sub  = (blk_sz == kContinuousFineBlockBytes) ? 14u : 3u;
-  const uint32_t pay_sz = n_sub * blk_sz;
-
-  uint32_t calc_crc = airgap_crc32c(0u, st->dec_msg, 12u);
-  calc_crc = airgap_crc32c(calc_crc, st->dec_msg + kStripFrameHdrBytes, pay_sz);
-  if (calc_crc != rx_crc) {
-    stats->strips_vtc_rejected++;
-    r->diag.level_rejected_total[4]++;
-    return false;
-  }
-
-  stats->strips_decoded_this_frame++;
-  r->diag.level_decoded_frame[4]++;
-  r->diag.level_decoded_total[4]++;
-  if (r->transfer_complete) return true;
-  if (!ensure_receiver_fountain(r, AIRGAP_PRESET_CONTINUOUS, false, blk_sz, raw_fbytes, wh_seed)) {
-    return false;
-  }
-  return push_verified_fountain_packets(r, base_pkt_id, n_sub, st->dec_msg + kStripFrameHdrBytes);
-}
-
-static bool decode_and_push_rs8_micro_unit(
-    airgap_receiver_t *r, ContinuousRxState *st, airgap_frame_stats_t *stats) noexcept {
-  bobcat_verify_policy_t pol{};
-  if (bobcat_verify_policy_init(&pol) != BOBCAT_OK) return false;
-  pol.fa_bits = 20u;
-  pol.odds_bits = 0u;
-  pol.looks = 8u;
-
-  bobcat_rs1b_params_t rp{};
-  rp.n = 255u;
-  rp.k = 223u;
-  rp.polynomial = 0x11Du;
-  rp.fcr = 1u;
-  rp.prim = 1u;
-  rp.basis = BOBCAT_BASIS_POLY;
-  rp.soft_mode = BOBCAT_RS_GMD_CHASE;
-
-  bobcat_rx_t rx[8];
-  for (uint32_t cw = 0u; cw < 8u; ++cw) {
-    rx[cw] = {&pol, bobcat_llr_i16(st->unit_llr + cw * 255u * 8u, 255u * 8u), bobcat_llr_empty()};
-  }
-  bobcat_soft_result_t reps[8] = {};
-  const bobcat_status_t bst = bobcat_rs1b_decode_soft(
-      &r->bobcat_ctx, &rp, rx, 8u,
-      {st->unit_erasure, 8u * 255u},
-      {r->bobcat_ws, r->bobcat_ws_bytes},
-      {st->dec_wire, 8u * 255u}, reps, 8u);
-  if (bst != BOBCAT_OK) {
-    if (bst == BOBCAT_ERR_REJECTED_UNVERIFIED) {
-      stats->strips_vtc_rejected++;
-      r->diag.level_rejected_total[5]++;
-    }
-    return false;
-  }
-  for (uint32_t cw = 0u; cw < 8u; ++cw) {
-    if (reps[cw].verify.accepted != 1u) {
-      stats->strips_vtc_rejected++;
-      r->diag.level_rejected_total[5]++;
-      return false;
-    }
-    std::memcpy(st->dec_msg + cw * 223u, st->dec_wire + cw * 255u, 223u);
-  }
-
-  const uint32_t base_pkt_id = read_le32(st->dec_msg + 0u);
-  const uint32_t raw_fbytes  = read_le32(st->dec_msg + 4u);
-  const uint32_t wh_seed     = read_le32(st->dec_msg + 8u);
-  if (r->fountain_initialized && wh_seed != r->session_seed) {
-    stats->strips_vtc_rejected++;
-    r->diag.level_rejected_total[5]++;
-    return false;
-  }
-  const uint32_t blk_sz = continuous_fountain_block_bytes(raw_fbytes);
-  const uint32_t n_sub  = (blk_sz == kContinuousFineBlockBytes) ? 15u : 3u;
-  const uint32_t pay_sz = n_sub * blk_sz;
-  whiten_strip_bytes(st->dec_msg, kStripFrameHdrBytes + pay_sz, base_pkt_id, wh_seed);
-  const uint32_t rx_crc = read_le32(st->dec_msg + 12u);
-
-  uint32_t calc_crc = airgap_crc32c(0u, st->dec_msg, 12u);
-  calc_crc = airgap_crc32c(calc_crc, st->dec_msg + kStripFrameHdrBytes, pay_sz);
-  if (calc_crc != rx_crc) {
-    stats->strips_vtc_rejected++;
-    r->diag.level_rejected_total[5]++;
-    return false;
-  }
-
-  stats->strips_decoded_this_frame++;
-  r->diag.level_decoded_frame[5]++;
-  r->diag.level_decoded_total[5]++;
-  if (r->transfer_complete) return true;
-  if (!ensure_receiver_fountain(r, AIRGAP_PRESET_CONTINUOUS, false, blk_sz, raw_fbytes, wh_seed)) {
-    return false;
-  }
-  return push_verified_fountain_packets(r, base_pkt_id, n_sub, st->dec_msg + kStripFrameHdrBytes);
-}
-
-static inline double read_dpw_mode(
-    const int16_t *tm, uint32_t level, uint32_t phase, uint32_t mode_idx) noexcept {
-  switch (level) {
-    case 0u:
-      return static_cast<double>(tm[phase ? 4094u : 4092u]);
-    case 1u:
-      return static_cast<double>(tm[(phase ? 4088u : 4080u) + mode_idx]);
-    case 2u:
-      return static_cast<double>(tm[(phase ? 4064u : 4032u) + mode_idx]);
-    case 3u:
-      return static_cast<double>(tm[(phase ? 3968u : 3840u) + mode_idx]);
-    case 4u:
-      return static_cast<double>(tm[(phase ? 3584u : 3072u) + mode_idx]);
-    default:
-      return static_cast<double>(tm[(phase ? 2048u : 0u) + mode_idx]);
-  }
-}
-
-static inline double dpw_mode_unit_scale(const DpwProfile &prof, uint32_t level, uint32_t phase) noexcept {
-  if (level < 4u) {
-    const double base_step = prof.additive_coarse ? prof.c_param[level] : (2.0 * prof.c_param[level] * prof.gamma_c);
-    const double k_mult = (level == 3u && phase == 0u) ? 8.0 : 16.0;
-    return k_mult * base_step;
-  }
-  if (level == 4u) {
-    return (phase ? 8.0 : 4.0) * prof.wf[0];
-  }
-  return (phase ? 4.0 : 2.0) * prof.wf[1];
-}
-
-static void synthesize_tile_from_history(
-    const ContinuousRxState *st, uint32_t tidx, uint32_t phase,
-    uint32_t fseq16, bool far_mode, bool have_data_bits,
-    float out_c4[256], float out_f[4096]) noexcept {
-  const auto &ti = kContMap.active[tidx];
-  const bool is_pil = (ti.is_pilot != 0u);
-  const uint32_t r_ord = ti.role_ord;
-  std::memset(out_c4, 0, 256u * sizeof(float));
-  std::memset(out_f,  0, 4096u * sizeof(float));
-  if (!is_pil && !have_data_bits) {
-    return;
-  }
-
-  const DpwProfile &prof = select_dpw_profile(far_mode);
-  const uint32_t l3_m = phase ? 64u   : 128u;
-  const uint32_t l4_m = phase ? 256u  : 512u;
-  const uint32_t l5_m = phase ? 1024u : 2048u;
-
-  auto get_bit = [&](uint32_t level, uint32_t m) noexcept -> uint32_t {
-    if (is_pil) return cont_pilot_bit(fseq16, level, r_ord, m);
-    const uint8_t *p = hist_level_cptr(st, phase, level);
-    const uint32_t nm = (level == 0u) ? 1u :
-                        ((level == 1u) ? 4u :
-                        ((level == 2u) ? 16u :
-                        ((level == 3u) ? l3_m : ((level == 4u) ? l4_m : l5_m))));
-    return bit_get_msb(p, r_ord * nm + m);
-  };
-
-  for (uint32_t level = 0u; level < 4u; ++level) {
-    const float mtf = have_data_bits ? st->hist_mtf[phase][level] : 1.0f;
-    if (mtf <= 0.02f) continue;
-    const uint32_t M = 1u << level;
-    const uint32_t bstep = 8u >> level;
-    for (uint32_t my = 0u; my < M; ++my) {
-      for (uint32_t mx = 0u; mx < M; ++mx) {
-        const uint32_t sq = my * M + mx;
-        const int32_t s0 = bit_to_sign(get_bit(level, sq));
-        const int32_t s1 = (level == 3u && phase == 0u) ? bit_to_sign(get_bit(level, 64u + sq)) : s0;
-        const double cur = static_cast<double>(out_c4[(my * 2u * bstep) * 16u + (mx * 2u * bstep)]);
-        const double step = static_cast<double>(mtf) * dpw_coarse_step(prof, level, cur);
-        for (uint32_t by = 0u; by < 2u * bstep; ++by) {
-          for (uint32_t bx = 0u; bx < 2u * bstep; ++bx) {
-            const double d = (phase == 0u)
-                ? (step * static_cast<double>(((bx < bstep) ? +1 : -1) * ((by < bstep) ? s0 : s1)))
-                : (step * static_cast<double>(((by < bstep) ? +1 : -1) * s0));
-            out_c4[(my * 2u * bstep + by) * 16u + (mx * 2u * bstep + bx)] = static_cast<float>(cur + d);
-          }
-        }
-      }
-    }
-  }
-
-  const uint32_t max_lvl = (st->active_grid_r == 64u) ? 5u : ((st->active_grid_r == 32u) ? 4u : 3u);
-  for (uint32_t level = 4u; level <= max_lvl; ++level) {
-    const float mtf = have_data_bits ? st->hist_mtf[phase][level] : 1.0f;
-    if (mtf <= 0.02f) continue;
-    const float w = mtf * static_cast<float>(prof.wf[level - 4u]);
-    const uint32_t M = (level == 4u) ? 16u : 32u;
-    const uint32_t p = (level == 4u) ? 2u  : 1u;
-    const uint32_t sq_tot = M * M;
-    for (uint32_t my = 0u; my < M; ++my) {
-      for (uint32_t mx = 0u; mx < M; ++mx) {
-        const uint32_t sq = my * M + mx;
-        const int32_t s0 = bit_to_sign(get_bit(level, sq));
-        const int32_t s1 = (phase == 0u) ? bit_to_sign(get_bit(level, sq_tot + sq)) : s0;
-        const uint32_t y0 = my * 2u * p;
-        const uint32_t x0 = mx * 2u * p;
-        for (uint32_t dy = 0u; dy < 2u * p; ++dy) {
-          float *frow = out_f + (y0 + dy) * 64u + x0;
-          for (uint32_t dx = 0u; dx < 2u * p; ++dx) {
-            const float sg = (phase == 0u)
-                ? static_cast<float>(((dx < p) ? +1 : -1) * ((dy < p) ? s0 : s1))
-                : static_cast<float>(((dy < p) ? +1 : -1) * s0);
-            frow[dx] += w * sg;
-          }
-        }
-      }
-    }
-  }
-}
-
-// High-SNR L0 + L1 + L2 single-pilot correlator (never mixes sub-Nyquist L3 noise into tear detection!)
-static inline double eval_single_pilot_corr(
-    const ContinuousRxState *st, const DpwProfile &prof, uint32_t phase, uint32_t cand_fseq16, uint32_t p) noexcept {
-  const uint16_t tidx = kContMap.pilot_active_idx[p];
-  if (st->tile_glare[tidx] != 0u) return 0.0;
-  const int16_t *tm = st->tile_modes + static_cast<size_t>(tidx) * 4096u;
-  const double sc1 = 1.0 / dpw_mode_unit_scale(prof, 1u, phase);
-  const double sc2 = 1.0 / dpw_mode_unit_scale(prof, 2u, phase);
-  double acc = 0.0, wsum = 0.0;
-  // Omit single-bit L0 from per-pilot envelope correlation so a single non-flipping L0 tile under 18ms VA-LCD smear
-  // never creates a 2x outlier spike in `tile_q_2d`! Use multi-mode L1 (4) + L2 (16) + L3 (32..64).
-  for (uint32_t m = 0u; m < 4u; ++m) {
-    acc += 1.5 * (read_dpw_mode(tm, 1u, phase, m) * sc1) *
-           static_cast<double>(bit_to_sign(cont_pilot_bit(cand_fseq16, 1u, p, m)));
-    wsum += 1.5;
-  }
-  for (uint32_t m = 0u; m < 16u; ++m) {
-    acc += 1.0 * (read_dpw_mode(tm, 2u, phase, m) * sc2) *
-           static_cast<double>(bit_to_sign(cont_pilot_bit(cand_fseq16, 2u, p, m)));
-    wsum += 1.0;
-  }
-  if (st->active_grid_r >= 64u) {
-    const double sc3 = 1.0 / dpw_mode_unit_scale(prof, 3u, phase);
-    const uint32_t nm3 = phase ? 64u : 128u;
-    for (uint32_t m = 0u; m < nm3; m += 2u) {
-      acc += 0.40 * (read_dpw_mode(tm, 3u, phase, m) * sc3) *
-             static_cast<double>(bit_to_sign(cont_pilot_bit(cand_fseq16, 3u, p, m)));
-      wsum += 0.40;
-    }
-  }
-  return acc / wsum;
-}
-
-// Per-tile normalized L0+L1+L2 RMS amplitude for `phase` — measures directly on EVERY data/pilot tile at 1-tile resolution!
-static inline double eval_tile_phase_rms(
-    const ContinuousRxState *st, const DpwProfile &prof, uint32_t tidx, uint32_t phase) noexcept {
-  const int16_t *tm = st->tile_modes + static_cast<size_t>(tidx) * 4096u;
-  const double sc0 = 1.0 / dpw_mode_unit_scale(prof, 0u, phase);
-  const double sc1 = 1.0 / dpw_mode_unit_scale(prof, 1u, phase);
-  const double sc2 = 1.0 / dpw_mode_unit_scale(prof, 2u, phase);
-  double e2 = 0.0;
-  const double v0 = read_dpw_mode(tm, 0u, phase, 0u) * sc0;
-  e2 += 2.0 * v0 * v0;
-  for (uint32_t m = 0u; m < 4u; ++m) {
-    const double v1 = read_dpw_mode(tm, 1u, phase, m) * sc1;
-    e2 += 1.5 * v1 * v1;
-  }
-  for (uint32_t m = 0u; m < 16u; ++m) {
-    const double v2 = read_dpw_mode(tm, 2u, phase, m) * sc2;
-    e2 += v2 * v2;
-  }
-  return std::sqrt(e2 * (1.0 / 24.0));
-}
-
-// True 2D (tx, ty) per-tile rolling-shutter activity & rival-parity segmentation:
-// 1. Per-tile Klein-parity energy check (`rms_self` vs `rms_orth`) masks out opposite-parity short-shutter regions at 1-tile resolution!
-// 2. Tight 2D pilot interpolation (`sigma ~ 1.7` tiles) separates same-parity `fseq` from `fseq +/- 2` across diagonal tears!
-static void estimate_rolling_shutter_2d_envelope(
-    const ContinuousRxState *st, const ContHeaderHyp &hyp, uint32_t phase,
-    double out_row_q[kContinuousSuperRows], uint8_t out_row_active[kContinuousSuperRows],
-    double out_tile_q[kContinuousActiveTiles], uint8_t out_tile_active[kContinuousActiveTiles]) noexcept {
-  const DpwProfile &prof = select_dpw_profile(hyp.far_profile);
-  const uint32_t f_self = hyp.fseq & 0xFFFFu;
-  const uint32_t f_prev = (hyp.fseq >= 2u) ? ((hyp.fseq - 2u) & 0xFFFFu) : ((hyp.fseq + 510u) & 0xFFFFu);
-  const uint32_t f_next = (hyp.fseq + 2u) & 0xFFFFu;
-
-  double pq_self[kContinuousPilotTiles] = {};
-  double pq_riv[kContinuousPilotTiles]  = {};
-  bool   p_vis[kContinuousPilotTiles]   = {};
-  uint32_t n_vis_pil = 0u;
-  bool any_rival_on_screen = false;
-  double max_self_pil = 0.0;
-  for (uint32_t p = 0u; p < kContinuousPilotTiles; ++p) {
-    const uint16_t tidx = kContMap.pilot_active_idx[p];
-    if (st->tile_glare[tidx] != 0u) continue;
-    p_vis[p] = true;
-    ++n_vis_pil;
-    pq_self[p] = eval_single_pilot_corr(st, prof, phase, f_self, p);
-    max_self_pil = std::max(max_self_pil, pq_self[p]);
-    const double qp = eval_single_pilot_corr(st, prof, phase, f_prev, p);
-    const double qn = eval_single_pilot_corr(st, prof, phase, f_next, p);
-    pq_riv[p] = std::max(0.0, std::max(qp, qn));
-  }
-  uint32_t rival_pil_cnt = 0u;
-  const double riv_min_q = std::max(160.0, 0.42 * max_self_pil);
-  for (uint32_t p = 0u; p < kContinuousPilotTiles; ++p) {
-    if (!p_vis[p]) continue;
-    if (pq_riv[p] >= riv_min_q && pq_riv[p] > 1.55 * std::max(0.0, pq_self[p])) {
-      ++rival_pil_cnt;
-    }
-  }
-  if (rival_pil_cnt >= 2u) {
-    any_rival_on_screen = true;
-  }
-
-  std::memset(out_row_q, 0, kContinuousSuperRows * sizeof(double));
-  std::memset(out_row_active, 0, kContinuousSuperRows * sizeof(uint8_t));
-  if (n_vis_pil == 0u) {
-    std::memset(out_tile_q, 0, kContinuousActiveTiles * sizeof(double));
-    std::memset(out_tile_active, 0, kContinuousActiveTiles * sizeof(uint8_t));
-    return;
-  }
-
-  double peak_q = 0.0;
-  double tr_riv[kContinuousActiveTiles] = {};
-  uint8_t tile_has_phase_energy[kContinuousActiveTiles] = {};
-  for (uint32_t tidx = 0u; tidx < kContinuousActiveTiles; ++tidx) {
-    if (st->tile_glare[tidx] != 0u) {
-      out_tile_q[tidx] = 0.0;
-      continue;
-    }
-    // Single-tile orthogonal parity energy check: if this tile was exposed purely during a strong opposite-parity refresh
-    // (short mobile shutter < 6 ms: `rms_orth > 26` while `rms_self < 0.22 * rms_orth`), exclude at 1-tile precision
-    // without penalizing uniform low-contrast 25%-veil + heavy-defocus 50/50 blends where both parities are small!
-    if (st->active_grid_r >= 32u) {
-      const double rms_self = eval_tile_phase_rms(st, prof, tidx, phase);
-      const double rms_orth = eval_tile_phase_rms(st, prof, tidx, 1u - phase);
-      tile_has_phase_energy[tidx] = ((rms_orth > 240.0) && (rms_self < 0.22 * rms_orth)) ? 0u : 1u;
-    } else {
-      tile_has_phase_energy[tidx] = 1u;
-    }
-
-    const double tx = static_cast<double>(kContMap.active[tidx].tx);
-    const double ty = static_cast<double>(kContMap.active[tidx].ty);
-    double num_s = 0.0, num_r = 0.0, den = 0.0;
-    for (uint32_t p = 0u; p < kContinuousPilotTiles; ++p) {
-      if (!p_vis[p]) continue;
-      const uint16_t pt = kContMap.pilot_active_idx[p];
-      const double dx = tx - static_cast<double>(kContMap.active[pt].tx);
-      const double dy = ty - static_cast<double>(kContMap.active[pt].ty);
-      // Tight 2D Gaussian (sigma_x = 1.87 tiles, sigma_y = 1.58 tiles) prevents rival `fseq +/- 2` bleeding across tears!
-      const double d2 = 0.5 * (dx * dx * (1.0 / 3.5) + dy * dy * (1.0 / 2.5));
-      const double w  = (d2 < 18.0) ? std::exp(-d2) : 1e-8;
-      num_s += w * pq_self[p];
-      num_r += w * pq_riv[p];
-      den   += w;
-    }
-    const double qs = (den > 1e-9 && tile_has_phase_energy[tidx] != 0u) ? std::max(0.0, num_s / den) : 0.0;
-    const double qr = (den > 1e-9) ? std::max(0.0, num_r / den) : 0.0;
-    out_tile_q[tidx] = qs;
-    tr_riv[tidx]     = qr;
-    peak_q = std::max(peak_q, qs);
-  }
-
-  // Use 75th-percentile of positive `out_tile_q` rather than `max` so a single outlier pilot never suppresses the screen!
-  double pos_qs[kContinuousActiveTiles];
-  uint32_t n_pos_q = 0u;
-  for (uint32_t tidx = 0u; tidx < kContinuousActiveTiles; ++tidx) {
-    if (out_tile_q[tidx] > 1.0) pos_qs[n_pos_q++] = out_tile_q[tidx];
-  }
-  for (uint32_t i = 1u; i < n_pos_q; ++i) {
-    const double v = pos_qs[i];
-    uint32_t j = i;
-    while (j > 0u && pos_qs[j - 1u] > v) { pos_qs[j] = pos_qs[j - 1u]; --j; }
-    pos_qs[j] = v;
-  }
-  const double ref_q = (n_pos_q > 0u) ? pos_qs[(n_pos_q * 3u) / 4u] : peak_q;
-  if (!any_rival_on_screen && ref_q < 180.0) {
-    for (uint32_t tidx = 0u; tidx < kContinuousActiveTiles; ++tidx) {
-      const uint8_t ok = (st->tile_glare[tidx] == 0u && tile_has_phase_energy[tidx] != 0u) ? 1u : 0u;
-      out_tile_active[tidx] = ok;
-      if (ok != 0u) {
-        out_tile_q[tidx] = std::max(out_tile_q[tidx], 180.0);
-        out_row_active[kContMap.active[tidx].ty] = 1u;
-      }
-    }
-    for (uint32_t ty = 0u; ty < kContinuousSuperRows; ++ty) out_row_q[ty] = 180.0;
-    return;
-  }
-  const double thresh = std::max(90.0, 0.22 * ref_q);
-  // Apply rival-fseq spatial masking ONLY when >= 1 visible pilot genuinely prefers `fseq +/- 2` (`any_rival_on_screen`),
-  // so uniform full-screen VA-LCD ghost tails (`fseq - 2` at ~24% amplitude across all tiles) keep 100% overlap for LCD DFE!
-  uint32_t row_cnt[kContinuousSuperRows] = {};
-  for (uint32_t tidx = 0u; tidx < kContinuousActiveTiles; ++tidx) {
-    if (st->tile_glare[tidx] != 0u || tile_has_phase_energy[tidx] == 0u) {
-      out_tile_active[tidx] = 0u;
-      continue;
-    }
-    const bool beat_rival = !any_rival_on_screen || (out_tile_q[tidx] > 1.65 * tr_riv[tidx]);
-    const bool pass_mag   = (st->active_grid_r < 32u)
-        ? (out_tile_q[tidx] >= 0.15 * peak_q && beat_rival)
-        : (out_tile_q[tidx] >= thresh && beat_rival);
-    out_tile_active[tidx] = pass_mag ? 1u : 0u;
-    const uint32_t ty = kContMap.active[tidx].ty;
-    out_row_q[ty] += out_tile_q[tidx];
-    row_cnt[ty] += 1u;
-    if (pass_mag) out_row_active[ty] = 1u;
-  }
-  for (uint32_t ty = 0u; ty < kContinuousSuperRows; ++ty) {
-    if (row_cnt[ty] > 0u) out_row_q[ty] /= static_cast<double>(row_cnt[ty]);
-  }
-}
-
-static bool try_sync_header_from_visible_pilots(
-    const ContinuousRxState *st, const ScreenRegistration &reg, bool fountain_init, uint32_t fountain_blk_bytes,
-    ContHeaderHyp out_hyps[2]) noexcept {
-  uint32_t vis_pil = 0u;
-  for (uint32_t p = 0u; p < kContinuousPilotTiles; ++p) {
-    if (st->tile_glare[kContMap.pilot_active_idx[p]] == 0u) ++vis_pil;
-  }
-  if (vis_pil == 0u) return false;
-
-  const bool far_m = reg.detected_continuous_far;
-  const bool lrg_m = fountain_init ? (fountain_blk_bytes != kContinuousFineBlockBytes) : reg.detected_adaptive_subblocks;
-  const DpwProfile &prof = select_dpw_profile(far_m);
-
-  double ph_best_q[2] = {};
-  double ph_sec_q[2]  = {};
-  uint32_t ph_best_pair[2] = {};
-  int32_t  ph_best_delta[2] = {};
-  for (uint32_t ph = 0u; ph < 2u; ++ph) {
-    double best_q = 0.0, second_q = 0.0;
-    uint32_t best_pair = 0u;
-    int32_t best_delta = 0;
-
-    const int32_t d_lo = st->has_last_pair ? -4 : 0;
-    const int32_t d_hi = st->has_last_pair ? +8 : 255;
-    for (int32_t d = d_lo; d <= d_hi; ++d) {
-      const int32_t cand_i = st->has_last_pair ? (static_cast<int32_t>(st->last_pair_idx) + d) : d;
-      if (cand_i < 0) continue;
-      const uint32_t pair_c = static_cast<uint32_t>(cand_i);
-      const uint32_t fseq16 = ((pair_c * 2u + ph) & 0xFFFFu);
-      double sum_q = 0.0;
-      for (uint32_t p = 0u; p < kContinuousPilotTiles; ++p) {
-        if (st->tile_glare[kContMap.pilot_active_idx[p]] != 0u) continue;
-        sum_q += eval_single_pilot_corr(st, prof, ph, fseq16, p);
-      }
-      const double mean_q = sum_q / static_cast<double>(vis_pil);
-      if (mean_q > best_q) {
-        second_q = best_q;
-        best_q = mean_q;
-        best_pair = pair_c;
-        best_delta = st->has_last_pair ? d : 0;
-      } else if (mean_q > second_q) {
-        second_q = mean_q;
-      }
-    }
-    ph_best_q[ph] = best_q;
-    ph_sec_q[ph]  = second_q;
-    ph_best_pair[ph]  = best_pair;
-    ph_best_delta[ph] = best_delta;
-  }
-
-  const double peak_both = std::max(ph_best_q[0], ph_best_q[1]);
-  bool any_found = false;
-  for (uint32_t ph = 0u; ph < 2u; ++ph) {
-    const double min_margin = st->has_last_pair ? 1.55 : 1.80;
-    // Reject phantom noise spikes on unexposed opposite parity (`ph_best_q[ph] < 0.30 * peak_both`)!
-    if (ph_best_q[ph] >= 135.0 &&
-        ph_best_q[ph] >= 0.30 * peak_both &&
-        ph_best_q[ph] >= min_margin * std::max(25.0, ph_sec_q[ph])) {
-      out_hyps[ph].valid       = true;
-      out_hyps[ph].pair_idx    = ph_best_pair[ph];
-      out_hyps[ph].fseq        = ph_best_pair[ph] * 2u + ph;
-      out_hyps[ph].far_profile = far_m;
-      out_hyps[ph].large_block = lrg_m;
-      out_hyps[ph].pair_delta  = ph_best_delta[ph];
-      out_hyps[ph].rms         = ph_best_q[ph];
-      any_found = true;
-    }
-  }
-  return any_found;
-}
-
-// Row-gated & rank-adaptive temporal LCD / VA-LCD ghost cancellation:
-// Only runs on visible unglared tiles whose row `ty` actually had temporal overlap (`row_active[ph_first] && row_active[ph_second]`)!
-__attribute__((noinline)) static void apply_temporal_lcd_dfe_to_tiles(
-    airgap_receiver_t *r, ContinuousRxState *st,
-    uint32_t ph_first, uint32_t fseq_first, bool far_mode,
-    double u_r, double u_f, double c_p) noexcept {
-  const uint32_t ph_second = 1u - ph_first;
-  const uint32_t fseq_prev = fseq_first - 1u;
-  const bool have_prev_data = st->hist_valid[ph_second] && (st->hist_fseq[ph_second] == fseq_prev);
-  if (!have_prev_data) return;
-  const bool have_first_data = st->hist_valid[ph_first] && (st->hist_fseq[ph_first] == fseq_first);
-
-  double w_r = 0.0, e_r = 0.0, w_f = 0.0, e_f = 0.0;
-  lcd_rc_coeffs(u_r, &w_r, &e_r);
-  lcd_rc_coeffs(u_f, &w_f, &e_f);
-
-  const uint32_t R = st->active_grid_r;
-  const uint32_t step64 = 64u / R;
-
-  for (uint32_t tidx = 0u; tidx < kContinuousActiveTiles; ++tidx) {
-    if (st->tile_glare[tidx] != 0u) continue;
-    if (st->tile_active_2d[ph_first][tidx] == 0u || st->tile_active_2d[ph_second][tidx] == 0u) continue;
-
-    synthesize_tile_from_history(
-        st, tidx, ph_second, fseq_prev & 0xFFFFu,
-        st->hist_far[ph_second], true, st->dfe_c4[0], st->dfe_f[0]);
-
-    if (c_p > 0.15) {
-      synthesize_tile_from_history(
-          st, tidx, ph_first, fseq_first & 0xFFFFu,
-          have_first_data ? st->hist_far[ph_first] : far_mode,
-          have_first_data, st->dfe_c4[1], st->dfe_f[1]);
-    }
-
-    const int16_t *src = st->tile_in_q12 + static_cast<size_t>(tidx) * 4096u;
-    for (uint32_t ry = 0u; ry < R; ++ry) {
-      const uint32_t ly = ry * step64;
-      const uint32_t by = ly >> 2u;
-      const float *f0 = st->dfe_f[0] + ly * 64u;
-      const float *f1 = st->dfe_f[1] + ly * 64u;
-      const int16_t *srow = src + ry * R;
-      int16_t *erow = st->eq_tile + ry * R;
-      for (uint32_t rx = 0u; rx < R; ++rx) {
-        const uint32_t lx = rx * step64;
-        const uint32_t bidx = by * 16u + (lx >> 2u);
-        const float c0 = st->dfe_c4[0][bidx];
-        const double x_prev = std::clamp(static_cast<double>(c0 + (1.0f - std::abs(c0)) * f0[lx]), -1.0, 1.0);
-        const double m_prev = 0.5 + 0.5 * x_prev;
-        double m_first = 0.5;
-        if (c_p > 0.15) {
-          const float c1 = st->dfe_c4[1][bidx];
-          const double x_first = std::clamp(static_cast<double>(c1 + (1.0f - std::abs(c1)) * f1[lx]), -1.0, 1.0);
-          m_first = 0.5 + 0.5 * x_first;
-        }
-        const double q_clean = cancel_lcd_ghost_q12(
-            static_cast<double>(srow[rx]), m_prev, m_first, w_r, e_r, w_f, e_f, c_p);
-        erow[rx] = clamp2044(static_cast<int32_t>(std::lround(q_clean)));
-      }
-    }
-    run_dpw_tree_adaptive(r, R, st->eq_tile, st->tile_modes + static_cast<size_t>(tidx) * 4096u);
-  }
-}
-
-__attribute__((noinline)) static void process_continuous_phase_hypothesis(
-    airgap_receiver_t *r,
-    ContinuousRxState *st,
-    const ScreenRegistration &reg,
-    const ContHeaderHyp &hyp,
-    uint32_t phase,
-    airgap_frame_stats_t *stats,
-    double *inout_snr_db_acc,
-    uint32_t *inout_snr_cnt) noexcept {
-  (void)reg;
-  const uint32_t pair_idx  = hyp.pair_idx;
-  const uint32_t fseq16    = hyp.fseq & 0xFFFFu;
-  const DpwProfile &prof   = select_dpw_profile(hyp.far_profile);
-  const bool fine_blk      = r->fountain_initialized
-      ? (r->block_bytes == kContinuousFineBlockBytes)
-      : !hyp.large_block;
-  const uint8_t lblk_tag   = fine_blk ? 0u : 1u;
-  const uint32_t n_cw_ldpc = fine_blk ? 1u : 4u;
-  const uint32_t ldpc_bits = n_cw_ldpc * 2048u;
-  const uint32_t grid_r    = st->active_grid_r;
-  const uint32_t max_coarse_lvl = (grid_r >= 16u) ? 3u : 2u;
-
-  std::memset(st->hist_mtf[phase], 0, sizeof(st->hist_mtf[phase]));
-  std::memset(
-      (phase == 0u) ? st->hist_even_bits : st->hist_odd_bits,
-      0,
-      (phase == 0u) ? kEvenHistBytes : kOddHistBytes);
-  st->hist_fseq[phase]  = hyp.fseq;
-  st->hist_far[phase]   = hyp.far_profile;
-  st->hist_valid[phase] = true;
-  double q_ref0 = 0.0;
-
-  estimate_rolling_shutter_2d_envelope(
-      st, hyp, phase, st->row_q[phase], st->row_active[phase],
-      st->tile_q_2d[phase], st->tile_active_2d[phase]);
-  double act_tqs[kContinuousActiveTiles];
-  uint32_t active_tile_cnt = 0u;
-  uint32_t in_cam_tile_cnt = 0u;
-  for (uint32_t tidx = 0u; tidx < kContinuousActiveTiles; ++tidx) {
-    if (st->tile_glare[tidx] == 0u) ++in_cam_tile_cnt;
-    if (st->tile_active_2d[phase][tidx] != 0u) {
-      act_tqs[active_tile_cnt++] = st->tile_q_2d[phase][tidx];
-    }
-  }
-  for (uint32_t i = 1u; i < active_tile_cnt; ++i) {
-    const double v = act_tqs[i];
-    uint32_t j = i;
-    while (j > 0u && act_tqs[j - 1u] > v) { act_tqs[j] = act_tqs[j - 1u]; --j; }
-    act_tqs[j] = v;
-  }
-  const double plateau_tile_q = (active_tile_cnt > 0u)
-      ? std::max(1.0, 0.85 * act_tqs[(active_tile_cnt * 7u) / 10u])
-      : 0.0;
-  const bool force_all_tiles = (st->active_grid_r < 32u) || (active_tile_cnt == 0u);
-  if (!force_all_tiles && active_tile_cnt == 0u) {
-    return;
-  }
-  const uint32_t eff_tile_num = force_all_tiles ? std::max(1u, in_cam_tile_cnt) : active_tile_cnt;
-  const uint16_t obs_w13 = static_cast<uint16_t>(
-      std::clamp((eff_tile_num * 13u + (std::max(1u, in_cam_tile_cnt) >> 1u)) / std::max(1u, in_cam_tile_cnt), 1u, 13u));
-  auto tile_is_active = [&](uint16_t tidx) noexcept -> bool {
-    if (st->tile_glare[tidx] != 0u) return false;
-    return force_all_tiles || (st->tile_active_2d[phase][tidx] != 0u);
-  };
-  auto tile_row_weight = [&](uint16_t tidx) noexcept -> double {
-    if (force_all_tiles || plateau_tile_q <= 1.0) return 1.0;
-    return std::clamp(st->tile_q_2d[phase][tidx] / plateau_tile_q, 0.25, 1.00);
-  };
-
-  constexpr uint32_t GW = kContinuousSuperCols * 16u;
-  constexpr uint32_t GH = kContinuousSuperRows * 16u;
-  std::memset(st->chat_grid, 0, sizeof(st->chat_grid));
-
-  auto apply_coarse_step_tile = [&](uint32_t tx, uint32_t ty, uint32_t level, const int8_t *signs) noexcept {
-    const uint32_t M = 1u << level;
-    const uint32_t bstep = 8u >> level;
-    const uint32_t gx0 = tx * 16u;
-    const uint32_t gy0 = ty * 16u;
-    for (uint32_t my = 0u; my < M; ++my) {
-      for (uint32_t mx = 0u; mx < M; ++mx) {
-        const uint32_t sq_idx = my * M + mx;
-        const int32_t s0 = signs[sq_idx];
-        const int32_t s1 = (level == 3u && phase == 0u) ? signs[64u + sq_idx] : s0;
-        const double cur = static_cast<double>(st->chat_grid[(gy0 + my * 2u * bstep) * GW + (gx0 + mx * 2u * bstep)]);
-        const double step = dpw_coarse_step(prof, level, cur);
-        for (uint32_t by = 0u; by < 2u * bstep; ++by) {
-          for (uint32_t bx = 0u; bx < 2u * bstep; ++bx) {
-            const double delta = (phase == 0u)
-                ? (step * static_cast<double>(((bx < bstep) ? +1 : -1) * ((by < bstep) ? s0 : s1)))
-                : (step * static_cast<double>(((by < bstep) ? +1 : -1) * s0));
-            st->chat_grid[(gy0 + my * 2u * bstep + by) * GW + (gx0 + mx * 2u * bstep + bx)] =
-                static_cast<float>(cur + delta);
-          }
-        }
-      }
-    }
-  };
-
-  // Levels l = 0..max_coarse_lvl (L0..L3 or L0..L2 when grid_r == 8)
-  for (uint32_t level = 0u; level <= max_coarse_lvl; ++level) {
-    const uint32_t n_modes = (level == 0u) ? 1u :
-                             ((level == 1u) ? 4u :
-                             ((level == 2u) ? 16u : (phase ? 64u : 128u)));
-    const uint32_t slice_bits = kContinuousDataTiles * n_modes;
-
-    auto coarse_parent_bj = [&](uint16_t tidx, uint32_t m) noexcept -> double {
-      if (level == 0u) return 0.0;
-      const uint32_t M = 1u << level;
-      const uint32_t bstep = 8u >> level;
-      const uint32_t span = 2u * bstep;
-      const uint32_t sq = (level == 3u && phase == 0u) ? (m & 63u) : m;
-      const uint32_t my = sq / M, mx = sq % M;
-      const uint32_t gx0 = static_cast<uint32_t>(kContMap.active[tidx].tx) * 16u + mx * span;
-      const uint32_t gy0 = static_cast<uint32_t>(kContMap.active[tidx].ty) * 16u + my * span +
-                           ((level == 3u && phase == 0u && m >= 64u) ? 1u : 0u);
-      const uint32_t yspan = (level == 3u && phase == 0u) ? 1u : span;
-      const double c_self = static_cast<double>(st->chat_grid[gy0 * GW + gx0]);
-      double acc = 0.0;
-      if (phase == 0u) {
-        for (uint32_t ry = 0u; ry < yspan; ++ry) {
-          const uint32_t gy = gy0 + ry;
-          const double cl = (gx0 > 0u) ? static_cast<double>(st->chat_grid[gy * GW + gx0 - 1u]) : 0.0;
-          const double cr = (gx0 + span < GW) ? static_cast<double>(st->chat_grid[gy * GW + gx0 + span]) : 0.0;
-          acc += (cl - c_self) - (cr - c_self);
-        }
-        return acc / static_cast<double>(yspan);
-      }
-      for (uint32_t rx = 0u; rx < span; ++rx) {
-        const uint32_t gx = gx0 + rx;
-        const double ct = (gy0 > 0u) ? static_cast<double>(st->chat_grid[(gy0 - 1u) * GW + gx]) : 0.0;
-        const double cb = (gy0 + yspan < GH) ? static_cast<double>(st->chat_grid[(gy0 + yspan) * GW + gx]) : 0.0;
-        acc += (ct - c_self) - (cb - c_self);
-      }
-      return acc / static_cast<double>(span);
-    };
-
-    double leak_c = 0.0;
-    if (level > 0u) {
-      double g_init = 0.0;
-      uint32_t p_cnt = 0u;
-      for (uint32_t p = 0u; p < kContinuousPilotTiles; ++p) {
-        const uint16_t tidx = kContMap.pilot_active_idx[p];
-        if (!tile_is_active(tidx)) continue;
-        const int16_t *tm = st->tile_modes + static_cast<size_t>(tidx) * 4096u;
-        for (uint32_t m = 0u; m < n_modes; ++m) {
-          const double y = read_dpw_mode(tm, level, phase, m);
-          const double s = static_cast<double>(bit_to_sign(cont_pilot_bit(fseq16, level, p, m)));
-          g_init += y * s;
-          ++p_cnt;
-        }
-      }
-      if (p_cnt >= n_modes * 2u) {
-        g_init /= static_cast<double>(p_cnt);
-        double num_bj = 0.0, den_bj = 0.0;
-        for (uint32_t p = 0u; p < kContinuousPilotTiles; ++p) {
-          const uint16_t tidx = kContMap.pilot_active_idx[p];
-          if (!tile_is_active(tidx)) continue;
-          const int16_t *tm = st->tile_modes + static_cast<size_t>(tidx) * 4096u;
-          const double g_t = g_init * tile_row_weight(tidx);
-          for (uint32_t m = 0u; m < n_modes; ++m) {
-            const double y = read_dpw_mode(tm, level, phase, m);
-            const double s = static_cast<double>(bit_to_sign(cont_pilot_bit(fseq16, level, p, m)));
-            const double bj = coarse_parent_bj(tidx, m);
-            num_bj += (y - g_t * s) * bj;
-            den_bj += bj * bj;
-          }
-        }
-        if (den_bj > 1.0) {
-          leak_c = std::clamp(num_bj / den_bj, 0.0, 2400.0);
-        }
-      }
-    }
-
-    auto obs_coarse = [&](uint16_t tidx, uint32_t m) noexcept -> double {
-      const int16_t *tm = st->tile_modes + static_cast<size_t>(tidx) * 4096u;
-      return read_dpw_mode(tm, level, phase, m) - leak_c * coarse_parent_bj(tidx, m);
-    };
-
-    double gain_z[4] = {}, var_z[4] = {}, llr_sc_z[4] = {}, llr_sc_bnd_z[4] = {};
-    uint32_t cnt_z[4] = {};
-
-    for (uint32_t p = 0u; p < kContinuousPilotTiles; ++p) {
-      const uint16_t tidx = kContMap.pilot_active_idx[p];
-      if (!tile_is_active(tidx)) continue;
-      const uint32_t z = kContMap.active[tidx].zone;
-      for (uint32_t m = 0u; m < n_modes; ++m) {
-        const double y = obs_coarse(tidx, m);
-        const double s = static_cast<double>(bit_to_sign(cont_pilot_bit(fseq16, level, p, m)));
-        gain_z[z] += (y / tile_row_weight(tidx)) * s;
-        cnt_z[z] += 1u;
-      }
-    }
-    const uint32_t tot_cnt = cnt_z[0] + cnt_z[1] + cnt_z[2] + cnt_z[3];
-    double gain_avg = (tot_cnt > 0u) ? ((gain_z[0] + gain_z[1] + gain_z[2] + gain_z[3]) / tot_cnt) : 0.0;
-    double snr_lin = 0.0;
-    const uint32_t min_pil_samples = (level == 0u) ? 1u : n_modes;
-    const bool cal_ok = (tot_cnt >= min_pil_samples) && (gain_avg > 4.0);
-    if (cal_ok) {
-      for (uint32_t z = 0u; z < 4u; ++z) {
-        gain_z[z] = (cnt_z[z] >= std::max(2u, n_modes)) ? (gain_z[z] / cnt_z[z]) : gain_avg;
-      }
-      double vint_all = 0.0, vbnd_all = 0.0;
-      uint32_t cint_all = 0u, cbnd_all = 0u;
-      for (uint32_t p = 0u; p < kContinuousPilotTiles; ++p) {
-        const uint16_t tidx = kContMap.pilot_active_idx[p];
-        if (!tile_is_active(tidx)) continue;
-        const uint32_t z = kContMap.active[tidx].zone;
-        const double g_eff = gain_z[z] * tile_row_weight(tidx);
-        for (uint32_t m = 0u; m < n_modes; ++m) {
-          const double y = obs_coarse(tidx, m);
-          const double s_p = static_cast<double>(bit_to_sign(cont_pilot_bit(fseq16, level, p, m)));
-          const double e = y - g_eff * s_p;
-          const double e2 = e * e;
-          var_z[z] += e2;
-          if (std::abs(coarse_parent_bj(tidx, m)) < 0.05) { vint_all += e2; ++cint_all; }
-          else { vbnd_all += e2; ++cbnd_all; }
-        }
-      }
-      const double raw_var_all = (var_z[0] + var_z[1] + var_z[2] + var_z[3]) / tot_cnt;
-      const double var_all = (tot_cnt <= 2u) ? std::max(raw_var_all, 0.04 * gain_avg * gain_avg) : raw_var_all;
-      const double r_int = (cint_all >= 16u && var_all > 1.0) ? std::clamp((vint_all / cint_all) / var_all, 0.35, 1.50) : 1.0;
-      const double r_bnd = (cbnd_all >= 16u && var_all > 1.0) ? std::clamp((vbnd_all / cbnd_all) / var_all, 0.65, 3.00) : 1.0;
-      snr_lin = (gain_avg * gain_avg) / std::max(16.0, var_all);
-      if (snr_lin > 0.01) {
-        r->diag.level_snr_db[level] = std::max(r->diag.level_snr_db[level], 10.0 * std::log10(snr_lin));
-      }
-      if (level == 2u) {
-        // Measure raw per-vertical-band SNR across ALL visible (non-cropped, non-glared) pilots in band `vb`
-        // so a horizontal rolling-shutter tear band directly shows its ~3-6 dB bimodal dip in diagnostics!
-        for (uint32_t vb = 0u; vb < 4u; ++vb) {
-          double bg_raw = 0.0, bv_raw = 0.0;
-          uint32_t bc_raw = 0u;
-          for (uint32_t p = 0u; p < kContinuousPilotTiles; ++p) {
-            const uint16_t tidx = kContMap.pilot_active_idx[p];
-            if (st->tile_glare[tidx] != 0u) continue;
-            const uint32_t ty = kContMap.active[tidx].ty;
-            const uint32_t p_vb = (ty <= 2u) ? 0u : ((ty <= 5u) ? 1u : ((ty <= 9u) ? 2u : 3u));
-            if (p_vb != vb) continue;
-            for (uint32_t m = 0u; m < n_modes; ++m) {
-              const double y = obs_coarse(tidx, m);
-              const double s_p = static_cast<double>(bit_to_sign(cont_pilot_bit(fseq16, level, p, m)));
-              bg_raw += y * s_p;
-              ++bc_raw;
-            }
-          }
-          if (bc_raw >= 16u) {
-            bg_raw /= static_cast<double>(bc_raw);
-            for (uint32_t p = 0u; p < kContinuousPilotTiles; ++p) {
-              const uint16_t tidx = kContMap.pilot_active_idx[p];
-              if (st->tile_glare[tidx] != 0u) continue;
-              const uint32_t ty = kContMap.active[tidx].ty;
-              const uint32_t p_vb = (ty <= 2u) ? 0u : ((ty <= 5u) ? 1u : ((ty <= 9u) ? 2u : 3u));
-              if (p_vb != vb) continue;
-              for (uint32_t m = 0u; m < n_modes; ++m) {
-                const double y = obs_coarse(tidx, m);
-                const double s_p = static_cast<double>(bit_to_sign(cont_pilot_bit(fseq16, level, p, m)));
-                const double e = y - bg_raw * s_p;
-                bv_raw += e * e;
+      for (int by2 = 0; by2 < 4; ++by2) {
+        for (int bx2 = 0; bx2 < 4; ++bx2) {
+          for (int dy = 0; dy < 2; ++dy) {
+            for (int dx = 0; dx < 2; ++dx) {
+              const int cy = by2 * 2 + dy;
+              const int cx = bx2 * 2 + dx;
+              const int ix = (qx == 0) ? (7 - cx) : cx;
+              const int iy = (qy == 0) ? (7 - cy) : cy;
+              const bool is_bull = (ix < 2 && iy < 2);
+              const bool is_beac = (ix == 2 && iy < 2) || (iy == 2 && ix < 2);
+              if (!is_bull && !is_beac) {
+                L.data_cell_cx[qy][qx][k] = static_cast<uint8_t>(cx);
+                L.data_cell_cy[qy][qx][k] = static_cast<uint8_t>(cy);
+                ++k;
               }
             }
-            const double bg_pos = std::max(0.0, bg_raw);
-            const double bv_emp = std::max(16.0, bv_raw / static_cast<double>(bc_raw));
-            const double bsnr = 10.0 * std::log10(std::max(0.01, (bg_pos * bg_pos) / bv_emp));
-            r->diag.band_snr_db[vb] = std::max(r->diag.band_snr_db[vb], bsnr);
           }
         }
       }
-      const double v_scale = (grid_r <= 16u) ? 0.35 : 0.30;
-      for (uint32_t z = 0u; z < 4u; ++z) {
-        const double A = std::max(0.0, gain_z[z]);
-        const double v_emp = (cnt_z[z] >= n_modes * 2u) ? (var_z[z] / cnt_z[z]) : var_all;
-        const double sig2_i = std::max({16.0, v_scale * v_emp * r_int, 0.035 * A * A});
-        const double sig2_b = std::max({16.0, v_scale * v_emp * r_bnd, 0.035 * A * A});
-        llr_sc_z[z]     = 369.3299304675746 * (2.0 * A / sig2_i);
-        llr_sc_bnd_z[z] = 369.3299304675746 * (2.0 * A / sig2_b);
+    }
+  }
+
+  const int8_t kDx[16] = {-12, -4, +4, +12, +20, +20, +20, +20, +12, +4, -4, -12, -20, -20, -20, -20};
+  const int8_t kDy[16] = {-20, -20, -20, -20, -12, -4, +4, +12, +20, +20, +20, +20, +12, +4, -4, -12};
+  for (int i = 0; i < 16; ++i) {
+    L.beacon_off_dx[i] = kDx[i];
+    L.beacon_off_dy[i] = kDy[i];
+  }
+
+  for (int r = 0; r < 8; ++r) {
+    for (int c = 0; c < 8; ++c) {
+      const unsigned v = static_cast<unsigned>(r & c);
+      const unsigned pc = (v & 1u) + ((v >> 1u) & 1u) + ((v >> 2u) & 1u);
+      L.H8[r][c] = (pc & 1u) ? int8_t{-1} : int8_t{+1};
+    }
+  }
+
+  for (uint32_t h = 0u; h < kNumHubs; ++h) {
+    for (uint32_t attempt = 0u; attempt < 256u; ++attempt) {
+      const uint64_t w = splitmix64_ce(
+          (static_cast<uint64_t>(kLatticeSeed) << 32u) | (h * 257u + attempt));
+      int pos_cnt = 0;
+      for (int b = 0; b < 8; ++b) {
+        const int8_t s = ((w >> b) & 1ULL) ? int8_t{+1} : int8_t{-1};
+        L.static_coord_signs[h][b] = s;
+        if (s > 0) ++pos_cnt;
       }
-      const double q_est = gain_avg / dpw_mode_unit_scale(prof, level, phase);
-      if (level == 0u) {
-        q_ref0 = std::max(1.0, q_est);
-        st->hist_mtf[phase][0] = 1.0f;
-      } else if (q_ref0 > 0.0) {
-        const double rel = std::sqrt(std::clamp(q_est / q_ref0, 0.0, 1.0));
-        const double rel_w = (snr_lin >= 2.5) ? rel : (rel * (snr_lin / (1.0 + snr_lin)));
-        st->hist_mtf[phase][level] = static_cast<float>(std::clamp(rel_w, 0.0, 1.0));
+      if (pos_cnt >= 3 && pos_cnt <= 5) break;
+    }
+    const uint64_t wd = splitmix64_ce(
+        (static_cast<uint64_t>(kLatticeSeed ^ 0x5A5AA5A5u) << 32u) | (h * 131u + 7u));
+    for (int b = 0; b < 8; ++b) {
+      L.dyn_scramble_signs[h][b] = ((wd >> b) & 1ULL) ? int8_t{+1} : int8_t{-1};
+    }
+  }
+
+  for (uint32_t ep = 0u; ep < 512u; ++ep) {
+    for (uint32_t h = 0u; h < kNumHubs; ++h) {
+      if (ep == 0u) {
+        L.epoch_hub_signs[ep][h] = int8_t{+1};
+      } else {
+        const uint64_t we = splitmix64_ce((static_cast<uint64_t>(ep) << 16u) ^ (h * 0x9E37u + 0x4147u));
+        L.epoch_hub_signs[ep][h] = (we & 1ULL) ? int8_t{+1} : int8_t{-1};
       }
     }
+  }
 
-    if (!r->transfer_complete && cal_ok &&
-        snr_lin >= ((level <= 1u) ? 0.03 : ((level == 2u) ? 0.08 : 0.22))) {
-      if (snr_lin >= 0.25) {
-        *inout_snr_db_acc += 10.0 * std::log10(snr_lin);
-        *inout_snr_cnt += 1u;
+  for (uint32_t t = 0u; t < kNumTiles; ++t) {
+    L.tile_far_q[t] = int8_t{-1};
+    L.tile_far_ti[t] = 0u;
+  }
+  const uint8_t qx0[6] = {1u, 5u, 9u, 13u, 17u, 21u};
+  const uint8_t qy0[3] = {0u, 5u, 10u};
+  for (int qv = 0; qv < 3; ++qv) {
+    for (int qu = 0; qu < 6; ++qu) {
+      const int qidx = qv * 6 + qu;
+      for (int dy = 0; dy < 4; ++dy) {
+        for (int dx = 0; dx < 4; ++dx) {
+          const uint8_t tx_c = static_cast<uint8_t>(qx0[qu] + dx);
+          const uint8_t ty_c = static_cast<uint8_t>(qy0[qv] + dy);
+          const int ti = dy * 4 + dx;
+          L.far_quad_tx[qidx][ti] = tx_c;
+          L.far_quad_ty[qidx][ti] = ty_c;
+          const uint32_t tidx = static_cast<uint32_t>(ty_c) * kTilesX + tx_c;
+          L.tile_far_q[tidx]  = static_cast<int8_t>(qidx);
+          L.tile_far_ti[tidx] = static_cast<uint8_t>(ti);
+        }
       }
-      for (uint32_t d = 0u; d < kContinuousDataTiles; ++d) {
-        const uint16_t tidx = kContMap.data_active_idx[d];
-        if (!tile_is_active(tidx)) {
-          std::memset(st->slice_llr + d * n_modes, 0, n_modes * sizeof(int16_t));
+    }
+  }
+
+  for (int dy = -16; dy < 16; ++dy) {
+    const double fy = static_cast<double>(dy) + 0.5;
+    for (int dx = -16; dx < 16; ++dx) {
+      const double fx = static_cast<double>(dx) + 0.5;
+      const double r = sqrt_ce(fx * fx + fy * fy);
+      double v = 0.0;
+      if (r <= 5.0) {
+        v = -1.0;
+      } else if (r <= 10.8) {
+        double t1 = (r - 4.65) / 0.7;
+        if (t1 < 0.0) t1 = 0.0;
+        if (t1 > 1.0) t1 = 1.0;
+        double t2 = (11.15 - r) / 0.7;
+        if (t2 < 0.0) t2 = 0.0;
+        if (t2 > 1.0) t2 = 1.0;
+        const double tm = (t1 < t2) ? t1 : t2;
+        v = -1.0 + 2.0 * tm;
+      } else if (r <= 15.6) {
+        double t3 = (15.95 - r) / 0.7;
+        if (t3 < 0.0) t3 = 0.0;
+        if (t3 > 1.0) t3 = 1.0;
+        v = -1.0 * t3;
+      }
+      int32_t q = static_cast<int32_t>(v * 4096.0 + (v >= 0.0 ? 0.5 : -0.5));
+      if (q < -4096) q = -4096;
+      if (q > 4096) q = 4096;
+      L.bullseye_q12[dy + 16][dx + 16] = static_cast<int16_t>(q);
+    }
+  }
+  return L;
+}
+
+static constexpr LatticeConstTables kLatticeTables = build_lattice_tables();
+
+// ============================================================================
+// Packet Whitening, Session-Keyed CRC-32C & TPC(16,11,4)^2 Fixed-Point Codec
+// ============================================================================
+static constexpr uint32_t kFrameSlotStride = 1072u;
+static constexpr uint32_t kMaxDataPktId    = 1072u * 7820u; // 8,383,040 < kManifestBit (0x800000)
+
+static inline uint32_t exact_noncolliding_tpc_id(uint32_t full_fseq, uint32_t slot_in_frame) noexcept {
+  return static_cast<uint32_t>(
+      (static_cast<uint64_t>(full_fseq) * kFrameSlotStride + slot_in_frame) % kMaxDataPktId);
+}
+
+static inline uint32_t unit_salt_for(uint32_t fseq_any, uint32_t shell, uint32_t unit_idx) noexcept {
+  return ((fseq_any & 4095u) << 14u) ^ (shell << 11u) ^ unit_idx;
+}
+
+static inline void whiten_msg15(uint8_t msg[15], uint32_t key_seed, uint32_t unit_salt) noexcept {
+  const uint64_t k0 = splitmix64_rt((static_cast<uint64_t>(key_seed) << 32u) | unit_salt);
+  const uint64_t k1 = splitmix64_rt(k0 ^ 0xA5A5F0F012345678ULL);
+  for (uint32_t i = 0u; i < 8u; ++i) msg[i] ^= static_cast<uint8_t>((k0 >> (i * 8u)) & 0xFFu);
+  for (uint32_t i = 0u; i < 7u; ++i) msg[8u + i] ^= static_cast<uint8_t>((k1 >> (i * 8u)) & 0xFFu);
+}
+
+static inline void pack_verified_msg15(
+    uint32_t pkt_id, const uint8_t payload8[8],
+    uint32_t key_seed, uint32_t unit_salt,
+    uint8_t out_msg15[15]) noexcept {
+  std::memcpy(out_msg15, payload8, 8u);
+  out_msg15[8]  = static_cast<uint8_t>(pkt_id & 0xFFu);
+  out_msg15[9]  = static_cast<uint8_t>((pkt_id >> 8u) & 0xFFu);
+  out_msg15[10] = static_cast<uint8_t>((pkt_id >> 16u) & 0xFFu);
+
+  const uint8_t seed_le[4] = {
+      static_cast<uint8_t>(key_seed & 0xFFu),
+      static_cast<uint8_t>((key_seed >> 8u) & 0xFFu),
+      static_cast<uint8_t>((key_seed >> 16u) & 0xFFu),
+      static_cast<uint8_t>((key_seed >> 24u) & 0xFFu)};
+  uint32_t crc = airgap_crc32c(0u, seed_le, 4u);
+  crc = airgap_crc32c(crc, out_msg15, 11u);
+  out_msg15[11] = static_cast<uint8_t>(crc & 0xFFu);
+  out_msg15[12] = static_cast<uint8_t>((crc >> 8u) & 0xFFu);
+  out_msg15[13] = static_cast<uint8_t>((crc >> 16u) & 0xFFu);
+  out_msg15[14] = static_cast<uint8_t>((crc >> 24u) & 0xFFu);
+
+  whiten_msg15(out_msg15, key_seed, unit_salt);
+}
+
+static inline bool unpack_and_verify_msg15(
+    const uint8_t raw_msg15[15],
+    uint32_t key_seed, uint32_t unit_salt,
+    uint32_t &out_pkt_id, uint8_t out_payload8[8]) noexcept {
+  uint8_t buf[15];
+  std::memcpy(buf, raw_msg15, 15u);
+  whiten_msg15(buf, key_seed, unit_salt);
+
+  const uint32_t pkt_id = static_cast<uint32_t>(buf[8]) |
+                          (static_cast<uint32_t>(buf[9]) << 8u) |
+                          (static_cast<uint32_t>(buf[10]) << 16u);
+  const uint32_t rx_crc = static_cast<uint32_t>(buf[11]) |
+                          (static_cast<uint32_t>(buf[12]) << 8u) |
+                          (static_cast<uint32_t>(buf[13]) << 16u) |
+                          (static_cast<uint32_t>(buf[14]) << 24u);
+  const uint8_t seed_le[4] = {
+      static_cast<uint8_t>(key_seed & 0xFFu),
+      static_cast<uint8_t>((key_seed >> 8u) & 0xFFu),
+      static_cast<uint8_t>((key_seed >> 16u) & 0xFFu),
+      static_cast<uint8_t>((key_seed >> 24u) & 0xFFu)};
+  uint32_t exp_crc = airgap_crc32c(0u, seed_le, 4u);
+  exp_crc = airgap_crc32c(exp_crc, buf, 11u);
+  if (rx_crc != exp_crc) return false;
+
+  out_pkt_id = pkt_id;
+  std::memcpy(out_payload8, buf, 8u);
+  return true;
+}
+
+static inline void tpc16_encode_signs224(const uint8_t msg15[15], int8_t out_signs224[224]) noexcept {
+  uint16_t d_rows[11] = {};
+  for (int b = 0; b < 120; ++b) {
+    const uint8_t bit = (msg15[b >> 3] >> (7 - (b & 7))) & 1u;
+    if (bit) d_rows[b / 11] |= static_cast<uint16_t>(1u << (b % 11));
+  }
+  uint16_t grid[16] = {};
+  for (int r = 0; r < 11; ++r) {
+    grid[Tpc16ConstTables::kDataPos[r]] = kTpc16Tables.encode_lut[d_rows[r]];
+  }
+  for (int c = 0; c < 16; ++c) {
+    uint16_t col_d = 0u;
+    for (int r = 0; r < 11; ++r) {
+      if ((grid[Tpc16ConstTables::kDataPos[r]] >> c) & 1u) col_d |= static_cast<uint16_t>(1u << r);
+    }
+    const uint16_t col_cw = kTpc16Tables.encode_lut[col_d];
+    for (int r = 0; r < 16; ++r) {
+      if ((col_cw >> r) & 1u) grid[r] |= static_cast<uint16_t>(1u << c);
+    }
+  }
+  for (uint32_t i = 0u; i < 224u; ++i) {
+    const uint8_t pos = kTpc16Tables.perm224_to_256[i];
+    const uint8_t bit = (grid[pos >> 4u] >> (pos & 15u)) & 1u;
+    out_signs224[i] = bit ? int8_t{-1} : int8_t{+1};
+  }
+}
+
+static inline void tpc16_encode_packed_bits28(const uint8_t msg15[15], uint8_t out_bits28[28]) noexcept {
+  int8_t signs[224];
+  tpc16_encode_signs224(msg15, signs);
+  std::memset(out_bits28, 0, 28u);
+  for (uint32_t i = 0u; i < 224u; ++i) {
+    if (signs[i] < 0) {
+      out_bits28[i >> 3u] |= static_cast<uint8_t>(1u << (i & 7u));
+    }
+  }
+}
+
+static inline int32_t fast_round_i32(float x) noexcept {
+  return static_cast<int32_t>(x + (x >= 0.0f ? 0.5f : -0.5f));
+}
+
+static inline int32_t fast_round_d32(double x) noexcept {
+  return static_cast<int32_t>(x + (x >= 0.0 ? 0.5 : -0.5));
+}
+
+static inline float packed_tx_sign(const uint8_t bits28[28], uint32_t idx) noexcept {
+  return ((bits28[idx >> 3u] >> (idx & 7u)) & 1u) ? -1.0f : +1.0f;
+}
+
+static bool tpc16_decode_soft224_i8(
+    const airgap::kernels::KernelTable *kt,
+    const int8_t llr224[224],
+    uint8_t out_msg15[15]) noexcept {
+  int32_t max_a = 1;
+  for (uint32_t i = 0u; i < 224u; ++i) {
+    const int32_t a = std::abs(static_cast<int32_t>(llr224[i]));
+    if (a > max_a) max_a = a;
+  }
+  int16_t llr_q5[256] = {};
+  for (uint32_t i = 0u; i < 224u; ++i) {
+    const int32_t scaled = (static_cast<int32_t>(llr224[i]) * 256) / max_a;
+    llr_q5[kTpc16Tables.perm224_to_256[i]] = static_cast<int16_t>(scaled);
+  }
+  return kt->tpc16_siso_grid256_q5(llr_q5, out_msg15);
+}
+
+static bool tpc16_decode_soft224_i16(
+    const airgap::kernels::KernelTable *kt,
+    const int16_t llr224[224],
+    uint8_t out_msg15[15]) noexcept {
+  int32_t max_a = 1;
+  for (uint32_t i = 0u; i < 224u; ++i) {
+    const int32_t a = std::abs(static_cast<int32_t>(llr224[i]));
+    if (a > max_a) max_a = a;
+  }
+  int16_t llr_q5[256] = {};
+  for (uint32_t i = 0u; i < 224u; ++i) {
+    const int32_t scaled = (static_cast<int32_t>(llr224[i]) * 256) / max_a;
+    llr_q5[kTpc16Tables.perm224_to_256[i]] = static_cast<int16_t>(scaled);
+  }
+  return kt->tpc16_siso_grid256_q5(llr_q5, out_msg15);
+}
+
+// ============================================================================
+// Sender Scratch Arena (Zero Allocations, Zero .bss)
+// ============================================================================
+struct ContinuousV3TxScratch {
+  int16_t luma_q12[kDispW * kDispH];
+  int8_t  sm1_signs[kNumTiles * 2u];
+  int8_t  s0_signs[kNumTiles * 56u];
+  int8_t  s1_signs[kNumTiles * 112u];
+  int8_t  s2_signs[kNumTiles * 448u];
+  uint8_t wh_block_buf[1024];
+  uint32_t cached_wh_pid;
+  bool     has_cached_wh;
+};
+
+// ============================================================================
+// Receiver Compact int8_t / int16_t / uint16_t Workspace Arenas (<= 4.8 MiB @ 1080x768!)
+// ============================================================================
+struct RawPeak {
+  uint16_t bx;
+  uint16_t by;
+  uint16_t r3;
+  uint16_t pad;
+  float    d_in;
+};
+
+struct BullCand {
+  float cx;
+  float cy;
+  float rad;
+  float score;
+  float l_black;
+  float l_white;
+};
+
+struct RelNode {
+  uint32_t cid;
+  int16_t  du;
+  int16_t  dv;
+  float    e_ux;
+  float    e_uy;
+  float    e_vx;
+  float    e_vy;
+};
+
+struct NodeCoordObs {
+  int16_t ru;
+  int16_t rv;
+  uint8_t valid;
+  float   obs[8];
+};
+
+struct IndexedHub {
+  int16_t  u;
+  int16_t  v;
+  uint8_t  glare_bad;
+  float    cx;
+  float    cy;
+  float    l_black;
+  float    l_white;
+  uint32_t q_main;
+  uint32_t q_alt;
+  float    w_main;
+  float    w_alt;
+  float    w_prev;
+  float    noise_std;
+};
+
+struct ConvergedUnit {
+  uint16_t ring_kind;
+  uint16_t unit_idx;
+  uint32_t slot_idx;
+  uint32_t q_fseq;
+  uint8_t  raw_msg15[15];
+};
+
+struct ContinuousV3TransientHdr {
+  IndexedHub    idx_nodes[128];
+  IndexedHub    clean_nodes[128];
+  float         fit_dx[128];
+  float         fit_dy[128];
+  float         fit_cx[128];
+  float         fit_cy[128];
+  float         hub_P8[128][8];
+  uint8_t       hub_detected[kNumHubs];
+  float         hub_res_dx[kNumHubs];
+  float         hub_res_dy[kNumHubs];
+
+  uint8_t       tile_vis[kNumTiles];
+  uint8_t       tile_glared[kNumTiles];
+  float         tile_lblack[kNumTiles];
+  float         tile_lwhite[kNumTiles];
+  float         tile_nstd[kNumTiles];
+  uint32_t      tile_qmain[kNumTiles];
+  uint32_t      tile_qalt[kNumTiles];
+  float         tile_wmain[kNumTiles];
+  float         tile_walt[kNumTiles];
+  float         tile_wprev[kNumTiles];
+};
+
+struct ContinuousV3Phase1Scratch {
+  RawPeak       raw_peaks[4096];
+  BullCand      cands[512];
+  BullCand      dedup_tmp[512];
+  BullCand      saved_coarse[192];
+  RelNode       q_bfs[256];
+  RelNode       best_comp[256];
+  NodeCoordObs  nobs[256];
+  int8_t        bfs_used[512];
+};
+
+struct ContinuousV3Phase2Scratch {
+  alignas(64) int16_t dpw_in[4u * 4096u];
+  alignas(64) int16_t dpw_modes[4u * 4096u];
+  ConvergedUnit conv[1536];
+  uint32_t      num_conv;
+  int8_t        tile_m16_q7[kNumTiles * 672u];
+};
+
+struct UnitSlotI16 {
+  uint32_t fseq;
+  uint8_t  decoded;
+  uint8_t  obs_count;
+  uint16_t pad;
+  uint8_t  tx_bits[28];
+  int16_t  llr[224];
+};
+static_assert(sizeof(UnitSlotI16) == 484u, "484 B int16_t UnitSlot for high-dynamic-range Wiener MRC");
+
+struct UnitSlotI8 {
+  uint32_t fseq;
+  uint8_t  decoded;
+  uint8_t  obs_count;
+  uint16_t pad;
+  uint8_t  tx_bits[28];
+  int8_t   llr[224];
+};
+static_assert(sizeof(UnitSlotI8) == 260u, "Compact 260 B int8_t UnitSlot");
+
+static constexpr uint32_t kTotalSm1Slots = 3u * 4u;
+static constexpr uint32_t kTotalFarSlots = 18u * 4u;
+static constexpr uint32_t kTotalS0Slots  = 91u * 4u;
+static constexpr uint32_t kTotalS1Slots  = 195u * 4u;
+static constexpr uint32_t kS2RingDepth   = 2u;
+static constexpr uint32_t kTotalS2Slots  = (kNumTiles * 2u) * kS2RingDepth;
+
+struct LargeBlockStage {
+  uint32_t wh_pkt_id;
+  uint64_t lo_mask;
+  uint64_t hi_mask;
+  uint8_t  data[1024];
+};
+
+static constexpr uint32_t kLargeStageSlots = 32u;
+static constexpr uint32_t kMaxEarlyPkts    = 512u;
+
+struct ContinuousV3Persistent {
+  uint64_t magic;
+  bool     tracked_valid;
+  bool     last_used_blob;
+  bool     has_last_fseq;
+  bool     epoch_confirmed;
+  uint32_t last_fseq;
+  uint32_t consec_zero_dec;
+  float    est_px_per_tile;
+  double   H[9];
+  float    hub_res_dx[kNumHubs];
+  float    hub_res_dy[kNumHubs];
+
+  int8_t   tile_q4_q5[kNumTiles * 224u];
+  int8_t   prev_tile_q4_q5[kNumTiles * 224u];
+  int16_t  tile_half_dc_q8[kNumTiles * 2u];
+  int16_t  prev_tile_half_dc_q8[kNumTiles * 2u];
+  uint8_t  prev_tile_valid[kNumTiles];
+  uint32_t prev_tile_qmain[kNumTiles];
+  uint32_t prev_tile_qalt[kNumTiles];
+  uint8_t  prev_tile_wmain_q8[kNumTiles];
+  uint8_t  prev_tile_walt_q8[kNumTiles];
+
+  uint32_t num_early;
+  uint32_t early_tpc_id[kMaxEarlyPkts];
+  uint8_t  early_data[kMaxEarlyPkts][8];
+
+  UnitSlotI16 sm1_ring[kTotalSm1Slots];
+  UnitSlotI16 far_ring[kTotalFarSlots];
+  UnitSlotI16 s0_ring[kTotalS0Slots];
+  UnitSlotI16 s1_ring[kTotalS1Slots];
+  UnitSlotI8  s2_ring[kTotalS2Slots];
+};
+
+static constexpr uint64_t kContV3PersistMagic = 0x4147563350455232ULL;
+
+static inline size_t phase1_pyramid_and_ring_bytes(uint32_t max_w, uint32_t max_h) noexcept {
+  const size_t p1_hdr = align_up_64(sizeof(ContinuousV3Phase1Scratch));
+  const size_t w2 = max_w / 2u + 2u, h2 = max_h / 2u + 2u;
+  const size_t w4 = max_w / 4u + 2u, h4 = max_h / 4u + 2u;
+  const size_t w8 = max_w / 8u + 2u, h8 = max_h / 8u + 2u;
+  const size_t pyr_bytes = align_up_64((w2 * h2 + w4 * h4 + w8 * h8) * sizeof(uint16_t));
+  const size_t ring_bytes = align_up_64(32u * static_cast<size_t>(max_w + 2u) * sizeof(uint32_t));
+  return p1_hdr + pyr_bytes + ring_bytes;
+}
+
+static inline size_t phase2_tile_m16_bytes() noexcept {
+  return align_up_64(sizeof(ContinuousV3Phase2Scratch));
+}
+
+// ============================================================================
+// Homography & Affine Solvers + Subpixel Bullseye Refinement
+// ============================================================================
+static bool solve_affine_6dof(
+    const float *dx, const float *dy, const float *cx, const float *cy,
+    uint32_t n, double H_out[9]) noexcept {
+  if (n < 3u) return false;
+  double M[3][3] = {};
+  double bu[3] = {}, bv[3] = {};
+  for (uint32_t i = 0u; i < n; ++i) {
+    const double r[3] = {static_cast<double>(dx[i]), static_cast<double>(dy[i]), 1.0};
+    for (int a = 0; a < 3; ++a) {
+      for (int b = 0; b < 3; ++b) M[a][b] += r[a] * r[b];
+      bu[a] += r[a] * static_cast<double>(cx[i]);
+      bv[a] += r[a] * static_cast<double>(cy[i]);
+    }
+  }
+  double aug[3][5];
+  for (int a = 0; a < 3; ++a) {
+    aug[a][0] = M[a][0]; aug[a][1] = M[a][1]; aug[a][2] = M[a][2];
+    aug[a][3] = bu[a];   aug[a][4] = bv[a];
+  }
+  for (int col = 0; col < 3; ++col) {
+    int piv = col;
+    double best = std::abs(aug[col][col]);
+    for (int r = col + 1; r < 3; ++r) {
+      if (std::abs(aug[r][col]) > best) { best = std::abs(aug[r][col]); piv = r; }
+    }
+    if (best < 1e-9) return false;
+    if (piv != col) {
+      for (int c = col; c < 5; ++c) std::swap(aug[col][c], aug[piv][c]);
+    }
+    const double inv_p = 1.0 / aug[col][col];
+    for (int c = col; c < 5; ++c) aug[col][c] *= inv_p;
+    for (int r = 0; r < 3; ++r) {
+      if (r == col) continue;
+      const double f = aug[r][col];
+      for (int c = col; c < 5; ++c) aug[r][c] -= f * aug[col][c];
+    }
+  }
+  H_out[0] = aug[0][3]; H_out[1] = aug[1][3]; H_out[2] = aug[2][3];
+  H_out[3] = aug[0][4]; H_out[4] = aug[1][4]; H_out[5] = aug[2][4];
+  H_out[6] = 0.0;       H_out[7] = 0.0;       H_out[8] = 1.0;
+  return true;
+}
+
+static bool solve_homography_dlt(
+    const float *dx, const float *dy, const float *cx, const float *cy,
+    uint32_t n, double H_out[9]) noexcept {
+  if (n < 4u) return false;
+  uint32_t max_same_x = 0u, max_same_y = 0u;
+  for (uint32_t i = 0u; i < n; ++i) {
+    uint32_t cx_cnt = 0u, cy_cnt = 0u;
+    for (uint32_t j = 0u; j < n; ++j) {
+      if (std::abs(dx[j] - dx[i]) < 1.0f) ++cx_cnt;
+      if (std::abs(dy[j] - dy[i]) < 1.0f) ++cy_cnt;
+    }
+    max_same_x = std::max(max_same_x, cx_cnt);
+    max_same_y = std::max(max_same_y, cy_cnt);
+  }
+  if ((n - max_same_x) < 2u || (n - max_same_y) < 2u) {
+    return solve_affine_6dof(dx, dy, cx, cy, n, H_out);
+  }
+
+  double mx_d = 0.0, my_d = 0.0, mx_c = 0.0, my_c = 0.0;
+  for (uint32_t i = 0u; i < n; ++i) {
+    mx_d += dx[i]; my_d += dy[i]; mx_c += cx[i]; my_c += cy[i];
+  }
+  const double inv_n = 1.0 / static_cast<double>(n);
+  mx_d *= inv_n; my_d *= inv_n; mx_c *= inv_n; my_c *= inv_n;
+
+  double sd = 0.0, sc = 0.0;
+  for (uint32_t i = 0u; i < n; ++i) {
+    sd += std::sqrt((dx[i] - mx_d) * (dx[i] - mx_d) + (dy[i] - my_d) * (dy[i] - my_d));
+    sc += std::sqrt((cx[i] - mx_c) * (cx[i] - mx_c) + (cy[i] - my_c) * (cy[i] - my_c));
+  }
+  sd = (sd > 1e-6) ? (1.41421356237 * static_cast<double>(n) / sd) : 1.0;
+  sc = (sc > 1e-6) ? (1.41421356237 * static_cast<double>(n) / sc) : 1.0;
+
+  double ATA[8][9] = {};
+  for (uint32_t i = 0u; i < n; ++i) {
+    const double X = (dx[i] - mx_d) * sd;
+    const double Y = (dy[i] - my_d) * sd;
+    const double u = (cx[i] - mx_c) * sc;
+    const double v = (cy[i] - my_c) * sc;
+    const double r0[9] = {X, Y, 1.0, 0.0, 0.0, 0.0, -u * X, -u * Y, -u};
+    const double r1[9] = {0.0, 0.0, 0.0, X, Y, 1.0, -v * X, -v * Y, -v};
+    for (int r = 0; r < 8; ++r) {
+      for (int c = 0; c < 8; ++c) {
+        ATA[r][c] += r0[r] * r0[c] + r1[r] * r1[c];
+      }
+      ATA[r][8] += -(r0[r] * r0[8] + r1[r] * r1[8]);
+    }
+  }
+
+  for (int col = 0; col < 8; ++col) {
+    int piv = col;
+    double best = std::abs(ATA[col][col]);
+    for (int r = col + 1; r < 8; ++r) {
+      if (std::abs(ATA[r][col]) > best) { best = std::abs(ATA[r][col]); piv = r; }
+    }
+    if (best < 1e-11) return false;
+    if (piv != col) {
+      for (int c = col; c < 9; ++c) std::swap(ATA[col][c], ATA[piv][c]);
+    }
+    const double inv_p = 1.0 / ATA[col][col];
+    for (int c = col; c < 9; ++c) ATA[col][c] *= inv_p;
+    for (int r = 0; r < 8; ++r) {
+      if (r == col) continue;
+      const double f = ATA[r][col];
+      for (int c = col; c < 9; ++c) ATA[r][c] -= f * ATA[col][c];
+    }
+  }
+
+  const double Hn[9] = {
+      ATA[0][8], ATA[1][8], ATA[2][8],
+      ATA[3][8], ATA[4][8], ATA[5][8],
+      ATA[6][8], ATA[7][8], 1.0};
+  const double Hd[9] = {
+      Hn[0] * sd, Hn[1] * sd, Hn[2] - sd * (Hn[0] * mx_d + Hn[1] * my_d),
+      Hn[3] * sd, Hn[4] * sd, Hn[5] - sd * (Hn[3] * mx_d + Hn[4] * my_d),
+      Hn[6] * sd, Hn[7] * sd, Hn[8] - sd * (Hn[6] * mx_d + Hn[7] * my_d)};
+  const double inv_sc = 1.0 / sc;
+  H_out[0] = inv_sc * Hd[0] + mx_c * Hd[6];
+  H_out[1] = inv_sc * Hd[1] + mx_c * Hd[7];
+  H_out[2] = inv_sc * Hd[2] + mx_c * Hd[8];
+  H_out[3] = inv_sc * Hd[3] + my_c * Hd[6];
+  H_out[4] = inv_sc * Hd[4] + my_c * Hd[7];
+  H_out[5] = inv_sc * Hd[5] + my_c * Hd[8];
+  H_out[6] = Hd[6];
+  H_out[7] = Hd[7];
+  H_out[8] = Hd[8];
+  return true;
+}
+
+static inline float bilerp_q12_norm(
+    const uint16_t *lin_q12, uint32_t w, uint32_t h, float u, float v) noexcept {
+  u = std::clamp(u, 0.0f, static_cast<float>(w - 1u) - 1e-4f);
+  v = std::clamp(v, 0.0f, static_cast<float>(h - 1u) - 1e-4f);
+  const uint32_t x0 = static_cast<uint32_t>(u);
+  const uint32_t y0 = static_cast<uint32_t>(v);
+  const float fx = u - static_cast<float>(x0);
+  const float fy = v - static_cast<float>(y0);
+  const uint16_t *r0 = lin_q12 + static_cast<size_t>(y0) * w + x0;
+  const uint16_t *r1 = r0 + w;
+  const float v0 = (1.0f - fx) * static_cast<float>(r0[0]) + fx * static_cast<float>(r0[1]);
+  const float v1 = (1.0f - fx) * static_cast<float>(r1[0]) + fx * static_cast<float>(r1[1]);
+  return ((1.0f - fy) * v0 + fy * v1) * (1.0f / 4096.0f);
+}
+
+static inline void project_disp_raw(
+    const double H[9], float X, float Y, float &out_u, float &out_v) noexcept {
+  const double d = H[6] * X + H[7] * Y + H[8];
+  const double inv_d = (std::abs(d) > 1e-9) ? (1.0 / d) : 1.0;
+  out_u = static_cast<float>((H[0] * X + H[1] * Y + H[2]) * inv_d);
+  out_v = static_cast<float>((H[3] * X + H[4] * Y + H[5]) * inv_d);
+}
+
+static inline void project_disp_mesh(
+    const double H[9], const float res_dx[kNumHubs], const float res_dy[kNumHubs],
+    float X, float Y, float &out_u, float &out_v) noexcept {
+  project_disp_raw(H, X, Y, out_u, out_v);
+  const float fu = std::clamp((X - 64.0f) * (1.0f / 128.0f), 0.0f, static_cast<float>(kHubsX - 1u) - 1e-4f);
+  const float fv = std::clamp((Y - 64.0f) * (1.0f / 128.0f), 0.0f, static_cast<float>(kHubsY - 1u) - 1e-4f);
+  const uint32_t u0 = static_cast<uint32_t>(fu);
+  const uint32_t v0 = static_cast<uint32_t>(fv);
+  const float tx = fu - static_cast<float>(u0);
+  const float ty = fv - static_cast<float>(v0);
+
+  const uint32_t i00 = v0 * kHubsX + u0;
+  const uint32_t i10 = i00 + 1u;
+  const uint32_t i01 = i00 + kHubsX;
+  const uint32_t i11 = i01 + 1u;
+
+  const float rx = (1.0f - ty) * ((1.0f - tx) * res_dx[i00] + tx * res_dx[i10]) +
+                   ty * ((1.0f - tx) * res_dx[i01] + tx * res_dx[i11]);
+  const float ry = (1.0f - ty) * ((1.0f - tx) * res_dy[i00] + tx * res_dy[i10]) +
+                   ty * ((1.0f - tx) * res_dy[i01] + tx * res_dy[i11]);
+  out_u += rx;
+  out_v += ry;
+}
+
+static bool refine_bullseye_fullres(
+    const uint16_t *lin_q12, uint32_t full_w, uint32_t full_h,
+    float &cx, float &cy, float &io_rad_full,
+    float &out_lblack, float &out_lwhite,
+    bool low_contrast_blur, int extra_search_px = 0) noexcept {
+  const float rad_full = io_rad_full;
+  if (rad_full < 2.0f || !std::isfinite(cx) || !std::isfinite(cy)) return false;
+  const int fw = static_cast<int>(full_w);
+  const int fh = static_cast<int>(full_h);
+  const bool small_scale = (rad_full <= 5.5f) && !low_contrast_blur;
+  const int r_win_def = std::clamp(static_cast<int>(std::ceil(rad_full * 0.42f)), 1, 24);
+  const int r_win_raw = (extra_search_px > 0 && extra_search_px <= 2)
+      ? extra_search_px
+      : std::max(extra_search_px, r_win_def);
+  const int r_win = small_scale
+      ? std::min(r_win_raw, std::max(2, static_cast<int>(std::ceil(rad_full * (extra_search_px > 0 ? 1.15f : 0.70f)))))
+      : r_win_raw;
+  const int r_mom = small_scale ? 1 : std::clamp(static_cast<int>(std::ceil(rad_full * 0.30f)), 1, 14);
+  const int min_margin = std::max(3, static_cast<int>(std::ceil(rad_full * 0.90f)));
+  if (cx < static_cast<float>(min_margin) || cy < static_cast<float>(min_margin) ||
+      cx >= static_cast<float>(fw - min_margin) ||
+      cy >= static_cast<float>(fh - min_margin)) {
+    return false;
+  }
+  const int ix0 = std::clamp(static_cast<int>(fast_round_i32(cx)), 2, fw - 3);
+  const int iy0 = std::clamp(static_cast<int>(fast_round_i32(cy)), 2, fh - 3);
+
+  float l_min = 1e9f;
+  float best_ring_diff = -1e9f;
+  int min_d2_tie = 1 << 28;
+  int min_x = ix0, min_y = iy0;
+  const int d_ring = std::clamp(static_cast<int>(fast_round_i32(rad_full * 0.48f)), 1, 4);
+  const int y_lo = std::max(d_ring + 1, iy0 - r_win), y_hi = std::min(fh - d_ring - 2, iy0 + r_win);
+  const int x_lo = std::max(d_ring + 1, ix0 - r_win), x_hi = std::min(fw - d_ring - 2, ix0 + r_win);
+  const int r_win2 = r_win * r_win;
+
+  for (int yy = y_lo; yy <= y_hi; ++yy) {
+    const int dy = yy - iy0;
+    const uint16_t *row = lin_q12 + static_cast<size_t>(yy) * full_w;
+    for (int xx = x_lo; xx <= x_hi; ++xx) {
+      const int dx = xx - ix0;
+      const int d2 = dx * dx + dy * dy;
+      if (d2 > r_win2) continue;
+      const float c_v = static_cast<float>(row[xx]) * (1.0f / 4096.0f);
+      if (small_scale || low_contrast_blur) {
+        if (c_v > 0.58f) continue;
+        const uint16_t *r_up = row - static_cast<ptrdiff_t>(d_ring) * full_w;
+        const uint16_t *r_dn = row + static_cast<ptrdiff_t>(d_ring) * full_w;
+        const uint32_t sum8 =
+            static_cast<uint32_t>(r_up[xx - d_ring]) + static_cast<uint32_t>(r_up[xx]) + static_cast<uint32_t>(r_up[xx + d_ring]) +
+            static_cast<uint32_t>(row[xx - d_ring])                                    + static_cast<uint32_t>(row[xx + d_ring]) +
+            static_cast<uint32_t>(r_dn[xx - d_ring]) + static_cast<uint32_t>(r_dn[xx]) + static_cast<uint32_t>(r_dn[xx + d_ring]);
+        const float r_avg  = static_cast<float>(sum8) * (0.125f / 4096.0f);
+        const float r_diff = r_avg - c_v;
+        if (r_diff > best_ring_diff) {
+          best_ring_diff = r_diff;
+          l_min = c_v;
+          min_x = xx;
+          min_y = yy;
+        }
+      } else {
+        if (c_v + (1.5f / 4096.0f) < l_min ||
+            (c_v <= l_min + (1.5f / 4096.0f) && d2 < min_d2_tie)) {
+          if (c_v < l_min) l_min = c_v;
+          min_d2_tie = d2;
+          min_x = xx;
+          min_y = yy;
+        }
+      }
+    }
+  }
+  if (l_min > 0.58f ||
+      ((small_scale || low_contrast_blur) && best_ring_diff < (low_contrast_blur ? 0.012f : 0.030f))) {
+    return false;
+  }
+
+  const float init_thr = (small_scale || low_contrast_blur)
+      ? std::min(0.62f, l_min + 0.45f * best_ring_diff)
+      : std::min(0.66f, l_min + 0.14f);
+  float ccx = static_cast<float>(min_x);
+  float ccy = static_cast<float>(min_y);
+  const int r_mom2 = r_mom * r_mom + 1;
+  const int n_cpasses = small_scale ? 1 : 2;
+  for (int cp = 0; cp < n_cpasses; ++cp) {
+    const int cx_i = std::clamp(static_cast<int>(fast_round_i32(ccx)), 1, fw - 2);
+    const int cy_i = std::clamp(static_cast<int>(fast_round_i32(ccy)), 1, fh - 2);
+    double sw = 0.0, sx = 0.0, sy = 0.0;
+    const int my_lo = std::max(1, cy_i - r_mom), my_hi = std::min(fh - 2, cy_i + r_mom);
+    const int mx_lo = std::max(1, cx_i - r_mom), mx_hi = std::min(fw - 2, cx_i + r_mom);
+    for (int yy = my_lo; yy <= my_hi; ++yy) {
+      const int dy = yy - cy_i;
+      const uint16_t *row = lin_q12 + static_cast<size_t>(yy) * full_w;
+      for (int xx = mx_lo; xx <= mx_hi; ++xx) {
+        const int dx = xx - cx_i;
+        if (dx * dx + dy * dy > r_mom2) continue;
+        const float wgt = init_thr - static_cast<float>(row[xx]) * (1.0f / 4096.0f);
+        if (wgt > 0.0f) {
+          const double w2 = static_cast<double>(wgt * wgt);
+          sw += w2;
+          sx += w2 * static_cast<double>(xx);
+          sy += w2 * static_cast<double>(yy);
+        }
+      }
+    }
+    if (sw > 1e-9) {
+      ccx = static_cast<float>(sx / sw);
+      ccy = static_cast<float>(sy / sw);
+    }
+  }
+
+  static constexpr float kDirX[8] = {1.0f, 0.70710678f, 0.0f, -0.70710678f, -1.0f, -0.70710678f, 0.0f, 0.70710678f};
+  static constexpr float kDirY[8] = {0.0f, 0.70710678f, 1.0f, 0.70710678f, 0.0f, -0.70710678f, -1.0f, -0.70710678f};
+
+  float ray_mid_v[8], ray_out_v[8], ray_rmid[8];
+  float sum_mid = 0.0f, sum_out = 0.0f, sum_rmid = 0.0f;
+  const float r_scan0 = std::max(1.05f, rad_full * 0.24f);
+  const float r_scan1 = std::max(2.35f, rad_full * 1.18f);
+  const float rise_min = low_contrast_blur ? 0.014f : 0.045f;
+
+  for (int k = 0; k < 8; ++k) {
+    float vals[13], rrs[13];
+    int n_samp = 0;
+    float best_v = -1e9f;
+    float argmax_r = 0.50f * rad_full;
+    for (int s = 0; s < 13; ++s) {
+      const float rr = r_scan0 + (r_scan1 - r_scan0) * (static_cast<float>(s) * (1.0f / 12.0f));
+      const float u = ccx + kDirX[k] * rr;
+      const float v = ccy + kDirY[k] * rr;
+      if (u < 1.0f || v < 1.0f ||
+          u >= static_cast<float>(full_w - 2u) || v >= static_cast<float>(full_h - 2u)) {
+        if (n_samp >= 5 && (best_v - l_min) >= rise_min) break;
+        return false;
+      }
+      const float val = bilerp_q12_norm(lin_q12, full_w, full_h, u, v);
+      if (s >= 2 && (best_v - l_min) >= rise_min &&
+          val <= l_min + 0.38f * (best_v - l_min)) {
+        break;
+      }
+      vals[n_samp] = val;
+      rrs[n_samp]  = rr;
+      ++n_samp;
+      if (val > best_v) { best_v = val; argmax_r = rr; }
+    }
+    if (n_samp == 0 || best_v - l_min < (low_contrast_blur ? 0.012f : 0.025f)) return false;
+
+    const float p_thr = l_min + 0.65f * (best_v - l_min);
+    float rw_sum = 0.0f, rr_sum = 0.0f;
+    for (int s = 0; s < n_samp; ++s) {
+      const float wgt = vals[s] - p_thr;
+      if (wgt > 0.0f) {
+        rw_sum += wgt;
+        rr_sum += wgt * rrs[s];
+      }
+    }
+    const float best_r = (rw_sum > 1e-6f) ? (rr_sum / rw_sum) : argmax_r;
+    const float mid_v  = best_v;
+
+    const float r_out1 = best_r * (low_contrast_blur ? 1.46f : 1.56f);
+    const float r_out2 = best_r * (low_contrast_blur ? 1.56f : 1.66f);
+    const float uo = ccx + kDirX[k] * r_out2;
+    const float vo = ccy + kDirY[k] * r_out2;
+    if (uo < 1.0f || vo < 1.0f ||
+        uo >= static_cast<float>(full_w - 2u) || vo >= static_cast<float>(full_h - 2u)) {
+      return false;
+    }
+    const float out_v = 0.5f * (
+        bilerp_q12_norm(lin_q12, full_w, full_h, uo, vo) +
+        bilerp_q12_norm(lin_q12, full_w, full_h, ccx + kDirX[k] * r_out1, ccy + kDirY[k] * r_out1));
+    ray_mid_v[k] = mid_v;
+    ray_out_v[k] = out_v;
+    ray_rmid[k]  = best_r;
+    sum_mid  += mid_v;
+    sum_out  += out_v;
+    sum_rmid += best_r;
+  }
+
+  const bool relaxed = (rad_full <= 4.5f) || low_contrast_blur || (extra_search_px > 0);
+  const float mean_mid = sum_mid * 0.125f;
+  const float mean_out = sum_out * 0.125f;
+  const float contrast = mean_mid - l_min;
+  if (contrast < (low_contrast_blur ? 0.014f : ((rad_full <= 4.5f) ? 0.038f : 0.058f)) ||
+      (mean_mid - mean_out) < (low_contrast_blur ? 0.11f : (relaxed ? 0.30f : 0.40f)) * contrast) {
+    return false;
+  }
+
+  int good_in = 0, good_out = 0;
+  for (int k = 0; k < 8; ++k) {
+    if (ray_mid_v[k] - l_min >= (relaxed ? 0.30f : 0.44f) * contrast) ++good_in;
+    if (ray_mid_v[k] - ray_out_v[k] >= (low_contrast_blur ? 0.08f : (relaxed ? 0.16f : 0.24f)) * contrast) ++good_out;
+  }
+  const int req_in  = relaxed ? 7 : 8;
+  const int req_out = low_contrast_blur ? 4 : (relaxed ? 7 : 8);
+  if (good_in < req_in || good_out < req_out) return false;
+
+  for (int k = 0; k < 4; ++k) {
+    const float r_a = ray_rmid[k], r_b = ray_rmid[k + 4];
+    if (std::max(r_a, r_b) > 1.44f * std::min(r_a, r_b) + 0.65f) return false;
+  }
+
+  const float meas_rad = 2.02f * (sum_rmid * 0.125f);
+  if (extra_search_px == 0 && !low_contrast_blur &&
+      (meas_rad < 0.36f * rad_full || meas_rad > 1.85f * rad_full)) {
+    return false;
+  }
+  cx = ccx;
+  cy = ccy;
+  io_rad_full = meas_rad;
+  out_lblack = 0.5f * (l_min + mean_out);
+  out_lwhite = mean_mid;
+  return true;
+}
+
+static void detect_bullseyes_on_plane(
+    const uint16_t *plane, uint32_t pw, uint32_t ph, float scale_to_full,
+    const uint16_t *full_lin_q12, uint32_t full_w, uint32_t full_h,
+    bool blob_fallback,
+    uint32_t *integ_ring32,
+    ContinuousV3Phase1Scratch &p1, uint32_t &io_num_cands) noexcept {
+  if (pw < 24u || ph < 24u) return;
+  const uint32_t stride = pw + 1u;
+
+  static constexpr int kR1[6] = {0, 0, 1, 1, 2, 3};
+  static constexpr int kR2[6] = {1, 2, 2, 3, 5, 7};
+  static constexpr int kR3[6] = {3, 3, 3, 5, 8, 10};
+
+  for (int si = 0; si < 6; ++si) {
+    if (si == 0 && scale_to_full > 2.5f) continue;
+    if (scale_to_full < 1.5f && si >= 3) continue;
+    if (scale_to_full > 6.0f && si >= 5) continue;
+    if (blob_fallback && static_cast<float>(kR3[si]) * scale_to_full > 7.5f) continue;
+    const int r1 = kR1[si], r2 = kR2[si], r3 = kR3[si];
+    const int margin = r3 + 2;
+    if (static_cast<int>(pw) <= 2 * margin || static_cast<int>(ph) <= 2 * margin) continue;
+
+    const float a1 = static_cast<float>((2 * r1 + 1) * (2 * r1 + 1));
+    const float a2 = static_cast<float>((2 * r2 + 1) * (2 * r2 + 1));
+    const float a3 = static_cast<float>((2 * r3 + 1) * (2 * r3 + 1));
+    const float inv_a1  = 1.0f / (4096.0f * a1);
+    const float inv_mid = 1.0f / (4096.0f * (a2 - a1));
+    const float inv_out = 1.0f / (4096.0f * (a3 - a2));
+
+    const float min_din  = blob_fallback ? 0.009f : ((si == 0) ? 0.022f : 0.036f);
+    const float min_dout = blob_fallback ? 0.002f : ((si == 0) ? 0.016f : 0.024f);
+
+    std::memset(integ_ring32, 0, stride * sizeof(uint32_t));
+    uint32_t next_iy = 1u;
+
+    auto advance_integral_to = [&](uint32_t target_iy) noexcept {
+      while (next_iy <= target_iy && next_iy <= ph) {
+        const uint16_t *srow = plane + static_cast<size_t>(next_iy - 1u) * pw;
+        const uint32_t *prow = integ_ring32 + static_cast<size_t>((next_iy - 1u) & 31u) * stride;
+        uint32_t *drow = integ_ring32 + static_cast<size_t>(next_iy & 31u) * stride;
+        uint32_t row_acc = 0u;
+        drow[0] = 0u;
+        for (uint32_t x = 0u; x < pw; ++x) {
+          row_acc += static_cast<uint32_t>(srow[x]);
+          drow[x + 1u] = prow[x + 1u] + row_acc;
+        }
+        ++next_iy;
+      }
+    };
+
+    auto box_sum_q12 = [&](int x0, int y0, int x1, int y1) noexcept -> uint32_t {
+      const uint32_t *ry0 = integ_ring32 + static_cast<size_t>(static_cast<uint32_t>(y0) & 31u) * stride;
+      const uint32_t *ry1 = integ_ring32 + static_cast<size_t>(static_cast<uint32_t>(y1) & 31u) * stride;
+      return ry1[x1] - ry0[x1] - ry1[x0] + ry0[x0];
+    };
+
+    uint32_t num_raw = 0u;
+    for (int y = margin; y < static_cast<int>(ph) - margin; y += 2) {
+      advance_integral_to(static_cast<uint32_t>(y + r3 + 2));
+
+      for (int x = margin; x < static_cast<int>(pw) - margin; x += 2) {
+        const uint16_t c00 = plane[static_cast<size_t>(y) * pw + x];
+        if (c00 > 2662u) continue;
+
+        int bx = x, by = y;
+        uint16_t bv = c00;
+        const uint16_t c10 = plane[static_cast<size_t>(y) * pw + x + 1];
+        const uint16_t c01 = plane[static_cast<size_t>(y + 1) * pw + x];
+        const uint16_t c11 = plane[static_cast<size_t>(y + 1) * pw + x + 1];
+        if (c10 < bv) { bv = c10; bx = x + 1; }
+        if (c01 < bv) { bv = c01; bx = x;     by = y + 1; }
+        if (c11 < bv) { bv = c11; bx = x + 1; by = y + 1; }
+        if (bv > plane[static_cast<size_t>(by) * pw + bx - 1] ||
+            bv > plane[static_cast<size_t>(by) * pw + bx + 1] ||
+            bv > plane[static_cast<size_t>(by - 1) * pw + bx] ||
+            bv > plane[static_cast<size_t>(by + 1) * pw + bx]) {
           continue;
         }
-        const uint32_t z = kContMap.active[tidx].zone;
-        const double rw = tile_row_weight(tidx);
-        const double tear_pen = 1.0 / (1.0 + 2.5 * (1.0 - rw));
-        const double sc_i = llr_sc_z[z] * rw * tear_pen;
-        const double sc_b = llr_sc_bnd_z[z] * rw * tear_pen;
-        const double y_cap = 2.60 * std::max(1.0, gain_z[z] * rw);
-        for (uint32_t m = 0u; m < n_modes; ++m) {
-          const uint32_t idx = d * n_modes + m;
-          const double y = std::clamp(obs_coarse(tidx, m), -y_cap, +y_cap);
-          const double sc = (std::abs(coarse_parent_bj(tidx, m)) < 0.05) ? sc_i : sc_b;
-          int32_t q = static_cast<int32_t>(std::lround(y * sc));
-          if (q == 0) q = (y >= 0.0) ? 1 : -1;
-          const int32_t q_cap = 12000;
-          st->slice_llr[idx] = static_cast<int16_t>(std::clamp(q, -q_cap, +q_cap));
-        }
-      }
 
-      if (level == 0u) {
-        const uint32_t span0 = fine_blk ? 8u : 32u;
-        const uint32_t g0 = pair_idx & ~(span0 - 1u);
-        const uint32_t s0 = pair_idx & (span0 - 1u);
-        auto &slot = st->l0_slots[phase][(g0 / span0) & 1u];
-        if (!slot.occupied || slot.key_group != g0 || slot.large_blk != lblk_tag) {
-          slot.key_group = g0;
-          slot.occupied = 1u;
-          slot.committed = 0u;
-          slot.large_blk = lblk_tag;
-          slot.obs_count = 0u;
-          slot.unit_done_mask = 0ULL;
-          slot.slice_seen_mask = 0u;
-          std::memset(slot.llr, 0, ldpc_bits * sizeof(int16_t));
-        }
-        if (!slot.committed) {
-          const uint32_t sbit = 1u << s0;
-          if ((slot.slice_seen_mask & sbit) != 0u) stats->strips_mrc_combined_this_frame++;
-          slot.slice_seen_mask |= sbit;
-          slot.obs_count++;
-          r->kt->mrc_accumulate_i16(slot.llr + s0 * 256u, st->slice_llr, nullptr, 256u);
-          const uint32_t have_slices = static_cast<uint32_t>(__builtin_popcount(slot.slice_seen_mask));
-          if (have_slices * 3u >= span0 * 2u) {
-            if (decode_and_push_ldpc_bundle(r, st, slot.llr, ldpc_bits, n_cw_ldpc, 0u, stats)) {
-              slot.committed = 1u;
-            }
-          }
-        }
-      } else if (level == 1u) {
-        const uint32_t span1 = fine_blk ? 2u : 8u;
-        const uint32_t g1 = pair_idx & ~(span1 - 1u);
-        const uint32_t s1 = pair_idx & (span1 - 1u);
-        auto &slot = st->l1_slots[phase][(g1 / span1) & 3u];
-        if (!slot.occupied || slot.key_group != g1 || slot.large_blk != lblk_tag) {
-          slot.key_group = g1;
-          slot.occupied = 1u;
-          slot.committed = 0u;
-          slot.large_blk = lblk_tag;
-          slot.obs_count = 0u;
-          slot.unit_done_mask = 0ULL;
-          slot.slice_seen_mask = 0u;
-          std::memset(slot.llr, 0, ldpc_bits * sizeof(int16_t));
-        }
-        if (!slot.committed) {
-          const uint32_t sbit = 1u << s1;
-          if ((slot.slice_seen_mask & sbit) != 0u) stats->strips_mrc_combined_this_frame++;
-          slot.slice_seen_mask |= sbit;
-          slot.obs_count++;
-          r->kt->mrc_accumulate_i16(slot.llr + s1 * 1024u, st->slice_llr, nullptr, 1024u);
-          const uint32_t have_slices = static_cast<uint32_t>(__builtin_popcount(slot.slice_seen_mask));
-          if (have_slices == span1 || (span1 > 2u && have_slices * 3u >= span1 * 2u)) {
-            if (decode_and_push_ldpc_bundle(r, st, slot.llr, ldpc_bits, n_cw_ldpc, 1u, stats)) {
-              slot.committed = 1u;
-            }
-          }
-        }
-      } else if (level == 2u) {
-        const uint32_t g2 = fine_blk ? pair_idx : (pair_idx & ~1u);
-        const uint32_t s2 = fine_blk ? 0u : (pair_idx & 1u);
-        auto &slot = st->l2_slots[phase][g2 & 7u];
-        if (!slot.occupied || slot.key_group != g2 || slot.large_blk != lblk_tag) {
-          slot.key_group = g2;
-          slot.occupied = 1u;
-          slot.committed = 0u;
-          slot.large_blk = lblk_tag;
-          slot.obs_count = 0u;
-          slot.unit_done_mask = 0ULL;
-          slot.slice_seen_mask = 0u;
-          std::memset(slot.llr, 0, (fine_blk ? 4096u : 8192u) * sizeof(int16_t));
-        }
-        if (!slot.committed) {
-          const uint32_t sbit = 1u << s2;
-          if ((slot.slice_seen_mask & sbit) != 0u) stats->strips_mrc_combined_this_frame++;
-          slot.slice_seen_mask |= sbit;
-          slot.obs_count++;
-          r->kt->mrc_accumulate_i16(slot.llr + s2 * 4096u, st->slice_llr, nullptr, 4096u);
-          if (fine_blk) {
-            int16_t *l2_unit_in = st->slice_llr;
-            for (uint32_t u = 0u; u < 2u && !r->transfer_complete; ++u) {
-              const uint64_t ubit = uint64_t{1} << u;
-              if ((slot.unit_done_mask & ubit) != 0ULL) continue;
-              uint32_t patches[8];
-              get_l2_eight_patches(pair_idx, u, patches);
-              for (uint32_t pi = 0u; pi < 8u; ++pi) {
-                std::memcpy(l2_unit_in + pi * 256u, slot.llr + patches[pi] * 256u, 256u * sizeof(int16_t));
-              }
-              if (decode_and_push_ldpc_bundle(r, st, l2_unit_in, 2048u, 1u, 2u, stats)) {
-                slot.unit_done_mask |= ubit;
-              }
-            }
-            if (slot.unit_done_mask == 0x3ULL) slot.committed = 1u;
-          } else if (slot.slice_seen_mask == 0x3u) {
-            if (decode_and_push_ldpc_bundle(r, st, slot.llr, 8192u, 4u, 2u, stats)) {
-              slot.committed = 1u;
-            }
-          }
-        }
-      } else {
-        // Level 3: 16 single-patch units Even / 8 two-patch units Odd (fine_blk), or 4 / 2 bundles (large_blk)
-        auto &slot = st->l3_slots[phase][pair_idx & 7u];
-        if (!slot.occupied || slot.key_group != pair_idx || slot.large_blk != lblk_tag) {
-          slot.key_group = pair_idx;
-          slot.occupied = 1u;
-          slot.committed = 0u;
-          slot.large_blk = lblk_tag;
-          slot.obs_count = obs_w13;
-          slot.unit_done_mask = 0ULL;
-          slot.slice_seen_mask = 1u;
-          std::memcpy(slot.llr, st->slice_llr, slice_bits * sizeof(int16_t));
-        } else if (!slot.committed) {
-          r->kt->mrc_accumulate_i16(slot.llr, st->slice_llr, nullptr, slice_bits);
-          slot.obs_count = static_cast<uint16_t>(std::min<uint32_t>(65000u, slot.obs_count + obs_w13));
-          stats->strips_mrc_combined_this_frame++;
-        }
-        const double eff_obs3 = static_cast<double>(slot.obs_count) * (1.0 / 13.0);
-        const double min_eff_snr3 = (grid_r == 32u) ? 5.4 : 0.22;
-        if (!slot.committed && eff_obs3 * snr_lin >= min_eff_snr3) {
-          const uint32_t n_units = slice_bits / ldpc_bits;
-          const uint64_t full_mask = (n_units == 64u) ? ~uint64_t{0} : ((uint64_t{1} << n_units) - 1ULL);
-          int16_t *two_patch_buf = st->slice_llr;
-          for (uint32_t u = 0u; u < n_units && !r->transfer_complete; ++u) {
-            const uint64_t ubit = uint64_t{1} << u;
-            if ((slot.unit_done_mask & ubit) != 0ULL) continue;
-            const int16_t *u_ptr = slot.llr + u * ldpc_bits;
-            if (fine_blk && phase == 0u) {
-              uint32_t q8[2];
-              get_l3_even_q8_pair(pair_idx, u, q8);
-              std::memcpy(two_patch_buf +    0u, slot.llr + q8[0] * 1024u, 1024u * sizeof(int16_t));
-              std::memcpy(two_patch_buf + 1024u, slot.llr + q8[1] * 1024u, 1024u * sizeof(int16_t));
-              u_ptr = two_patch_buf;
-            } else if (fine_blk && phase == 1u) {
-              uint32_t q8[4];
-              get_l4_even_q8_quad(pair_idx, u, q8);
-              for (uint32_t k = 0u; k < 4u; ++k) {
-                std::memcpy(two_patch_buf + k * 512u, slot.llr + q8[k] * 512u, 512u * sizeof(int16_t));
-              }
-              u_ptr = two_patch_buf;
-            }
-            if (decode_and_push_ldpc_bundle(r, st, u_ptr, ldpc_bits, n_cw_ldpc, 3u, stats)) {
-              slot.unit_done_mask |= ubit;
-            }
-          }
-          if (slot.unit_done_mask == full_mask) slot.committed = 1u;
+        const uint32_t s1_q12 = box_sum_q12(bx - r1, by - r1, bx + r1 + 1, by + r1 + 1);
+        const uint32_t s2_q12 = box_sum_q12(bx - r2, by - r2, bx + r2 + 1, by + r2 + 1);
+        const float m_core = static_cast<float>(s1_q12) * inv_a1;
+        const float m_mid  = static_cast<float>(s2_q12 - s1_q12) * inv_mid;
+        const float d_in   = m_mid - m_core;
+        if (d_in < min_din) continue;
+
+        const uint32_t s3_q12 = box_sum_q12(bx - r3, by - r3, bx + r3 + 1, by + r3 + 1);
+        const float m_out = static_cast<float>(s3_q12 - s2_q12) * inv_out;
+        const float d_out = m_mid - m_out;
+        if (d_out < min_dout) continue;
+
+        if (num_raw < 4096u) {
+          p1.raw_peaks[num_raw++] = RawPeak{
+              static_cast<uint16_t>(bx), static_cast<uint16_t>(by),
+              static_cast<uint16_t>(r3), 0u, d_in};
         }
       }
     }
 
-    // Stage all 256 data-tile hard decisions BEFORE mutating st->chat_grid so coarse_parent_bj is 100% order-independent!
-    uint8_t *hptr = hist_level_ptr(st, phase, level);
-    for (uint32_t d = 0u; d < kContinuousDataTiles; ++d) {
-      const uint16_t tidx = kContMap.data_active_idx[d];
-      if (st->tile_cropped[tidx] != 0u) continue;
-      for (uint32_t m = 0u; m < n_modes; ++m) {
-        const bool pos = (obs_coarse(tidx, m) >= 0.0);
-        bit_set_msb(hptr, d * n_modes + m, pos ? 0u : 1u);
-      }
-    }
-    int8_t psigns[128];
-    for (uint32_t p = 0u; p < kContinuousPilotTiles; ++p) {
-      const uint16_t tidx = kContMap.pilot_active_idx[p];
-      for (uint32_t m = 0u; m < n_modes; ++m) {
-        psigns[m] = static_cast<int8_t>(bit_to_sign(cont_pilot_bit(fseq16, level, p, m)));
-      }
-      apply_coarse_step_tile(kContMap.active[tidx].tx, kContMap.active[tidx].ty, level, psigns);
-    }
-    int8_t dsigns[128];
-    for (uint32_t d = 0u; d < kContinuousDataTiles; ++d) {
-      const uint16_t tidx = kContMap.data_active_idx[d];
-      if (st->tile_cropped[tidx] != 0u) continue;
-      for (uint32_t m = 0u; m < n_modes; ++m) {
-        dsigns[m] = (bit_get_msb(hptr, d * n_modes + m) == 0u) ? int8_t{1} : int8_t{-1};
-      }
-      apply_coarse_step_tile(kContMap.active[tidx].tx, kContMap.active[tidx].ty, level, dsigns);
-    }
-  }
-
-  if (grid_r < 32u) return;
-
-  double sum_raw_bj = 0.0, sum_bj2 = 0.0;
-  for (uint32_t p = 0u; p < kContinuousPilotTiles; ++p) {
-    const uint16_t tidx = kContMap.pilot_active_idx[p];
-    if (!tile_is_active(tidx)) continue;
-    const int16_t *tm = st->tile_modes + static_cast<size_t>(tidx) * 4096u;
-    const uint32_t gx0 = static_cast<uint32_t>(kContMap.active[tidx].tx) * 16u;
-    const uint32_t gy0 = static_cast<uint32_t>(kContMap.active[tidx].ty) * 16u;
-    for (uint32_t sq = 0u; sq < 256u; ++sq) {
-      const uint32_t by = sq >> 4u, bx = sq & 15u;
-      const uint32_t gx = gx0 + bx, gy = gy0 + by;
-      const double c_self = static_cast<double>(st->chat_grid[gy * GW + gx]);
-      double bj = 0.0;
-      if (phase == 0u) {
-        const double c_l = (gx > 0u) ? static_cast<double>(st->chat_grid[gy * GW + gx - 1u]) : c_self;
-        const double c_r = (gx + 1u < GW) ? static_cast<double>(st->chat_grid[gy * GW + gx + 1u]) : c_self;
-        bj = (c_l - c_self) - (c_r - c_self);
-      } else {
-        const double c_t = (gy > 0u) ? static_cast<double>(st->chat_grid[(gy - 1u) * GW + gx]) : c_self;
-        const double c_b = (gy + 1u < GH) ? static_cast<double>(st->chat_grid[(gy + 1u) * GW + gx]) : c_self;
-        bj = 2.0 * ((c_t - c_self) - (c_b - c_self));
-      }
-      const double raw = read_dpw_mode(tm, 4u, phase, sq);
-      sum_raw_bj += raw * bj;
-      sum_bj2 += bj * bj;
-    }
-  }
-  const double leak_q12 = (sum_bj2 > 16.0) ? std::clamp(sum_raw_bj / sum_bj2, 0.0, 360.0) : 0.0;
-
-  // Level 4 (p = 2, M = 16, 4x4 blocks: 8 localized 32-tile 2-patch TPC units Even / 4 localized 64-tile 1-row-band TPC units Odd!)
-  {
-    const uint32_t n_modes4 = phase ? 256u : 512u;
-    double num_z[4] = {}, den_z[4] = {}, gain_z[4] = {}, var_z[4] = {};
-    uint32_t cnt_z[4] = {};
-
-    auto obs_l4 = [&](uint16_t tidx, uint32_t m, double *out_h, bool *out_is_bnd = nullptr) noexcept -> double {
-      const int16_t *tm = st->tile_modes + static_cast<size_t>(tidx) * 4096u;
-      const double raw = read_dpw_mode(tm, 4u, phase, m);
-      const uint32_t sq = m & 255u;
-      const uint32_t by = sq >> 4u, bx = sq & 15u;
-      const uint32_t gx = static_cast<uint32_t>(kContMap.active[tidx].tx) * 16u + bx;
-      const uint32_t gy = static_cast<uint32_t>(kContMap.active[tidx].ty) * 16u + by;
-      const double c_self = static_cast<double>(st->chat_grid[gy * GW + gx]);
-      *out_h = std::max(0.20, 1.0 - std::abs(c_self));
-      double corr = 0.0;
-      bool bnd = false;
-      if (phase == 0u) {
-        const double c_l = (gx > 0u) ? static_cast<double>(st->chat_grid[gy * GW + gx - 1u]) : c_self;
-        const double c_r = (gx + 1u < GW) ? static_cast<double>(st->chat_grid[gy * GW + gx + 1u]) : c_self;
-        bnd = (std::abs(c_l - c_self) + std::abs(c_r - c_self) > 0.05);
-        corr = ((c_l - c_self) - (c_r - c_self)) * leak_q12;
-      } else {
-        const double c_t = (gy > 0u) ? static_cast<double>(st->chat_grid[(gy - 1u) * GW + gx]) : c_self;
-        const double c_b = (gy + 1u < GH) ? static_cast<double>(st->chat_grid[(gy + 1u) * GW + gx]) : c_self;
-        bnd = (std::abs(c_t - c_self) + std::abs(c_b - c_self) > 0.05);
-        corr = 2.0 * ((c_t - c_self) - (c_b - c_self)) * leak_q12;
-      }
-      if (out_is_bnd != nullptr) *out_is_bnd = bnd;
-      return raw - corr;
+    auto peak_gt = [](const RawPeak &a, const RawPeak &b) noexcept -> bool {
+      if (a.d_in != b.d_in) return a.d_in > b.d_in;
+      if (a.by != b.by) return a.by < b.by;
+      return a.bx < b.bx;
     };
 
-    for (uint32_t p = 0u; p < kContinuousPilotTiles; ++p) {
-      const uint16_t tidx = kContMap.pilot_active_idx[p];
-      if (!tile_is_active(tidx)) continue;
-      const uint32_t z = kContMap.active[tidx].zone;
-      const double rw = tile_row_weight(tidx);
-      for (uint32_t m = 0u; m < n_modes4; m += 2u) {
-        double hb = 1.0;
-        const double y = obs_l4(tidx, m, &hb) / rw;
-        const double s_p = static_cast<double>(bit_to_sign(cont_pilot_bit(fseq16, 4u, p, m)));
-        num_z[z] += y * hb * s_p;
-        den_z[z] += hb * hb;
-        cnt_z[z] += 1u;
-      }
+    if (num_raw > 160u) {
+      std::nth_element(p1.raw_peaks, p1.raw_peaks + 160u, p1.raw_peaks + num_raw, peak_gt);
+      num_raw = 160u;
     }
-    const uint32_t tot_c = cnt_z[0] + cnt_z[1] + cnt_z[2] + cnt_z[3];
-    const double den_all = den_z[0] + den_z[1] + den_z[2] + den_z[3];
-    const double gain_all = (den_all > 1.0) ? ((num_z[0] + num_z[1] + num_z[2] + num_z[3]) / den_all) : 0.0;
-    if (tot_c >= 32u && gain_all > 12.0) {
-      if (q_ref0 > 0.0) {
-        const double q_est4 = gain_all / dpw_mode_unit_scale(prof, 4u, phase);
-        st->hist_mtf[phase][4] = static_cast<float>(std::clamp(q_est4 / q_ref0, 0.0, 1.15));
-      }
-      uint8_t *hptr4   = hist_level_ptr(st, phase, 4u);
-      float *cache_y4  = r->scratch->cont_fine.l4_obs;
-      float *cache_hb4 = r->scratch->cont_fine.l4_hb;
-      uint8_t *cache_b4 = r->scratch->cont_fine.l4_bnd;
-      for (uint32_t d = 0u; d < kContinuousDataTiles; ++d) {
-        const uint16_t tidx = kContMap.data_active_idx[d];
-        if (!tile_is_active(tidx)) continue;
-        const int16_t *tm = st->tile_modes + static_cast<size_t>(tidx) * 4096u;
-        const uint32_t gx_base = static_cast<uint32_t>(kContMap.active[tidx].tx) * 16u;
-        const uint32_t gy_base = static_cast<uint32_t>(kContMap.active[tidx].ty) * 16u;
-        float *y_dst  = cache_y4 + d * n_modes4;
-        float *hb_dst = cache_hb4 + d * 256u;
-        uint8_t *b_dst = cache_b4 + d * 256u;
-        for (uint32_t sq = 0u; sq < 256u; ++sq) {
-          const uint32_t by = sq >> 4u, bx = sq & 15u;
-          const uint32_t gx = gx_base + bx, gy = gy_base + by;
-          const double c_self = static_cast<double>(st->chat_grid[gy * GW + gx]);
-          const double hb = std::max(0.20, 1.0 - std::abs(c_self));
-          double corr = 0.0;
-          bool bnd = false;
-          if (phase == 0u) {
-            const double c_l = (gx > 0u) ? static_cast<double>(st->chat_grid[gy * GW + gx - 1u]) : c_self;
-            const double c_r = (gx + 1u < GW) ? static_cast<double>(st->chat_grid[gy * GW + gx + 1u]) : c_self;
-            bnd = (std::abs(c_l - c_self) + std::abs(c_r - c_self) > 0.05);
-            corr = ((c_l - c_self) - (c_r - c_self)) * leak_q12;
-          } else {
-            const double c_t = (gy > 0u) ? static_cast<double>(st->chat_grid[(gy - 1u) * GW + gx]) : c_self;
-            const double c_b = (gy + 1u < GH) ? static_cast<double>(st->chat_grid[(gy + 1u) * GW + gx]) : c_self;
-            bnd = (std::abs(c_t - c_self) + std::abs(c_b - c_self) > 0.05);
-            corr = 2.0 * ((c_t - c_self) - (c_b - c_self)) * leak_q12;
-          }
-          hb_dst[sq] = static_cast<float>(hb);
-          b_dst[sq]  = bnd ? 1u : 0u;
-          const double y0 = read_dpw_mode(tm, 4u, phase, sq) - corr;
-          y_dst[sq] = static_cast<float>(y0);
-          bit_set_msb(hptr4, d * n_modes4 + sq, (y0 >= 0.0) ? 0u : 1u);
-          if (phase == 0u) {
-            const double y1 = read_dpw_mode(tm, 4u, 0u, 256u + sq) - corr;
-            y_dst[256u + sq] = static_cast<float>(y1);
-            bit_set_msb(hptr4, d * n_modes4 + 256u + sq, (y1 >= 0.0) ? 0u : 1u);
-          }
-        }
-      }
+    std::sort(p1.raw_peaks, p1.raw_peaks + num_raw, peak_gt);
 
-      if (!r->transfer_complete) {
-        for (uint32_t z = 0u; z < 4u; ++z) {
-          gain_z[z] = (den_z[z] > 2.0) ? (num_z[z] / den_z[z]) : gain_all;
-        }
-        double vint4 = 0.0, vbnd4 = 0.0;
-        uint32_t cint4 = 0u, cbnd4 = 0u;
-        for (uint32_t p = 0u; p < kContinuousPilotTiles; ++p) {
-          const uint16_t tidx = kContMap.pilot_active_idx[p];
-          if (!tile_is_active(tidx)) continue;
-          const uint32_t z = kContMap.active[tidx].zone;
-          const double rw = tile_row_weight(tidx);
-          for (uint32_t m = 0u; m < n_modes4; m += 2u) {
-            double hb = 1.0;
-            bool is_bnd = false;
-            const double y = obs_l4(tidx, m, &hb, &is_bnd);
-            const double s_p = static_cast<double>(bit_to_sign(cont_pilot_bit(fseq16, 4u, p, m)));
-            const double e = y - (gain_z[z] * rw * hb) * s_p;
-            const double e2 = e * e;
-            var_z[z] += e2;
-            if (is_bnd) { vbnd4 += e2; ++cbnd4; }
-            else        { vint4 += e2; ++cint4; }
-          }
-        }
-        const double var_all = (var_z[0] + var_z[1] + var_z[2] + var_z[3]) / tot_c;
-        const double r4_int = (cint4 >= 32u && var_all > 1.0) ? std::clamp((vint4 / cint4) / var_all, 0.30, 1.50) : 1.0;
-        const double r4_bnd = (cbnd4 >= 32u && var_all > 1.0) ? std::clamp((vbnd4 / cbnd4) / var_all, 0.65, 3.00) : 1.0;
-        const double snr4 = (gain_all * 0.72 * gain_all * 0.72) / std::max(16.0, var_all);
-        if (snr4 > 0.01) {
-          r->diag.level_snr_db[4] = std::max(r->diag.level_snr_db[4], 10.0 * std::log10(snr4));
-        }
-        {
-          const double r4 = std::sqrt(std::clamp(static_cast<double>(st->hist_mtf[phase][4]), 0.0, 1.0));
-          st->hist_mtf[phase][4] = static_cast<float>((snr4 >= 2.5) ? r4 : (r4 * (snr4 / (1.0 + snr4))));
-        }
-        // Spatially localized TPC(128x128, d_min=36, CRC-32C) sub-band units (8 Even 2-patch / 4 Odd 1-row-band)
-        if (snr4 >= 0.50) {
-          *inout_snr_db_acc += 10.0 * std::log10(snr4);
-          *inout_snr_cnt += 1u;
-
-          double A_zone[4], ve_int_zone[4], ve_bnd_zone[4];
-          for (uint32_t z = 0u; z < 4u; ++z) {
-            A_zone[z] = std::max(0.0, gain_z[z]);
-            const double vp = (cnt_z[z] >= 24u) ? (var_z[z] / cnt_z[z]) : var_all;
-            ve_int_zone[z] = vp * r4_int;
-            ve_bnd_zone[z] = vp * r4_bnd;
-          }
-
-          auto &slot4 = st->l4_slots[phase][pair_idx & 3u];
-          const bool fresh = (!slot4.occupied || slot4.key_group != pair_idx || slot4.large_blk != lblk_tag);
-          if (fresh) {
-            slot4.key_group = pair_idx;
-            slot4.occupied = 1u;
-            slot4.committed = 0u;
-            slot4.large_blk = lblk_tag;
-            slot4.obs_count = obs_w13;
-            slot4.unit_done_mask = 0ULL;
-            slot4.slice_seen_mask = 1u;
-          } else if (!slot4.committed) {
-            slot4.obs_count = static_cast<uint16_t>(std::min<uint32_t>(65000u, slot4.obs_count + obs_w13));
-            stats->strips_mrc_combined_this_frame++;
-          }
-
-          if (!slot4.committed) {
-            for (uint32_t d = 0u; d < kContinuousDataTiles; ++d) {
-              const uint16_t tidx = kContMap.data_active_idx[d];
-              int16_t *dst_tile = slot4.llr + d * n_modes4;
-              if (!tile_is_active(tidx)) {
-                if (fresh) std::memset(dst_tile, 0, n_modes4 * sizeof(int16_t));
-                continue;
-              }
-              const uint32_t z = kContMap.active[tidx].zone;
-              const double rw = tile_row_weight(tidx);
-              const double A_z = A_zone[z] * rw;
-              const double ve_i = ve_int_zone[z];
-              const double ve_b = ve_bnd_zone[z];
-              const float *y_src  = cache_y4 + d * n_modes4;
-              const float *hb_src = cache_hb4 + d * 256u;
-              const uint8_t *b_src = cache_b4 + d * 256u;
-              for (uint32_t sq = 0u; sq < 256u; ++sq) {
-                const double hb = static_cast<double>(hb_src[sq]);
-                const double mu = A_z * hb;
-                const double mu_full = A_zone[z] * hb;
-                const double v_e = (b_src[sq] != 0u) ? ve_b : ve_i;
-                const double v_tear = 0.75 * (1.0 - rw) * mu_full * mu_full;
-                const double y_cap = 2.60 * std::max(1.0, mu);
-                const double sc = 369.3299304675746 * (2.0 * mu / std::max({16.0, 0.35 * v_e + 0.35 * v_tear, 0.035 * mu * mu}));
-                auto demap_one = [&](uint32_t m_idx) noexcept {
-                  const double y = static_cast<double>(y_src[m_idx]);
-                  int32_t q = static_cast<int32_t>(std::lround(std::clamp(y, -y_cap, +y_cap) * sc));
-                  if (q == 0) q = (y >= 0.0) ? 1 : -1;
-                  const int16_t q16 = static_cast<int16_t>(std::clamp(q, -4096, +4096));
-                  if (fresh) {
-                    dst_tile[m_idx] = q16;
-                  } else {
-                    const int32_t s32 = std::clamp(
-                        static_cast<int32_t>(dst_tile[m_idx]) + static_cast<int32_t>(q16), -32767, +32767);
-                    dst_tile[m_idx] = static_cast<int16_t>(s32);
-                  }
-                };
-                demap_one(sq);
-                if (phase == 0u) demap_one(256u + sq);
-              }
-            }
-
-            const double eff_obs4 = static_cast<double>(slot4.obs_count) * (1.0 / 13.0);
-            const bool allow_tpc4 = (reg.measured_px_per_cell >= 43.0) &&
-                                    ((in_cam_tile_cnt >= 220u) ? (eff_obs4 * snr4 >= 5.0) : (snr4 >= 3.20));
-            if (allow_tpc4) {
-              const uint32_t n_units4 = phase ? 4u : 8u;
-              const uint64_t full_mask4 = (uint64_t{1} << n_units4) - 1ULL;
-              int16_t *l4_box = st->slice_llr;
-              for (uint32_t u = 0u; u < n_units4 && !r->transfer_complete; ++u) {
-                const uint64_t ubit = uint64_t{1} << u;
-                if ((slot4.unit_done_mask & ubit) != 0ULL) continue;
-                if (phase == 0u) {
-                  uint32_t q8[4];
-                  get_l4_even_q8_quad(pair_idx, u, q8);
-                  for (uint32_t k = 0u; k < 4u; ++k) {
-                    std::memcpy(l4_box + k * 4096u, slot4.llr + q8[k] * 4096u, 4096u * sizeof(int16_t));
-                  }
-                } else {
-                  uint32_t q8[8];
-                  get_l4_odd_q8_oct(pair_idx, u, q8);
-                  for (uint32_t k = 0u; k < 8u; ++k) {
-                    std::memcpy(l4_box + k * 2048u, slot4.llr + q8[k] * 2048u, 2048u * sizeof(int16_t));
-                  }
-                }
-                if (decode_and_push_tpc_subband_unit(r, st, l4_box, stats)) {
-                  slot4.unit_done_mask |= ubit;
-                }
-              }
-              if (slot4.unit_done_mask == full_mask4) slot4.committed = 1u;
-            }
-          }
+    for (uint32_t pi = 0u; pi < num_raw; ++pi) {
+      const RawPeak &pk = p1.raw_peaks[pi];
+      float full_cx = (static_cast<float>(pk.bx) + 0.5f) * scale_to_full;
+      float full_cy = (static_cast<float>(pk.by) + 0.5f) * scale_to_full;
+      float full_rad = static_cast<float>(pk.r3) * scale_to_full;
+      float lb = 0.0f, lw = 0.0f;
+      if (refine_bullseye_fullres(
+              full_lin_q12, full_w, full_h, full_cx, full_cy, full_rad, lb, lw, blob_fallback)) {
+        if (io_num_cands < 512u) {
+          const float ctr = std::max(0.01f, lw - lb);
+          const float rank_sc = ctr * ctr * std::sqrt(std::min(full_rad, 24.0f));
+          p1.cands[io_num_cands++] = BullCand{full_cx, full_cy, full_rad, rank_sc, lb, lw};
         }
       }
     }
   }
+}
 
-  if (grid_r < 64u) return;
+static void dedup_candidates(ContinuousV3Phase1Scratch &p1, uint32_t &io_num_cands) noexcept {
+  std::sort(p1.cands, p1.cands + io_num_cands, [](const BullCand &a, const BullCand &b) noexcept {
+    if (a.score != b.score) return a.score > b.score;
+    if (a.cy != b.cy) return a.cy < b.cy;
+    return a.cx < b.cx;
+  });
+  uint32_t nd = 0u;
+  for (uint32_t i = 0u; i < io_num_cands; ++i) {
+    const BullCand &c = p1.cands[i];
+    bool dup = false;
+    for (uint32_t k = 0u; k < nd; ++k) {
+      const float rk = p1.dedup_tmp[k].rad;
+      if (std::max(c.rad, rk) > 1.75f * std::min(c.rad, rk)) continue;
+      const float r_m = std::min(c.rad, rk);
+      const float min_d2 = std::max(9.0f, r_m * r_m * 1.35f);
+      const float dx = c.cx - p1.dedup_tmp[k].cx;
+      const float dy = c.cy - p1.dedup_tmp[k].cy;
+      if (dx * dx + dy * dy < min_d2) { dup = true; break; }
+    }
+    if (!dup) {
+      p1.dedup_tmp[nd++] = c;
+      if (nd >= 192u) break;
+    }
+  }
+  std::memcpy(p1.cands, p1.dedup_tmp, nd * sizeof(BullCand));
+  io_num_cands = nd;
+}
 
-  // Level 5 (p = 1, M = 32, 2x2 squares: 32 eight-tile RSx8 micro-units Even / 16 sixteen-tile RSx8 patch units Odd!)
-  {
-    const uint32_t n_modes5 = phase ? 1024u : 2048u;
-    double gain_z[4] = {}, var_z[4] = {};
-    uint32_t cnt_z[4] = {};
+static void diffuse_hub_residuals(
+    ContinuousV3TransientHdr &tr, uint32_t num_idx,
+    const double H[9], float out_dx[kNumHubs], float out_dy[kNumHubs]) noexcept {
+  std::memset(tr.hub_detected, 0, sizeof(tr.hub_detected));
+  std::memset(out_dx, 0, kNumHubs * sizeof(float));
+  std::memset(out_dy, 0, kNumHubs * sizeof(float));
 
-    auto obs_l5 = [&](uint16_t tidx, uint32_t m, double *out_h) noexcept -> double {
-      const int16_t *tm = st->tile_modes + static_cast<size_t>(tidx) * 4096u;
-      const double raw = read_dpw_mode(tm, 5u, phase, m);
-      const uint32_t sq = m & 1023u;
-      const uint32_t my = sq >> 5u, mx = sq & 31u;
-      const uint32_t by = my >> 1u, bx = mx >> 1u;
-      const uint32_t gx = static_cast<uint32_t>(kContMap.active[tidx].tx) * 16u + bx;
-      const uint32_t gy = static_cast<uint32_t>(kContMap.active[tidx].ty) * 16u + by;
-      const double c_self = static_cast<double>(st->chat_grid[gy * GW + gx]);
-      *out_h = std::max(0.20, 1.0 - std::abs(c_self));
-      double corr = 0.0;
-      if (phase == 0u) {
-        if ((mx & 1u) == 0u && gx > 0u) {
-          corr = (static_cast<double>(st->chat_grid[gy * GW + gx - 1u]) - c_self) * (0.5 * leak_q12);
-        } else if ((mx & 1u) == 1u && gx + 1u < GW) {
-          corr = -(static_cast<double>(st->chat_grid[gy * GW + gx + 1u]) - c_self) * (0.5 * leak_q12);
-        }
+  for (uint32_t i = 0u; i < num_idx; ++i) {
+    const IndexedHub &ih = tr.idx_nodes[i];
+    float px = 0.0f, py = 0.0f;
+    project_disp_raw(H, static_cast<float>(64 + 128 * ih.u), static_cast<float>(64 + 128 * ih.v), px, py);
+    const uint32_t hidx = static_cast<uint32_t>(ih.v) * kHubsX + static_cast<uint32_t>(ih.u);
+    tr.hub_detected[hidx] = 1u;
+    out_dx[hidx] = ih.cx - px;
+    out_dy[hidx] = ih.cy - py;
+  }
+  for (uint32_t hv = 0u; hv < kHubsY; ++hv) {
+    for (uint32_t hu = 0u; hu < kHubsX; ++hu) {
+      const uint32_t hidx = hv * kHubsX + hu;
+      if (tr.hub_detected[hidx]) continue;
+      float num_x = 0.0f, num_y = 0.0f, den = 0.0f;
+      for (uint32_t i = 0u; i < num_idx; ++i) {
+        const IndexedHub &ih = tr.idx_nodes[i];
+        const float du = static_cast<float>(static_cast<int>(hu) - ih.u);
+        const float dv = static_cast<float>(static_cast<int>(hv) - ih.v);
+        const float d2 = du * du + dv * dv;
+        const float wgt = 1.0f / (d2 * d2 + 0.5f);
+        const uint32_t src = static_cast<uint32_t>(ih.v) * kHubsX + static_cast<uint32_t>(ih.u);
+        num_x += wgt * out_dx[src];
+        num_y += wgt * out_dy[src];
+        den   += wgt;
+      }
+      if (den > 0.0f) {
+        out_dx[hidx] = num_x / den;
+        out_dy[hidx] = num_y / den;
+      }
+    }
+  }
+}
+
+static bool try_lock_tracked_lattice(
+    const uint16_t *lin_q12, uint32_t w, uint32_t h,
+    ContinuousV3Persistent &ps, ContinuousV3TransientHdr &tr,
+    uint32_t &out_num_idx, double &out_rms_px) noexcept {
+  const float rad_est = std::clamp(ps.est_px_per_tile * 0.25f, 2.2f, 56.0f);
+  const int pan_win   = std::clamp(static_cast<int>(std::ceil(ps.est_px_per_tile * 0.30f)), 6, 26);
+  const float em = rad_est * 0.90f + 3.0f;
+
+  uint32_t n_fit = 0u;
+  int min_u = 99, max_u = -99, min_v = 99, max_v = -99;
+
+  for (uint32_t hv = 0u; hv < kHubsY; ++hv) {
+    for (uint32_t hu = 0u; hu < kHubsX; ++hu) {
+      const float X = static_cast<float>(64u + 128u * hu);
+      const float Y = static_cast<float>(64u + 128u * hv);
+      float px = 0.0f, py = 0.0f;
+      project_disp_mesh(ps.H, ps.hub_res_dx, ps.hub_res_dy, X, Y, px, py);
+      if (!std::isfinite(px) || !std::isfinite(py)) continue;
+      if (px < em || py < em ||
+          px >= static_cast<float>(w) - em || py >= static_cast<float>(h) - em) {
+        continue;
+      }
+      float lb = 0.0f, lw = 0.0f;
+      float tx = px, ty = py;
+      float r_tr = rad_est;
+      bool ok = false;
+      if (rad_est >= 5.0f) {
+        ok = refine_bullseye_fullres(lin_q12, w, h, tx, ty, r_tr, lb, lw, ps.last_used_blob, 2);
+      }
+      if (!ok) {
+        tx = px; ty = py; r_tr = rad_est;
+        ok = refine_bullseye_fullres(lin_q12, w, h, tx, ty, r_tr, lb, lw, ps.last_used_blob, pan_win);
+      }
+      if (ok && n_fit < 128u) {
+        IndexedHub ih{};
+        ih.u = static_cast<int16_t>(hu);
+        ih.v = static_cast<int16_t>(hv);
+        ih.cx = tx;
+        ih.cy = ty;
+        ih.l_black = lb;
+        ih.l_white = lw;
+        tr.idx_nodes[n_fit] = ih;
+        tr.fit_dx[n_fit] = X;
+        tr.fit_dy[n_fit] = Y;
+        tr.fit_cx[n_fit] = tx;
+        tr.fit_cy[n_fit] = ty;
+        ++n_fit;
+        min_u = std::min<int>(min_u, ih.u); max_u = std::max<int>(max_u, ih.u);
+        min_v = std::min<int>(min_v, ih.v); max_v = std::max<int>(max_v, ih.v);
+      }
+    }
+  }
+  if (n_fit < 3u || max_u == min_u || max_v == min_v) return false;
+
+  double H_cand[9] = {};
+  const bool fit_ok = (n_fit == 3u)
+      ? solve_affine_6dof(tr.fit_dx, tr.fit_dy, tr.fit_cx, tr.fit_cy, n_fit, H_cand)
+      : solve_homography_dlt(tr.fit_dx, tr.fit_dy, tr.fit_cx, tr.fit_cy, n_fit, H_cand);
+  if (!fit_ok) return false;
+
+  uint32_t n_in = 0u;
+  min_u = 99; max_u = -99; min_v = 99; max_v = -99;
+  const float in_tol = std::max(6.0f, rad_est * 0.65f);
+  for (uint32_t i = 0u; i < n_fit; ++i) {
+    const IndexedHub &ih = tr.idx_nodes[i];
+    const float X = static_cast<float>(64 + 128 * ih.u);
+    const float Y = static_cast<float>(64 + 128 * ih.v);
+    float pu = 0.0f, pv = 0.0f;
+    project_disp_raw(H_cand, X, Y, pu, pv);
+    if (std::hypot(pu - ih.cx, pv - ih.cy) < in_tol) {
+      tr.clean_nodes[n_in] = ih;
+      tr.fit_dx[n_in] = X;
+      tr.fit_dy[n_in] = Y;
+      tr.fit_cx[n_in] = ih.cx;
+      tr.fit_cy[n_in] = ih.cy;
+      ++n_in;
+      min_u = std::min<int>(min_u, ih.u); max_u = std::max<int>(max_u, ih.u);
+      min_v = std::min<int>(min_v, ih.v); max_v = std::max<int>(max_v, ih.v);
+    }
+  }
+  if (n_in < 3u || max_u == min_u || max_v == min_v) return false;
+  if (n_in != n_fit) {
+    const bool refit_ok = (n_in == 3u)
+        ? solve_affine_6dof(tr.fit_dx, tr.fit_dy, tr.fit_cx, tr.fit_cy, n_in, H_cand)
+        : solve_homography_dlt(tr.fit_dx, tr.fit_dy, tr.fit_cx, tr.fit_cy, n_in, H_cand);
+    if (!refit_ok) return false;
+  }
+
+  std::memcpy(tr.idx_nodes, tr.clean_nodes, n_in * sizeof(IndexedHub));
+  diffuse_hub_residuals(tr, n_in, H_cand, tr.hub_res_dx, tr.hub_res_dy);
+
+  float corr_sum = 0.0f, sq_sum = 0.0f;
+  uint32_t vnodes = 0u;
+  double rms_sq = 0.0;
+  for (uint32_t i = 0u; i < n_in; ++i) {
+    const IndexedHub &ih = tr.idx_nodes[i];
+    const float Xc = static_cast<float>(64 + 128 * ih.u);
+    const float Yc = static_cast<float>(64 + 128 * ih.v);
+    float rpx = 0.0f, rpy = 0.0f;
+    project_disp_raw(H_cand, Xc, Yc, rpx, rpy);
+    rms_sq += static_cast<double>((ih.cx - rpx) * (ih.cx - rpx) + (ih.cy - rpy) * (ih.cy - rpy));
+
+    const float mid = 0.5f * (ih.l_black + ih.l_white);
+    const float hr  = std::max(0.02f, 0.5f * (ih.l_white - ih.l_black));
+    const int8_t *code = kLatticeTables.static_coord_signs[static_cast<uint32_t>(ih.v) * kHubsX + static_cast<uint32_t>(ih.u)];
+    bool ib = true;
+    float l_obs[8];
+    for (int k = 0; k < 8; ++k) {
+      float cu = 0.0f, cv = 0.0f;
+      project_disp_mesh(H_cand, tr.hub_res_dx, tr.hub_res_dy,
+                        Xc + kLatticeTables.beacon_off_dx[k * 2],
+                        Yc + kLatticeTables.beacon_off_dy[k * 2], cu, cv);
+      if (cu < 2.0f || cv < 2.0f ||
+          cu >= static_cast<float>(w - 3u) || cv >= static_cast<float>(h - 3u)) {
+        ib = false;
+        break;
+      }
+      l_obs[k] = std::clamp((bilerp_q12_norm(lin_q12, w, h, cu, cv) - mid) / hr, -1.5f, +1.5f);
+    }
+    if (!ib) continue;
+    for (int k = 0; k < 8; ++k) {
+      corr_sum += l_obs[k] * static_cast<float>(code[k]);
+      sq_sum   += l_obs[k] * l_obs[k];
+    }
+    ++vnodes;
+  }
+  if (vnodes < 3u || sq_sum < 1e-5f || (corr_sum / std::sqrt(sq_sum)) < 3.9f) return false;
+
+  float mean_X = 0.0f, mean_Y = 0.0f;
+  for (uint32_t i = 0u; i < n_in; ++i) {
+    mean_X += static_cast<float>(64 + 128 * tr.idx_nodes[i].u);
+    mean_Y += static_cast<float>(64 + 128 * tr.idx_nodes[i].v);
+  }
+  mean_X /= static_cast<float>(n_in);
+  mean_Y /= static_cast<float>(n_in);
+  float p0x, p0y, p1x, p1y, p2x, p2y;
+  project_disp_mesh(H_cand, tr.hub_res_dx, tr.hub_res_dy, mean_X, mean_Y, p0x, p0y);
+  project_disp_mesh(H_cand, tr.hub_res_dx, tr.hub_res_dy, mean_X + 64.0f, mean_Y, p1x, p1y);
+  project_disp_mesh(H_cand, tr.hub_res_dx, tr.hub_res_dy, mean_X, mean_Y + 64.0f, p2x, p2y);
+  const float est_tile = 0.5f * (std::hypot(p1x - p0x, p1y - p0y) + std::hypot(p2x - p0x, p2y - p0y));
+  if (!(est_tile >= 6.0f && est_tile <= 260.0f)) return false;
+
+  std::memcpy(ps.H, H_cand, sizeof(H_cand));
+  std::memcpy(ps.hub_res_dx, tr.hub_res_dx, sizeof(ps.hub_res_dx));
+  std::memcpy(ps.hub_res_dy, tr.hub_res_dy, sizeof(ps.hub_res_dy));
+  ps.est_px_per_tile = est_tile;
+  out_num_idx = n_in;
+  out_rms_px  = std::sqrt(rms_sq / static_cast<double>(n_in));
+  return true;
+}
+
+static bool assemble_and_index_lattice(
+    const uint16_t *lin_q12, uint32_t w, uint32_t h,
+    uint32_t num_cands, ContinuousV3Phase1Scratch &p1, ContinuousV3TransientHdr &tr,
+    double H_out[9], float res_dx_out[kNumHubs], float res_dy_out[kNumHubs],
+    float &out_est_tile, uint32_t &out_num_idx, double &out_rms_px,
+    bool low_contrast_blur = false) noexcept {
+  const uint32_t n = std::min<uint32_t>(num_cands, 160u);
+  if (n < 4u) return false;
+
+  uint32_t best_comp_len = 0u;
+  float best_coord_score = -1e9f;
+  int best_u0 = 0, best_v0 = 0, best_rot = 0;
+
+  struct Nbr {
+    uint32_t idx;
+    float dx, dy, d;
+  };
+
+  const uint32_t max_seeds = std::min<uint32_t>(n, 28u);
+  for (uint32_t s = 0u; s < max_seeds; ++s) {
+    Nbr nbrs[12];
+    uint32_t nn = 0u;
+    const float r_s = p1.cands[s].rad;
+    for (uint32_t j = 0u; j < n; ++j) {
+      if (j == s) continue;
+      const float r_j = p1.cands[j].rad;
+      if (std::max(r_s, r_j) > 1.85f * std::min(r_s, r_j)) continue;
+      const float dx = p1.cands[j].cx - p1.cands[s].cx;
+      const float dy = p1.cands[j].cy - p1.cands[s].cy;
+      const float d  = std::hypot(dx, dy);
+      if (d < 4.2f * r_s || d > 13.5f * r_s) continue;
+      if (nn < 12u) {
+        nbrs[nn++] = Nbr{j, dx, dy, d};
       } else {
-        if ((my & 1u) == 0u && gy > 0u) {
-          corr = (static_cast<double>(st->chat_grid[(gy - 1u) * GW + gx]) - c_self) * leak_q12;
-        } else if ((my & 1u) == 1u && gy + 1u < GH) {
-          corr = -(static_cast<double>(st->chat_grid[(gy + 1u) * GW + gx]) - c_self) * leak_q12;
+        uint32_t worst = 0u;
+        for (uint32_t k = 1u; k < 12u; ++k) if (nbrs[k].d > nbrs[worst].d) worst = k;
+        if (d < nbrs[worst].d) nbrs[worst] = Nbr{j, dx, dy, d};
+      }
+    }
+    for (uint32_t ii = 1u; ii < nn; ++ii) {
+      const Nbr key = nbrs[ii];
+      uint32_t jj = ii;
+      while (jj > 0u && (key.d < nbrs[jj - 1u].d || (key.d == nbrs[jj - 1u].d && key.idx < nbrs[jj - 1u].idx))) {
+        nbrs[jj] = nbrs[jj - 1u];
+        --jj;
+      }
+      nbrs[jj] = key;
+    }
+    if (nn < 2u) continue;
+
+    bool found_good_comp = false;
+    for (uint32_t a = 0u; a < std::min<uint32_t>(nn, 3u) && !found_good_comp; ++a) {
+      for (uint32_t b = 0u; b < std::min<uint32_t>(nn, 4u) && !found_good_comp; ++b) {
+        if (a == b) continue;
+        const float cross = nbrs[a].dx * nbrs[b].dy - nbrs[a].dy * nbrs[b].dx;
+        const float dot   = nbrs[a].dx * nbrs[b].dx + nbrs[a].dy * nbrs[b].dy;
+        const float prod  = nbrs[a].d * nbrs[b].d;
+        if (cross <= 0.30f * prod) continue;
+        if (std::abs(dot) > 0.58f * prod) continue;
+        if (nbrs[b].d > 2.25f * nbrs[a].d) continue;
+
+        std::memset(p1.bfs_used, 0, n);
+        uint32_t q_len = 0u;
+        p1.q_bfs[q_len++] = RelNode{s, 0, 0, nbrs[a].dx, nbrs[a].dy, nbrs[b].dx, nbrs[b].dy};
+        p1.bfs_used[s] = 1;
+
+        for (uint32_t qi = 0u; qi < q_len; ++qi) {
+          const RelNode cur = p1.q_bfs[qi];
+          const float cx0 = p1.cands[cur.cid].cx;
+          const float cy0 = p1.cands[cur.cid].cy;
+          static constexpr int kSteps[8][2] = {
+              {1, 0}, {-1, 0}, {0, 1}, {0, -1},
+              {2, 0}, {-2, 0}, {0, 2}, {0, -2}};
+          for (int st_i = 0; st_i < 8; ++st_i) {
+            const int sdu = kSteps[st_i][0];
+            const int sdv = kSteps[st_i][1];
+            const int t_du = static_cast<int>(cur.du) + sdu;
+            const int t_dv = static_cast<int>(cur.dv) + sdv;
+            if (std::abs(t_du) > 14 || std::abs(t_dv) > 14) continue;
+            bool cell_taken = false;
+            for (uint32_t k = 0u; k < q_len; ++k) {
+              if (p1.q_bfs[k].du == t_du && p1.q_bfs[k].dv == t_dv) { cell_taken = true; break; }
+            }
+            if (cell_taken) continue;
+
+            const float pred_x = cx0 + static_cast<float>(sdu) * cur.e_ux + static_cast<float>(sdv) * cur.e_vx;
+            const float pred_y = cy0 + static_cast<float>(sdu) * cur.e_uy + static_cast<float>(sdv) * cur.e_vy;
+            const float step_len = std::hypot(
+                static_cast<float>(sdu) * cur.e_ux + static_cast<float>(sdv) * cur.e_vx,
+                static_cast<float>(sdu) * cur.e_uy + static_cast<float>(sdv) * cur.e_vy);
+            const float tol2 = (0.31f * step_len) * (0.31f * step_len);
+
+            int best_j = -1;
+            float best_d2 = tol2;
+            for (uint32_t j = 0u; j < n; ++j) {
+              if (p1.bfs_used[j]) continue;
+              const float dx = p1.cands[j].cx - pred_x;
+              const float dy = p1.cands[j].cy - pred_y;
+              const float d2 = dx * dx + dy * dy;
+              if (d2 < best_d2) { best_d2 = d2; best_j = static_cast<int>(j); }
+            }
+            if (best_j >= 0 && q_len < 256u) {
+              p1.bfs_used[best_j] = 1;
+              float n_eux = cur.e_ux, n_euy = cur.e_uy;
+              float n_evx = cur.e_vx, n_evy = cur.e_vy;
+              if (sdv == 0) {
+                n_eux = 0.55f * cur.e_ux + 0.45f * ((p1.cands[best_j].cx - cx0) / static_cast<float>(sdu));
+                n_euy = 0.55f * cur.e_uy + 0.45f * ((p1.cands[best_j].cy - cy0) / static_cast<float>(sdu));
+              } else {
+                n_evx = 0.55f * cur.e_vx + 0.45f * ((p1.cands[best_j].cx - cx0) / static_cast<float>(sdv));
+                n_evy = 0.55f * cur.e_vy + 0.45f * ((p1.cands[best_j].cy - cy0) / static_cast<float>(sdv));
+              }
+              p1.q_bfs[q_len++] = RelNode{
+                  static_cast<uint32_t>(best_j),
+                  static_cast<int16_t>(t_du), static_cast<int16_t>(t_dv),
+                  n_eux, n_euy, n_evx, n_evy};
+            }
+          }
+        }
+
+        if (q_len < 4u) continue;
+        int min_u = 999, max_u = -999, min_v = 999, max_v = -999;
+        for (uint32_t i = 0u; i < q_len; ++i) {
+          min_u = std::min<int>(min_u, p1.q_bfs[i].du); max_u = std::max<int>(max_u, p1.q_bfs[i].du);
+          min_v = std::min<int>(min_v, p1.q_bfs[i].dv); max_v = std::max<int>(max_v, p1.q_bfs[i].dv);
+        }
+        if (max_u == min_u || max_v == min_v) continue;
+
+        for (int rot = 0; rot < 4; ++rot) {
+          int r_min_u = 999, r_max_u = -999, r_min_v = 999, r_max_v = -999;
+          for (uint32_t i = 0u; i < q_len; ++i) {
+            const RelNode &rn = p1.q_bfs[i];
+            int ru = 0, rv = 0;
+            float bux = 0.0f, buy = 0.0f, bvx = 0.0f, bvy = 0.0f;
+            if (rot == 0) {
+              ru = rn.du; rv = rn.dv; bux = rn.e_ux; buy = rn.e_uy; bvx = rn.e_vx; bvy = rn.e_vy;
+            } else if (rot == 1) {
+              ru = -rn.dv; rv = rn.du; bux = -rn.e_vx; buy = -rn.e_vy; bvx = rn.e_ux; bvy = rn.e_uy;
+            } else if (rot == 2) {
+              ru = -rn.du; rv = -rn.dv; bux = -rn.e_ux; buy = -rn.e_uy; bvx = -rn.e_vx; bvy = -rn.e_vy;
+            } else {
+              ru = rn.dv; rv = -rn.du; bux = rn.e_vx; buy = rn.e_vy; bvx = -rn.e_ux; bvy = -rn.e_uy;
+            }
+            p1.nobs[i].ru = static_cast<int16_t>(ru);
+            p1.nobs[i].rv = static_cast<int16_t>(rv);
+            p1.nobs[i].valid = 1u;
+            r_min_u = std::min(r_min_u, ru); r_max_u = std::max(r_max_u, ru);
+            r_min_v = std::min(r_min_v, rv); r_max_v = std::max(r_max_v, rv);
+
+            const float mid = 0.5f * (p1.cands[rn.cid].l_black + p1.cands[rn.cid].l_white);
+            const float half_rng = std::max(0.02f, 0.5f * (p1.cands[rn.cid].l_white - p1.cands[rn.cid].l_black));
+            for (int k = 0; k < 8; ++k) {
+              const float fdx = static_cast<float>(kLatticeTables.beacon_off_dx[k * 2]) * (1.0f / 128.0f);
+              const float fdy = static_cast<float>(kLatticeTables.beacon_off_dy[k * 2]) * (1.0f / 128.0f);
+              const float sx = p1.cands[rn.cid].cx + fdx * bux + fdy * bvx;
+              const float sy = p1.cands[rn.cid].cy + fdx * buy + fdy * bvy;
+              if (sx < 1.0f || sy < 1.0f ||
+                  sx >= static_cast<float>(w - 2u) || sy >= static_cast<float>(h - 2u)) {
+                p1.nobs[i].valid = 0u;
+                break;
+              }
+              p1.nobs[i].obs[k] = std::clamp(
+                  (bilerp_q12_norm(lin_q12, w, h, sx, sy) - mid) / half_rng, -1.5f, +1.5f);
+            }
+          }
+
+          for (int u0 = -r_min_u - 1; u0 <= static_cast<int>(kHubsX) - 1 - r_max_u + 1; ++u0) {
+            for (int v0 = -r_min_v - 1; v0 <= static_cast<int>(kHubsY) - 1 - r_max_v + 1; ++v0) {
+              float corr_sum = 0.0f, mag_sum = 0.0f, sq_sum = 0.0f;
+              uint32_t valid_nodes = 0u;
+              for (uint32_t i = 0u; i < q_len; ++i) {
+                if (!p1.nobs[i].valid) continue;
+                const int uu = u0 + p1.nobs[i].ru;
+                const int vv = v0 + p1.nobs[i].rv;
+                if (uu < 0 || uu >= static_cast<int>(kHubsX) ||
+                    vv < 0 || vv >= static_cast<int>(kHubsY)) continue;
+                const int8_t *code = kLatticeTables.static_coord_signs[vv * kHubsX + uu];
+                for (int k = 0; k < 8; ++k) {
+                  const float ob = p1.nobs[i].obs[k];
+                  corr_sum += ob * static_cast<float>(code[k]);
+                  mag_sum  += std::abs(ob);
+                  sq_sum   += ob * ob;
+                }
+                ++valid_nodes;
+              }
+              if (valid_nodes < 4u || mag_sum < 0.5f || sq_sum < 1e-5f) continue;
+              const float norm_corr = corr_sum / mag_sum;
+              const float z_sigma   = corr_sum / std::sqrt(sq_sum);
+              const float total_sc  = norm_corr * std::sqrt(static_cast<float>(valid_nodes));
+              const float min_norm  = (valid_nodes >= 12u) ? 0.20f : 0.55f;
+              const float min_z     = (valid_nodes >= 12u) ? 5.25f : 4.75f;
+              if (norm_corr >= min_norm && z_sigma >= min_z && total_sc > best_coord_score) {
+                best_coord_score = total_sc;
+                best_comp_len = q_len;
+                std::memcpy(p1.best_comp, p1.q_bfs, q_len * sizeof(RelNode));
+                best_u0 = u0;
+                best_v0 = v0;
+                best_rot = rot;
+                if (norm_corr > 0.78f && valid_nodes >= 8u) found_good_comp = true;
+              }
+            }
+          }
         }
       }
-      return raw - corr;
+    }
+    if (best_coord_score > 2.4f && best_comp_len >= 10u) break;
+  }
+
+  if (best_comp_len < 4u || best_coord_score < 0.92f) return false;
+
+  uint32_t n_fit = 0u;
+  for (uint32_t i = 0u; i < best_comp_len; ++i) {
+    const RelNode &rn = p1.best_comp[i];
+    int ru = 0, rv = 0;
+    if (best_rot == 0)      { ru = rn.du;  rv = rn.dv; }
+    else if (best_rot == 1) { ru = -rn.dv; rv = rn.du; }
+    else if (best_rot == 2) { ru = -rn.du; rv = -rn.dv; }
+    else                    { ru = rn.dv;  rv = -rn.du; }
+    const int uu = best_u0 + ru;
+    const int vv = best_v0 + rv;
+    if (uu < 0 || uu >= static_cast<int>(kHubsX) || vv < 0 || vv >= static_cast<int>(kHubsY)) continue;
+    if (n_fit < 128u) {
+      IndexedHub ih{};
+      ih.u = static_cast<int16_t>(uu);
+      ih.v = static_cast<int16_t>(vv);
+      ih.cx = p1.cands[rn.cid].cx;
+      ih.cy = p1.cands[rn.cid].cy;
+      ih.l_black = p1.cands[rn.cid].l_black;
+      ih.l_white = p1.cands[rn.cid].l_white;
+      tr.idx_nodes[n_fit] = ih;
+      tr.fit_dx[n_fit] = static_cast<float>(64 + 128 * uu);
+      tr.fit_dy[n_fit] = static_cast<float>(64 + 128 * vv);
+      tr.fit_cx[n_fit] = ih.cx;
+      tr.fit_cy[n_fit] = ih.cy;
+      ++n_fit;
+    }
+  }
+  if (n_fit < 4u) return false;
+  if (!solve_homography_dlt(tr.fit_dx, tr.fit_dy, tr.fit_cx, tr.fit_cy, n_fit, H_out)) return false;
+
+  float h0x, h0y, h1x, h1y, h2x, h2y;
+  project_disp_raw(H_out, 832.0f, 480.0f, h0x, h0y);
+  project_disp_raw(H_out, 896.0f, 480.0f, h1x, h1y);
+  project_disp_raw(H_out, 832.0f, 544.0f, h2x, h2y);
+  const float fit_tile_px = 0.5f * (std::hypot(h1x - h0x, h1y - h0y) + std::hypot(h2x - h0x, h2y - h0y));
+  uint32_t n_in = 0u;
+  const float in_tol = std::max(5.0f, std::min(24.0f, fit_tile_px * 0.22f));
+  for (uint32_t i = 0u; i < n_fit; ++i) {
+    const IndexedHub &ih = tr.idx_nodes[i];
+    float px = 0.0f, py = 0.0f;
+    project_disp_raw(H_out, static_cast<float>(64 + 128 * ih.u), static_cast<float>(64 + 128 * ih.v), px, py);
+    if (std::hypot(px - ih.cx, py - ih.cy) < in_tol) {
+      tr.clean_nodes[n_in] = ih;
+      tr.fit_dx[n_in] = static_cast<float>(64 + 128 * ih.u);
+      tr.fit_dy[n_in] = static_cast<float>(64 + 128 * ih.v);
+      tr.fit_cx[n_in] = ih.cx;
+      tr.fit_cy[n_in] = ih.cy;
+      ++n_in;
+    }
+  }
+  if (n_in < 4u) return false;
+  if (n_in != n_fit && !solve_homography_dlt(tr.fit_dx, tr.fit_dy, tr.fit_cx, tr.fit_cy, n_in, H_out)) {
+    return false;
+  }
+  if (n_in >= 12u) {
+    uint32_t tight_cnt = 0u;
+    for (uint32_t i = 0u; i < n_in; ++i) {
+      const IndexedHub &ih = tr.clean_nodes[i];
+      float px = 0.0f, py = 0.0f;
+      project_disp_raw(H_out, static_cast<float>(64 + 128 * ih.u), static_cast<float>(64 + 128 * ih.v), px, py);
+      if (std::hypot(px - ih.cx, py - ih.cy) < 2.5f) ++tight_cnt;
+    }
+    if (tight_cnt >= (n_in * 3u) / 4u && tight_cnt >= 6u) {
+      uint32_t n_tight = 0u;
+      for (uint32_t i = 0u; i < n_in; ++i) {
+        const IndexedHub &ih = tr.clean_nodes[i];
+        float px = 0.0f, py = 0.0f;
+        project_disp_raw(H_out, static_cast<float>(64 + 128 * ih.u), static_cast<float>(64 + 128 * ih.v), px, py);
+        if (std::hypot(px - ih.cx, py - ih.cy) < 3.2f) {
+          tr.clean_nodes[n_tight] = ih;
+          tr.fit_dx[n_tight] = static_cast<float>(64 + 128 * ih.u);
+          tr.fit_dy[n_tight] = static_cast<float>(64 + 128 * ih.v);
+          tr.fit_cx[n_tight] = ih.cx;
+          tr.fit_cy[n_tight] = ih.cy;
+          ++n_tight;
+        }
+      }
+      if (n_tight >= 6u && n_tight != n_in) {
+        double H_tight[9];
+        if (solve_homography_dlt(tr.fit_dx, tr.fit_dy, tr.fit_cx, tr.fit_cy, n_tight, H_tight)) {
+          std::memcpy(H_out, H_tight, sizeof(H_tight));
+          n_in = n_tight;
+        }
+      }
+    }
+  }
+  std::memcpy(tr.idx_nodes, tr.clean_nodes, n_in * sizeof(IndexedHub));
+  diffuse_hub_residuals(tr, n_in, H_out, res_dx_out, res_dy_out);
+
+  double rms_sq = 0.0;
+  float mean_X = 0.0f, mean_Y = 0.0f;
+  for (uint32_t i = 0u; i < n_in; ++i) {
+    const IndexedHub &ih = tr.idx_nodes[i];
+    const float X = static_cast<float>(64 + 128 * ih.u);
+    const float Y = static_cast<float>(64 + 128 * ih.v);
+    mean_X += X;
+    mean_Y += Y;
+    float rpx = 0.0f, rpy = 0.0f;
+    project_disp_raw(H_out, X, Y, rpx, rpy);
+    rms_sq += static_cast<double>((ih.cx - rpx) * (ih.cx - rpx) + (ih.cy - rpy) * (ih.cy - rpy));
+  }
+  mean_X /= static_cast<float>(n_in);
+  mean_Y /= static_cast<float>(n_in);
+  float p0x, p0y, p1x, p1y, p2x, p2y;
+  project_disp_mesh(H_out, res_dx_out, res_dy_out, mean_X, mean_Y, p0x, p0y);
+  project_disp_mesh(H_out, res_dx_out, res_dy_out, mean_X + 64.0f, mean_Y, p1x, p1y);
+  project_disp_mesh(H_out, res_dx_out, res_dy_out, mean_X, mean_Y + 64.0f, p2x, p2y);
+  out_est_tile = 0.5f * (std::hypot(p1x - p0x, p1y - p0y) + std::hypot(p2x - p0x, p2y - p0y));
+  if (!(out_est_tile >= 6.0f && out_est_tile <= 260.0f)) return false;
+
+  // True-scale homography-guided re-refinement & completion across all visible hubs (0..90)
+  {
+    const float rad_est = std::clamp(out_est_tile * 0.25f, 2.2f, 56.0f);
+    const float em      = rad_est * 0.90f + 3.0f;
+    const int search_r  = std::clamp(static_cast<int>(std::ceil(out_est_tile * 0.14f)), 2, 12);
+    const float add_tol = std::max(6.0f, rad_est * 0.65f);
+    uint32_t n_ref = 0u;
+    for (uint32_t hv = 0u; hv < kHubsY && n_ref < 128u; ++hv) {
+      for (uint32_t hu = 0u; hu < kHubsX && n_ref < 128u; ++hu) {
+        const float X = static_cast<float>(64u + 128u * hu);
+        const float Y = static_cast<float>(64u + 128u * hv);
+        float px = 0.0f, py = 0.0f;
+        project_disp_mesh(H_out, res_dx_out, res_dy_out, X, Y, px, py);
+        if (!std::isfinite(px) || !std::isfinite(py) ||
+            px < em || py < em ||
+            px >= static_cast<float>(w) - em || py >= static_cast<float>(h) - em) {
+          continue;
+        }
+        float tx = px, ty = py, r_tr = rad_est, lb = 0.0f, lw = 0.0f;
+        bool ok_h = false;
+        if (rad_est >= 5.0f) {
+          ok_h = refine_bullseye_fullres(lin_q12, w, h, tx, ty, r_tr, lb, lw, low_contrast_blur, 2);
+        }
+        if (!ok_h) {
+          tx = px; ty = py; r_tr = rad_est;
+          ok_h = refine_bullseye_fullres(lin_q12, w, h, tx, ty, r_tr, lb, lw, low_contrast_blur, search_r);
+        }
+        if (ok_h && std::hypot(tx - px, ty - py) < add_tol) {
+          IndexedHub ih{};
+          ih.u = static_cast<int16_t>(hu);
+          ih.v = static_cast<int16_t>(hv);
+          ih.cx = tx;
+          ih.cy = ty;
+          ih.l_black = lb;
+          ih.l_white = lw;
+          tr.clean_nodes[n_ref] = ih;
+          tr.fit_dx[n_ref] = X;
+          tr.fit_dy[n_ref] = Y;
+          tr.fit_cx[n_ref] = tx;
+          tr.fit_cy[n_ref] = ty;
+          ++n_ref;
+        } else if (tr.hub_detected[hv * kHubsX + hu]) {
+          for (uint32_t k = 0u; k < n_in; ++k) {
+            if (tr.idx_nodes[k].u == static_cast<int16_t>(hu) &&
+                tr.idx_nodes[k].v == static_cast<int16_t>(hv)) {
+              tr.clean_nodes[n_ref] = tr.idx_nodes[k];
+              tr.fit_dx[n_ref] = X;
+              tr.fit_dy[n_ref] = Y;
+              tr.fit_cx[n_ref] = tr.idx_nodes[k].cx;
+              tr.fit_cy[n_ref] = tr.idx_nodes[k].cy;
+              ++n_ref;
+              break;
+            }
+          }
+        }
+      }
+    }
+    if (n_ref >= 4u) {
+      n_in = n_ref;
+      std::memcpy(tr.idx_nodes, tr.clean_nodes, n_in * sizeof(IndexedHub));
+      double H_ref[9];
+      if (solve_homography_dlt(tr.fit_dx, tr.fit_dy, tr.fit_cx, tr.fit_cy, n_in, H_ref)) {
+        std::memcpy(H_out, H_ref, sizeof(H_ref));
+      }
+      diffuse_hub_residuals(tr, n_in, H_out, res_dx_out, res_dy_out);
+      rms_sq = 0.0;
+      for (uint32_t i = 0u; i < n_in; ++i) {
+        const IndexedHub &ih = tr.idx_nodes[i];
+        float rpx = 0.0f, rpy = 0.0f;
+        project_disp_raw(H_out, static_cast<float>(64 + 128 * ih.u), static_cast<float>(64 + 128 * ih.v), rpx, rpy);
+        rms_sq += static_cast<double>((ih.cx - rpx) * (ih.cx - rpx) + (ih.cy - rpy) * (ih.cy - rpy));
+      }
+    }
+  }
+
+  out_num_idx = n_in;
+  out_rms_px  = std::sqrt(rms_sq / static_cast<double>(n_in));
+  return true;
+}
+
+// ============================================================================
+// Per-Hub H8 Phase Demodulation & Spatially Local Rolling-Shutter Tracking
+// ============================================================================
+static bool decode_hub_beacons_and_fseq(
+    const uint16_t *lin_q12, uint32_t w, uint32_t h,
+    bool has_last_fseq, bool epoch_confirmed, uint32_t last_fseq, bool last_used_blob,
+    const double H[9], const float res_dx[kNumHubs], const float res_dy[kNumHubs],
+    ContinuousV3TransientHdr &tr, uint32_t num_idx,
+    uint32_t &out_dom_fseq, float &out_mean_alpha, float &out_mean_beta,
+    double &out_collar_snr_db, uint32_t &out_vis_tiles, uint32_t &out_crop_tiles) noexcept {
+  std::memset(tr.hub_P8, 0, sizeof(tr.hub_P8));
+  uint32_t valid_beacons = 0u;
+
+  for (uint32_t i = 0u; i < num_idx; ++i) {
+    IndexedHub &ih = tr.idx_nodes[i];
+    ih.glare_bad = 0u;
+    const uint32_t hidx = static_cast<uint32_t>(ih.v) * kHubsX + static_cast<uint32_t>(ih.u);
+    const float Xc = static_cast<float>(64 + 128 * ih.u);
+    const float Yc = static_cast<float>(64 + 128 * ih.v);
+
+    float sum_pos = 0.0f, sum_neg = 0.0f;
+    int cnt_pos = 0, cnt_neg = 0;
+    bool in_bounds = true;
+    for (int k = 0; k < 8; ++k) {
+      float cu = 0.0f, cv = 0.0f;
+      project_disp_mesh(H, res_dx, res_dy,
+                        Xc + kLatticeTables.beacon_off_dx[k * 2],
+                        Yc + kLatticeTables.beacon_off_dy[k * 2], cu, cv);
+      if (cu < 2.0f || cv < 2.0f ||
+          cu >= static_cast<float>(w - 3u) || cv >= static_cast<float>(h - 3u)) {
+        in_bounds = false;
+        break;
+      }
+      const float val = bilerp_q12_norm(lin_q12, w, h, cu, cv);
+      if (kLatticeTables.static_coord_signs[hidx][k] > 0) { sum_pos += val; ++cnt_pos; }
+      else                                                { sum_neg += val; ++cnt_neg; }
+    }
+    if (!in_bounds || cnt_pos == 0 || cnt_neg == 0) {
+      ih.glare_bad = 1u;
+      continue;
+    }
+    const float l_hi = sum_pos / static_cast<float>(cnt_pos);
+    const float l_lo = sum_neg / static_cast<float>(cnt_neg);
+    if (l_hi - l_lo < (last_used_blob ? 0.006f : 0.022f)) {
+      ih.glare_bad = 1u;
+      continue;
+    }
+    ih.l_white = l_hi;
+    ih.l_black = l_lo;
+    const float mid = 0.5f * (l_hi + l_lo);
+    const float half_amp = 0.5f * (l_hi - l_lo) / 0.96f;
+
+    float z[8];
+    for (int k = 0; k < 8; ++k) {
+      float cu = 0.0f, cv = 0.0f;
+      project_disp_mesh(H, res_dx, res_dy,
+                        Xc + kLatticeTables.beacon_off_dx[k * 2 + 1],
+                        Yc + kLatticeTables.beacon_off_dy[k * 2 + 1], cu, cv);
+      if (cu < 2.0f || cv < 2.0f ||
+          cu >= static_cast<float>(w - 3u) || cv >= static_cast<float>(h - 3u)) {
+        in_bounds = false;
+        break;
+      }
+      const float norm_y = (bilerp_q12_norm(lin_q12, w, h, cu, cv) - mid) / half_amp;
+      z[k] = norm_y * static_cast<float>(kLatticeTables.dyn_scramble_signs[hidx][k]);
+    }
+    if (!in_bounds) {
+      ih.glare_bad = 1u;
+      continue;
+    }
+    for (int r = 0; r < 8; ++r) {
+      float acc = 0.0f;
+      for (int k = 0; k < 8; ++k) acc += z[k] * static_cast<float>(kLatticeTables.H8[r][k]);
+      tr.hub_P8[i][r] = acc * 0.125f;
+    }
+    ++valid_beacons;
+  }
+  if (valid_beacons < 3u) return false;
+
+  const bool lock_ep_win = has_last_fseq && epoch_confirmed;
+  const uint32_t last_ep = (last_fseq >> 3u) & 511u;
+  const uint32_t ep_lo = lock_ep_win ? ((last_ep > 3u) ? (last_ep - 3u) : 0u) : 0u;
+  const uint32_t ep_hi = lock_ep_win ? std::min<uint32_t>(511u, last_ep + 4u) : 511u;
+
+  uint32_t best_ep = 0u;
+  int dom_r = 0;
+  float best_coh = -1e9f;
+
+  auto eval_ep_range = [&](uint32_t lo, uint32_t hi) noexcept {
+    for (uint32_t ep = lo; ep <= hi; ++ep) {
+      const int8_t *ep_signs = kLatticeTables.epoch_hub_signs[ep];
+      float coh_r[8] = {};
+      for (uint32_t i = 0u; i < num_idx; ++i) {
+        if (tr.idx_nodes[i].glare_bad) continue;
+        const uint32_t hidx = static_cast<uint32_t>(tr.idx_nodes[i].v) * kHubsX + static_cast<uint32_t>(tr.idx_nodes[i].u);
+        const float es = static_cast<float>(ep_signs[hidx]);
+        for (int r = 0; r < 8; ++r) coh_r[r] += tr.hub_P8[i][r] * es;
+      }
+      for (int r = 0; r < 8; ++r) {
+        if (coh_r[r] > best_coh) {
+          best_coh = coh_r[r];
+          best_ep  = ep;
+          dom_r    = r;
+        }
+      }
+    }
+  };
+  eval_ep_range(ep_lo, ep_hi);
+
+  auto check_ep_snr = [&](float &out_snr_lin) noexcept -> bool {
+    float coh_best[8] = {};
+    float coh_decoy[8] = {};
+    const uint32_t decoy_ep = (best_ep + 257u) & 511u;
+    for (uint32_t i = 0u; i < num_idx; ++i) {
+      if (tr.idx_nodes[i].glare_bad) continue;
+      const uint32_t hidx = static_cast<uint32_t>(tr.idx_nodes[i].v) * kHubsX + static_cast<uint32_t>(tr.idx_nodes[i].u);
+      const float es = static_cast<float>(kLatticeTables.epoch_hub_signs[best_ep][hidx]);
+      const float ds = static_cast<float>(kLatticeTables.epoch_hub_signs[decoy_ep][hidx]);
+      for (int r = 0; r < 8; ++r) {
+        coh_best[r]  += tr.hub_P8[i][r] * es;
+        coh_decoy[r] += tr.hub_P8[i][r] * ds;
+      }
+    }
+    float noise_sq = 1e-6f;
+    for (int r = 0; r < 8; ++r) {
+      if (r == ((dom_r + 7) & 7) || r == dom_r || r == ((dom_r + 1) & 7)) continue;
+      noise_sq += coh_best[r] * coh_best[r] + coh_decoy[r] * coh_decoy[r];
+    }
+    const float noise_rms = std::sqrt(noise_sq / 10.0f);
+    out_snr_lin = (best_coh * best_coh) / std::max(1e-6f, noise_rms * noise_rms);
+    return (best_coh > 0.03f && best_coh >= 2.95f * noise_rms);
+  };
+
+  float snr_lin = 0.0f;
+  bool ep_ok = check_ep_snr(snr_lin);
+  if (!ep_ok && lock_ep_win) {
+    best_coh = -1e9f;
+    eval_ep_range(0u, 511u);
+    ep_ok = check_ep_snr(snr_lin);
+  }
+  if (!ep_ok) return false;
+
+  out_collar_snr_db = 10.0 * std::log10(std::max(1.0, static_cast<double>(snr_lin)));
+  const uint32_t base_q = (best_ep << 3u) | static_cast<uint32_t>(dom_r);
+  out_dom_fseq = base_q;
+
+  auto signed_hub_corr = [&](uint32_t idx, uint32_t hidx, uint32_t qc) noexcept -> float {
+    const float es = static_cast<float>(kLatticeTables.epoch_hub_signs[(qc >> 3u) & 511u][hidx]);
+    return tr.hub_P8[idx][qc & 7u] * es;
+  };
+
+  float sum_alpha = 0.0f, sum_beta = 0.0f;
+  uint32_t cnt_ab = 0u;
+  for (uint32_t i = 0u; i < num_idx; ++i) {
+    IndexedHub &ih = tr.idx_nodes[i];
+    if (ih.glare_bad) continue;
+
+    auto smooth_corr = [&](uint32_t qc) noexcept -> float {
+      float acc = 0.0f, wsum = 0.0f;
+      for (uint32_t j = 0u; j < num_idx; ++j) {
+        if (tr.idx_nodes[j].glare_bad) continue;
+        const int du = ih.u - tr.idx_nodes[j].u;
+        const int dv = ih.v - tr.idx_nodes[j].v;
+        const int d2 = du * du + dv * dv;
+        if (d2 > 2) continue;
+        const float wgt = (d2 == 0) ? 2.0f : 1.0f;
+        const uint32_t hj = static_cast<uint32_t>(tr.idx_nodes[j].v) * kHubsX + static_cast<uint32_t>(tr.idx_nodes[j].u);
+        acc  += wgt * signed_hub_corr(j, hj, qc);
+        wsum += wgt;
+      }
+      return (wsum > 0.0f) ? (acc / wsum) : 0.0f;
     };
 
-    for (uint32_t p = 0u; p < kContinuousPilotTiles; ++p) {
-      const uint16_t tidx = kContMap.pilot_active_idx[p];
-      if (!tile_is_active(tidx)) continue;
-      const uint32_t z = kContMap.active[tidx].zone;
-      const double rw = tile_row_weight(tidx);
-      for (uint32_t m = 0u; m < n_modes5; m += 16u) {
-        double hb = 1.0;
-        const double y = obs_l5(tidx, m, &hb) / rw;
-        const double s = static_cast<double>(bit_to_sign(cont_pilot_bit(fseq16, 5u, p, m)));
-        gain_z[z] += (y / hb) * s;
-        cnt_z[z] += 1u;
+    int best_dq = 0;
+    float best_m = -1e9f;
+    for (int dq = -1; dq <= +1; ++dq) {
+      const uint32_t qc = (base_q + static_cast<uint32_t>(4096 + dq)) & 4095u;
+      const float m = smooth_corr(qc);
+      if (m > best_m) { best_m = m; best_dq = dq; }
+    }
+    const uint32_t qm   = (base_q + static_cast<uint32_t>(4096 + best_dq)) & 4095u;
+    const uint32_t q_nx = (qm + 1u) & 4095u;
+    const uint32_t q_pv = (qm + 4095u) & 4095u;
+    const float pm   = std::max(0.0f, smooth_corr(qm));
+    const float p_nx = std::max(0.0f, smooth_corr(q_nx));
+    const float p_pv = std::max(0.0f, smooth_corr(q_pv));
+
+    float n_var = 0.0f;
+    for (int r = 0; r < 8; ++r) {
+      if (r == static_cast<int>(qm & 7u) ||
+          r == static_cast<int>(q_nx & 7u) ||
+          r == static_cast<int>(q_pv & 7u)) continue;
+      n_var += tr.hub_P8[i][r] * tr.hub_P8[i][r];
+    }
+    const float n_std = std::max(0.035f, std::sqrt(n_var / 5.0f) * 2.2f);
+    const float nf = 0.45f * n_std;
+
+    const float wm = std::max(0.05f, pm);
+    const float w_next = std::max(0.0f, p_nx - nf);
+    const float w_prev = std::max(0.0f, p_pv - nf);
+
+    if (w_next >= w_prev) {
+      const float tot = wm + w_next + w_prev;
+      ih.q_main = qm;
+      ih.q_alt  = q_nx;
+      ih.w_main = wm / tot;
+      ih.w_alt  = w_next / tot;
+      ih.w_prev = w_prev / tot;
+    } else {
+      const float tot = wm + w_prev;
+      ih.q_main = qm;
+      ih.q_alt  = q_pv;
+      ih.w_main = wm / tot;
+      ih.w_alt  = w_prev / tot;
+      ih.w_prev = 0.0f;
+    }
+    ih.noise_std = n_std;
+    sum_alpha += ih.w_alt;
+    sum_beta  += ih.w_prev;
+    ++cnt_ab;
+  }
+  if (cnt_ab == 0u) return false;
+  out_mean_alpha = sum_alpha / static_cast<float>(cnt_ab);
+  out_mean_beta  = sum_beta  / static_cast<float>(cnt_ab);
+
+  out_vis_tiles  = 0u;
+  out_crop_tiles = 0u;
+  for (uint32_t ty = 0u; ty < kTilesY; ++ty) {
+    for (uint32_t tx = 0u; tx < kTilesX; ++tx) {
+      const uint32_t tidx = ty * kTilesX + tx;
+      tr.tile_glared[tidx] = 0u;
+      const float tcx = static_cast<float>(tx * 64u + 32u);
+      const float tcy = static_cast<float>(ty * 64u + 32u);
+
+      float c0x, c0y, c1x, c1y, c2x, c2y, c3x, c3y;
+      project_disp_mesh(H, res_dx, res_dy, static_cast<float>(tx * 64u + 2u),  static_cast<float>(ty * 64u + 2u),  c0x, c0y);
+      project_disp_mesh(H, res_dx, res_dy, static_cast<float>(tx * 64u + 62u), static_cast<float>(ty * 64u + 2u),  c1x, c1y);
+      project_disp_mesh(H, res_dx, res_dy, static_cast<float>(tx * 64u + 2u),  static_cast<float>(ty * 64u + 62u), c2x, c2y);
+      project_disp_mesh(H, res_dx, res_dy, static_cast<float>(tx * 64u + 62u), static_cast<float>(ty * 64u + 62u), c3x, c3y);
+
+      const float min_cx = std::min({c0x, c1x, c2x, c3x});
+      const float max_cx = std::max({c0x, c1x, c2x, c3x});
+      const float min_cy = std::min({c0y, c1y, c2y, c3y});
+      const float max_cy = std::max({c0y, c1y, c2y, c3y});
+
+      if (min_cx < 2.0f || min_cy < 2.0f ||
+          max_cx >= static_cast<float>(w) - 3.0f ||
+          max_cy >= static_cast<float>(h) - 3.0f) {
+        tr.tile_vis[tidx] = 0u;
+        ++out_crop_tiles;
+        continue;
+      }
+
+      float best_d2 = 1e30f;
+      int nearest_i = -1;
+      float sw = 0.0f, s_lb = 0.0f, s_lw = 0.0f, s_ns = 0.0f;
+      for (uint32_t i = 0u; i < num_idx; ++i) {
+        const IndexedHub &ih = tr.idx_nodes[i];
+        if (ih.glare_bad) continue;
+        const float dx = tcx - static_cast<float>(64 + 128 * ih.u);
+        const float dy = tcy - static_cast<float>(64 + 128 * ih.v);
+        const float d2 = dx * dx + dy * dy;
+        if (d2 < best_d2) { best_d2 = d2; nearest_i = static_cast<int>(i); }
+        if (d2 < 240.0f * 240.0f) {
+          const float wgt = 1.0f / (d2 + 1600.0f);
+          sw   += wgt;
+          s_lb += wgt * ih.l_black;
+          s_lw += wgt * ih.l_white;
+          s_ns += wgt * ih.noise_std;
+        }
+      }
+      if (nearest_i < 0 || best_d2 > 180.0f * 180.0f || sw <= 1e-9f) {
+        tr.tile_vis[tidx] = 0u;
+        ++out_crop_tiles;
+        continue;
+      }
+
+      tr.tile_vis[tidx]    = 1u;
+      tr.tile_lblack[tidx] = s_lb / sw;
+      tr.tile_lwhite[tidx] = s_lw / sw;
+      tr.tile_nstd[tidx]   = s_ns / sw;
+      tr.tile_qmain[tidx]  = tr.idx_nodes[nearest_i].q_main;
+      tr.tile_qalt[tidx]   = tr.idx_nodes[nearest_i].q_alt;
+      tr.tile_wmain[tidx]  = tr.idx_nodes[nearest_i].w_main;
+      tr.tile_walt[tidx]   = tr.idx_nodes[nearest_i].w_alt;
+      tr.tile_wprev[tidx]  = tr.idx_nodes[nearest_i].w_prev;
+      ++out_vis_tiles;
+    }
+  }
+  return out_vis_tiles > 0u;
+}
+
+[[maybe_unused]] static inline int8_t float_to_q5_i8(float v) noexcept {
+  int32_t q = fast_round_i32(v * 32.0f);
+  if (q > 127) q = 127;
+  if (q < -127) q = -127;
+  return static_cast<int8_t>(q);
+}
+
+static inline float q5_i8_to_float(int8_t q) noexcept {
+  return static_cast<float>(q) * (1.0f / 32.0f);
+}
+
+static inline float q7_i8_to_float(int8_t q) noexcept {
+  return static_cast<float>(q) * (1.0f / 128.0f);
+}
+
+static inline float wiener_llr_weight_exact(float amp, float w_self, float w_interf, float noise_std) noexcept {
+  const float sig = amp * w_self;
+  const float var = noise_std * noise_std + (amp * w_interf) * (amp * w_interf);
+  return 2.0f * sig / std::max(1e-4f, var);
+}
+
+static inline void accum_llr_i16(int16_t &dst, float w_llr, float obs) noexcept {
+  int32_t delta = fast_round_i32(w_llr * obs * 16.0f);
+  if (delta > 8192) delta = 8192;
+  if (delta < -8192) delta = -8192;
+  int32_t s = static_cast<int32_t>(dst) + delta;
+  if (s > 30000) s = 30000;
+  if (s < -30000) s = -30000;
+  dst = static_cast<int16_t>(s);
+}
+
+static inline void accum_llr_s2_i8(int8_t &dst, float w_llr, float obs) noexcept {
+  const float w_cap = std::min(180.0f, w_llr);
+  int32_t delta = fast_round_i32(w_cap * obs * 6.0f);
+  if (delta > 60) delta = 60;
+  if (delta < -60) delta = -60;
+  int32_t s = static_cast<int32_t>(dst) + delta;
+  if (s > 127) s = 127;
+  if (s < -127) s = -127;
+  dst = static_cast<int8_t>(s);
+}
+
+static void resample_visible_tiles(
+    const airgap::kernels::KernelTable *kt,
+    const uint16_t *lin_q12, uint32_t w, uint32_t h, bool sample_s2,
+    const double H[9], const float res_dx[kNumHubs], const float res_dy[kNumHubs],
+    ContinuousV3TransientHdr &tr, ContinuousV3Persistent &ps, ContinuousV3Phase2Scratch &p2,
+    uint32_t &io_vis_tiles, uint32_t &out_glared_tiles) noexcept {
+  out_glared_tiles = 0u;
+  uint32_t dpw_batch_tidx[4];
+  uint32_t dpw_batch_n = 0u;
+
+  auto flush_s2_dpw_batch = [&]() noexcept {
+    if (dpw_batch_n == 0u) return;
+    if (dpw_batch_n >= 2u) {
+      kt->dpw_tree64_batch_q12(p2.dpw_in, p2.dpw_modes, dpw_batch_n);
+    } else {
+      kt->dpw_tree64_q12(p2.dpw_in, p2.dpw_modes);
+    }
+    for (uint32_t bi = 0u; bi < dpw_batch_n; ++bi) {
+      const uint32_t tidx = dpw_batch_tidx[bi];
+      const uint32_t ty = tidx / kTilesX;
+      const uint32_t tx = tidx % kTilesX;
+      const uint32_t qy = (ty < 14u) ? (ty & 1u) : 1u;
+      const uint32_t qx = tx & 1u;
+      const int16_t *modes = p2.dpw_modes + static_cast<size_t>(bi) * 4096u;
+      int8_t *m_dst = p2.tile_m16_q7 + static_cast<size_t>(tidx) * 672u;
+      for (uint32_t c = 0u; c < 56u; ++c) {
+        const uint32_t cx = kLatticeTables.data_cell_cx[qy][qx][c];
+        const uint32_t cy = kLatticeTables.data_cell_cy[qy][qx][c];
+        for (uint32_t qv = 0u; qv < 2u; ++qv) {
+          for (uint32_t qu = 0u; qu < 2u; ++qu) {
+            const uint32_t q16 = (cy * 2u + qv) * 16u + (cx * 2u + qu);
+            const int32_t dx0 = static_cast<int32_t>(modes[3072u + q16]);
+            const int32_t dx1 = static_cast<int32_t>(modes[3328u + q16]);
+            const int32_t dy  = static_cast<int32_t>(modes[3584u + q16]);
+            const int32_t w01_q7 = (dy + 4) >> 3;
+            const int32_t w10_q7 = (dx0 + dx1 + 4) >> 3;
+            const int32_t w11_q7 = (dx0 - dx1 + 4) >> 3;
+            const uint32_t q_idx = c * 4u + (qv * 2u + qu);
+            m_dst[q_idx * 3u + 0u] = static_cast<int8_t>(std::clamp(w01_q7, -127, 127));
+            m_dst[q_idx * 3u + 1u] = static_cast<int8_t>(std::clamp(w10_q7, -127, 127));
+            m_dst[q_idx * 3u + 2u] = static_cast<int8_t>(std::clamp(w11_q7, -127, 127));
+          }
+        }
       }
     }
-    const uint32_t tot_c = cnt_z[0] + cnt_z[1] + cnt_z[2] + cnt_z[3];
-    const double gain_all = (tot_c > 0u) ? ((gain_z[0] + gain_z[1] + gain_z[2] + gain_z[3]) / tot_c) : 0.0;
-    if (tot_c >= 32u && gain_all > 16.0) {
-      if (q_ref0 > 0.0) {
-        const double q_est5 = gain_all / dpw_mode_unit_scale(prof, 5u, phase);
-        st->hist_mtf[phase][5] = static_cast<float>(std::clamp(q_est5 / q_ref0, 0.0, 1.15));
+    dpw_batch_n = 0u;
+  };
+
+  for (uint32_t ty = 0u; ty < kTilesY; ++ty) {
+    const uint32_t qy = (ty < 14u) ? (ty & 1u) : 1u;
+    for (uint32_t tx = 0u; tx < kTilesX; ++tx) {
+      const uint32_t qx = tx & 1u;
+      const uint32_t tidx = ty * kTilesX + tx;
+      if (!tr.tile_vis[tidx]) continue;
+
+      const float mid = 0.5f * (tr.tile_lblack[tidx] + tr.tile_lwhite[tidx]);
+      const float half_amp = std::max(0.02f, 0.5f * (tr.tile_lwhite[tidx] - tr.tile_lblack[tidx]));
+      const float inv_amp  = 1.0f / half_amp;
+      const float glare_thr = (tr.tile_lwhite[tidx] >= 0.972f) ? 1.05f : 0.988f;
+
+      const float X0 = static_cast<float>(tx * 64u);
+      const float Y0 = static_cast<float>(ty * 64u);
+      float u00, v00, u10, v10, u01, v01, u11, v11;
+      project_disp_mesh(H, res_dx, res_dy, X0,         Y0,         u00, v00);
+      project_disp_mesh(H, res_dx, res_dy, X0 + 64.0f, Y0,         u10, v10);
+      project_disp_mesh(H, res_dx, res_dy, X0,         Y0 + 64.0f, u01, v01);
+      project_disp_mesh(H, res_dx, res_dy, X0 + 64.0f, Y0 + 64.0f, u11, v11);
+
+      int8_t *q4_dst = ps.tile_q4_q5 + static_cast<size_t>(tidx) * 224u;
+      int16_t *dpw_tile = sample_s2 ? (p2.dpw_in + static_cast<size_t>(dpw_batch_n) * 4096u) : nullptr;
+      if (dpw_tile != nullptr) {
+        std::memset(dpw_tile, 0, 4096u * sizeof(int16_t));
       }
-      uint8_t *hptr5 = hist_level_ptr(st, phase, 5u);
-      for (uint32_t d = 0u; d < kContinuousDataTiles; ++d) {
-        const uint16_t tidx = kContMap.data_active_idx[d];
-        if (!tile_is_active(tidx)) continue;
-        for (uint32_t m = 0u; m < n_modes5; ++m) {
-          double hb = 1.0;
-          const double y = obs_l5(tidx, m, &hb);
-          bit_set_msb(hptr5, d * n_modes5 + m, (y >= 0.0) ? 0u : 1u);
-        }
+
+      const int32_t uv_corners_q8[8] = {
+          std::clamp(fast_round_i32(u00 * 256.0f), -8388608, 8388607),
+          std::clamp(fast_round_i32(v00 * 256.0f), -8388608, 8388607),
+          std::clamp(fast_round_i32(u10 * 256.0f), -8388608, 8388607),
+          std::clamp(fast_round_i32(v10 * 256.0f), -8388608, 8388607),
+          std::clamp(fast_round_i32(u01 * 256.0f), -8388608, 8388607),
+          std::clamp(fast_round_i32(v01 * 256.0f), -8388608, 8388607),
+          std::clamp(fast_round_i32(u11 * 256.0f), -8388608, 8388607),
+          std::clamp(fast_round_i32(v11 * 256.0f), -8388608, 8388607),
+      };
+      const int32_t mid_q12     = fast_round_i32(mid * 4096.0f);
+      const int32_t inv_amp_q10 = fast_round_i32(inv_amp * 1024.0f);
+      const int32_t glare_q12   = (glare_thr > 1.0f) ? 4301 : 4047;
+
+      const uint32_t sat_cnt = kt->resample_tile56_q12(
+          lin_q12, w, h, uv_corners_q8,
+          mid_q12, inv_amp_q10, glare_q12,
+          kLatticeTables.data_cell_cx[qy][qx],
+          kLatticeTables.data_cell_cy[qy][qx],
+          q4_dst, dpw_tile);
+
+      if (sat_cnt > 400u) {
+        tr.tile_vis[tidx] = 0u;
+        tr.tile_glared[tidx] = 1u;
+        ++out_glared_tiles;
+        if (io_vis_tiles > 0u) --io_vis_tiles;
+        continue;
       }
 
-      if (!r->transfer_complete) {
-        for (uint32_t z = 0u; z < 4u; ++z) {
-          gain_z[z] = (cnt_z[z] >= 24u) ? (gain_z[z] / cnt_z[z]) : gain_all;
-        }
-        for (uint32_t p = 0u; p < kContinuousPilotTiles; ++p) {
-          const uint16_t tidx = kContMap.pilot_active_idx[p];
-          if (!tile_is_active(tidx)) continue;
-          const uint32_t z = kContMap.active[tidx].zone;
-          const double rw = tile_row_weight(tidx);
-          for (uint32_t m = 0u; m < n_modes5; m += 16u) {
-            double hb = 1.0;
-            const double y = obs_l5(tidx, m, &hb);
-            const double s = static_cast<double>(bit_to_sign(cont_pilot_bit(fseq16, 5u, p, m)));
-            const double e = y - (gain_z[z] * rw * hb) * s;
-            var_z[z] += e * e;
-          }
-        }
-        const double var_all = (var_z[0] + var_z[1] + var_z[2] + var_z[3]) / tot_c;
-        const double snr5 = (gain_all * 0.72 * gain_all * 0.72) / std::max(16.0, var_all);
-        if (snr5 > 0.01) {
-          r->diag.level_snr_db[5] = std::max(r->diag.level_snr_db[5], 10.0 * std::log10(snr5));
-        }
-        st->hist_mtf[phase][5] = static_cast<float>((snr5 >= 2.0)
-            ? (std::sqrt(std::clamp(static_cast<double>(st->hist_mtf[phase][5]), 0.0, 1.0)) * (snr5 / (1.0 + snr5)))
-            : 0.0);
-        if (snr5 >= 1.80) {
-          *inout_snr_db_acc += 10.0 * std::log10(snr5);
-          *inout_snr_cnt += 1u;
-
-          double A_zone[4], ve_zone[4];
-          for (uint32_t z = 0u; z < 4u; ++z) {
-            A_zone[z] = std::max(0.0, gain_z[z]);
-            ve_zone[z] = (cnt_z[z] >= 24u) ? (var_z[z] / cnt_z[z]) : var_all;
-          }
-
-          int16_t *l5_wire_llr = r->scratch->cont_fine.l5_llr;
-          for (uint32_t d = 0u; d < kContinuousDataTiles; ++d) {
-            const uint16_t tidx = kContMap.data_active_idx[d];
-            if (!tile_is_active(tidx)) continue;
-            const uint32_t z = kContMap.active[tidx].zone;
-            const double rw = tile_row_weight(tidx);
-            const double A_z = A_zone[z] * rw;
-            const double v_e = ve_zone[z];
-            const uint32_t gx_base = static_cast<uint32_t>(kContMap.active[tidx].tx) * 16u;
-            const uint32_t gy_base = static_cast<uint32_t>(kContMap.active[tidx].ty) * 16u;
-            int16_t *dst_tile = l5_wire_llr + d * n_modes5;
-            for (uint32_t by = 0u; by < 16u; ++by) {
-              const uint32_t gy = gy_base + by;
-              for (uint32_t bx = 0u; bx < 16u; ++bx) {
-                const uint32_t gx = gx_base + bx;
-                const double c_self = static_cast<double>(st->chat_grid[gy * GW + gx]);
-                const double hb = std::max(0.20, 1.0 - std::abs(c_self));
-                const double mu = A_z * hb;
-                const double sc = 369.3299304675746 * (2.0 * mu / std::max({16.0, 0.35 * v_e, 0.035 * mu * mu}));
-                for (uint32_t dy = 0u; dy < 2u; ++dy) {
-                  for (uint32_t dx = 0u; dx < 2u; ++dx) {
-                    const uint32_t sq5 = ((by * 2u + dy) << 5u) | (bx * 2u + dx);
-                    auto demap_l5 = [&](uint32_t m_idx) noexcept {
-                      double dummy_hb = 1.0;
-                      const double y = obs_l5(tidx, m_idx, &dummy_hb);
-                      int32_t q = static_cast<int32_t>(std::lround(y * sc));
-                      if (q == 0) q = (y >= 0.0) ? 1 : -1;
-                      dst_tile[m_idx] = static_cast<int16_t>(std::clamp(q, -12000, +12000));
-                    };
-                    demap_l5(sq5);
-                    if (phase == 0u) demap_l5(1024u + sq5);
-                  }
-                }
-              }
-            }
-          }
-
-          const uint32_t n_units5   = phase ? 16u : 32u;
-          const uint32_t tiles_unit = phase ? 16u : 8u;
-          const uint32_t bytes_tile = n_modes5 >> 3u;
-          const uint32_t max_erased_tiles = phase ? 2u : 1u;
-
-          for (uint32_t u = 0u; u < n_units5 && !r->transfer_complete; ++u) {
-            const uint32_t d_base = u * tiles_unit;
-            uint32_t inactive_tiles = 0u;
-            for (uint32_t td = 0u; td < tiles_unit; ++td) {
-              if (!tile_is_active(kContMap.data_active_idx[d_base + td])) ++inactive_tiles;
-            }
-            if (inactive_tiles > max_erased_tiles) continue;
-
-            std::memset(st->unit_erasure, 0, 8u * 255u);
-            const uint32_t unit_byte_base = u * 2048u;
-            for (uint32_t j = 0u; j < 255u; ++j) {
-              for (uint32_t cw = 0u; cw < 8u; ++cw) {
-                const uint32_t src_b     = j * 8u + cw;
-                const uint32_t local_wb  = (src_b * 997u) & 2047u;
-                const uint32_t wire_byte = unit_byte_base + local_wb;
-                const uint32_t d_ord     = wire_byte / bytes_tile;
-                const uint16_t tidx      = kContMap.data_active_idx[d_ord];
-                const uint32_t dst_byte  = cw * 255u + j;
-
-                if (!tile_is_active(tidx)) {
-                  st->unit_erasure[dst_byte] = 1u;
-                  std::memset(st->unit_llr + dst_byte * 8u, 0, 8u * sizeof(int16_t));
-                } else {
-                  std::memcpy(
-                      st->unit_llr + dst_byte * 8u,
-                      l5_wire_llr + wire_byte * 8u,
-                      8u * sizeof(int16_t));
-                }
-              }
-            }
-            (void)decode_and_push_rs8_micro_unit(r, st, stats);
-          }
-        }
+      if (sample_s2) {
+        dpw_batch_tidx[dpw_batch_n++] = tidx;
+        if (dpw_batch_n == 4u) flush_s2_dpw_batch();
       }
     }
   }
+  if (sample_s2) flush_s2_dpw_batch();
+}
+
+static inline UnitSlotI16 &get_ring_slot_i16(UnitSlotI16 *ring, uint32_t unit_idx, uint32_t q12) noexcept {
+  UnitSlotI16 &s = ring[unit_idx * 4u + (q12 & 3u)];
+  if (s.fseq != (q12 & 4095u)) {
+    s.fseq = q12 & 4095u;
+    s.decoded = 0u;
+    s.obs_count = 0u;
+    std::memset(s.llr, 0, sizeof(s.llr));
+  }
+  return s;
+}
+
+static inline const UnitSlotI16 *find_decoded_slot_i16(const UnitSlotI16 *ring, uint32_t unit_idx, uint32_t q12) noexcept {
+  const UnitSlotI16 &s = ring[unit_idx * 4u + (q12 & 3u)];
+  return (s.fseq == (q12 & 4095u) && s.decoded != 0u) ? &s : nullptr;
+}
+
+static inline UnitSlotI16 &get_sm1_ring_slot_i16(UnitSlotI16 *ring, uint32_t unit_idx, uint32_t q12_base) noexcept {
+  const uint32_t qb = q12_base & 4092u;
+  UnitSlotI16 &s = ring[unit_idx * 4u + ((qb >> 2u) & 3u)];
+  if (s.fseq != qb) {
+    s.fseq = qb;
+    s.decoded = 0u;
+    s.obs_count = 0u;
+    std::memset(s.llr, 0, sizeof(s.llr));
+  }
+  return s;
+}
+
+static inline const UnitSlotI16 *find_decoded_sm1_slot_i16(const UnitSlotI16 *ring, uint32_t unit_idx, uint32_t q12_base) noexcept {
+  const uint32_t qb = q12_base & 4092u;
+  const UnitSlotI16 &s = ring[unit_idx * 4u + ((qb >> 2u) & 3u)];
+  return (s.fseq == qb && s.decoded != 0u) ? &s : nullptr;
+}
+
+static inline UnitSlotI8 &get_s2_ring_slot(UnitSlotI8 *ring, uint32_t unit_idx, uint32_t q12) noexcept {
+  UnitSlotI8 &s = ring[(unit_idx << 1u) | (q12 & 1u)];
+  if (s.fseq != (q12 & 4095u)) {
+    s.fseq = q12 & 4095u;
+    s.decoded = 0u;
+    s.obs_count = 0u;
+    std::memset(s.llr, 0, sizeof(s.llr));
+  }
+  return s;
+}
+
+static inline const UnitSlotI8 *find_decoded_s2_slot(const UnitSlotI8 *ring, uint32_t unit_idx, uint32_t q12) noexcept {
+  const UnitSlotI8 &s = ring[(unit_idx << 1u) | (q12 & 1u)];
+  return (s.fseq == (q12 & 4095u) && s.decoded != 0u) ? &s : nullptr;
 }
 
 } // namespace
 
+// ============================================================================
+// Public Internal Hooks for Sender & Receiver
+// ============================================================================
 size_t continuous_tx_scratch_bytes() noexcept {
-  return sizeof(ContinuousTxScratch);
+  return sizeof(ContinuousV3TxScratch);
 }
 
-size_t continuous_rx_state_bytes() noexcept {
-  return sizeof(ContinuousRxState);
+size_t continuous_rx_transient_bytes(uint32_t max_cam_w, uint32_t max_cam_h) noexcept {
+  const size_t hdr = align_up_64(sizeof(ContinuousV3TransientHdr));
+  const size_t ph1 = phase1_pyramid_and_ring_bytes(max_cam_w, max_cam_h);
+  const size_t ph2 = phase2_tile_m16_bytes();
+  return hdr + ((ph1 > ph2) ? ph1 : ph2);
+}
+
+size_t continuous_rx_persistent_bytes(bool support_large_blocks) noexcept {
+  size_t sz = align_up_64(sizeof(ContinuousV3Persistent));
+  if (support_large_blocks) {
+    sz += align_up_64(static_cast<size_t>(kLargeStageSlots) * sizeof(LargeBlockStage));
+  }
+  return sz;
 }
 
 __attribute__((noinline)) airgap_status_t render_continuous_frame(
@@ -2874,287 +2339,264 @@ __attribute__((noinline)) airgap_status_t render_continuous_frame(
     uint32_t pixfmt,
     void *pixels_out,
     size_t stride_bytes) noexcept {
-  if (sender->cont_scratch == nullptr ||
-      sender->cont_scratch_bytes < sizeof(ContinuousTxScratch)) {
-    return AIRGAP_ERR_INTERNAL;
+  if (sender == nullptr || sender->cont_scratch == nullptr || pixels_out == nullptr) {
+    return AIRGAP_ERR_INVALID_ARG;
   }
-  auto *tx = reinterpret_cast<ContinuousTxScratch *>(sender->cont_scratch);
-  const uint32_t phase    = frame_seq & 1u;
-  const uint32_t pair_idx = frame_seq >> 1u;
-  const bool far_mode     = (sender->cfg.flags & AIRGAP_FLAG_CONTINUOUS_FAR) != 0u;
-  const DpwProfile &prof  = select_dpw_profile(far_mode);
-  const double depth_sc   = sender->cfg.modulation_depth / 0.40;
-  const int32_t amp_q12   = static_cast<int32_t>(std::lround(1760.0 * depth_sc));
-
-  const bool large_blk = (sender->fountain_block_bytes != kContinuousFineBlockBytes);
-  const uint32_t req_w6 = pack_continuous_word6(far_mode, large_blk, sender->cfg.session_epoch);
-  if (req_w6 != sender->mode_word7) {
-    sender->mode_word7 = req_w6;
-    caracal_render_options_t ro{};
-    caracal_render_options_init(&ro);
-    ro.profile = CARACAL_FAR;
-    ro.id = kContinuousBlBaseId + static_cast<int32_t>(req_w6);
-    ro.pixels = static_cast<int>(kContinuousAnchorPx);
-    ro.black = 12u;
-    ro.white = 235u;
-    ro.quiet = 0.125;
-    if (caracal_render_gray(
-            &ro, sender->corner_anchors[3], static_cast<int>(kContinuousAnchorPx),
-            sizeof(sender->corner_anchors[3])) != CARACAL_OK) {
-      return AIRGAP_ERR_INTERNAL;
-    }
-    ro.id = kContinuousCrBaseId + static_cast<int32_t>(req_w6);
-    ro.pixels = static_cast<int>(kContinuousInteriorAnchorPx);
-    if (caracal_render_gray(
-            &ro, sender->interior_anchors[1], static_cast<int>(kContinuousInteriorAnchorPx),
-            sizeof(sender->interior_anchors[1])) != CARACAL_OK) {
-      return AIRGAP_ERR_INTERNAL;
-    }
-    ro.pixels = static_cast<int>(kContinuousMicroAnchorPx);
-    ro.black = 16u;
-    ro.white = 214u;
-    ro.id = kContinuousCtBaseId + static_cast<int32_t>(req_w6);
-    if (caracal_render_gray(
-            &ro, sender->micro_anchors[0], static_cast<int>(kContinuousMicroAnchorPx),
-            sizeof(sender->micro_anchors[0])) != CARACAL_OK) {
-      return AIRGAP_ERR_INTERNAL;
-    }
-    ro.id = kContinuousCbBaseId + static_cast<int32_t>(req_w6);
-    if (caracal_render_gray(
-            &ro, sender->micro_anchors[1], static_cast<int>(kContinuousMicroAnchorPx),
-            sizeof(sender->micro_anchors[1])) != CARACAL_OK) {
-      return AIRGAP_ERR_INTERNAL;
-    }
+  if (sender->cont_scratch_bytes < sizeof(ContinuousV3TxScratch)) {
+    return AIRGAP_ERR_BUFFER_TOO_SMALL;
   }
+  auto *tx = reinterpret_cast<ContinuousV3TxScratch *>(sender->cont_scratch);
+  tx->has_cached_wh = false;
 
-  if (!build_continuous_tx_bitstreams(sender, tx, pair_idx, phase)) {
-    return AIRGAP_ERR_INTERNAL;
-  }
+  const uint32_t bsz = sender->fountain_block_bytes;
+  const uint32_t slices_per_blk = bsz >> 3u;
+  uint32_t shift_m = 0u;
+  while ((1u << shift_m) < slices_per_blk) ++shift_m;
 
-  auto *fb = static_cast<uint8_t *>(pixels_out);
-  const ptrdiff_t stride = static_cast<ptrdiff_t>(stride_bytes);
+  const uint32_t tx_epoch8 = sender->cfg.session_epoch & 0xFFu;
+  const uint32_t data_seed = kDefaultSessionSeed ^ (tx_epoch8 * 0x9E3779B1u);
 
-  // 1. Fill outer 64 px margin band & interior center hub with mid-gray, then draw bright-white acquisition plateaus
-  fill_rect_q12(fb, stride, pixfmt, 0u,    0u,   AIRGAP_DEFAULT_WIDTH, 64u, kMidLinearQ12);
-  fill_rect_q12(fb, stride, pixfmt, 0u,    896u, AIRGAP_DEFAULT_WIDTH, 64u, kMidLinearQ12);
-  fill_rect_q12(fb, stride, pixfmt, 0u,    64u,  64u, 832u, kMidLinearQ12);
-  fill_rect_q12(fb, stride, pixfmt, 1600u, 64u,  64u, 832u, kMidLinearQ12);
-  fill_rect_q12(fb, stride, pixfmt, 12u,   12u,  180u, 180u, kMidLinearQ12);
-  fill_rect_q12(fb, stride, pixfmt, 1472u, 12u,  180u, 180u, kMidLinearQ12);
-  fill_rect_q12(fb, stride, pixfmt, 1472u, 768u, 180u, 180u, kMidLinearQ12);
-  fill_rect_q12(fb, stride, pixfmt, 12u,   768u, 180u, 180u, kMidLinearQ12);
-  fill_rect_q12(fb, stride, pixfmt, 640u,  448u, 384u, 64u,  kMidLinearQ12);
+  const bool fine_blocks = (slices_per_blk == 1u);
+  const uint32_t base_large_tpc = fine_blocks
+      ? 0u
+      : static_cast<uint32_t>(((static_cast<uint64_t>(frame_seq) * (896u / slices_per_blk)) << shift_m) % kMaxDataPktId);
 
-  constexpr int32_t kBorderWhiteQ12 = 3680;
-  fill_rect_q12(fb, stride, pixfmt, 0u,    0u,   AIRGAP_DEFAULT_WIDTH, 12u, kBorderWhiteQ12);
-  fill_rect_q12(fb, stride, pixfmt, 0u,    948u, AIRGAP_DEFAULT_WIDTH, 12u, kBorderWhiteQ12);
-  fill_rect_q12(fb, stride, pixfmt, 0u,    12u,  12u, 936u, kBorderWhiteQ12);
-  fill_rect_q12(fb, stride, pixfmt, 1652u, 12u,  12u, 936u, kBorderWhiteQ12);
-  fill_rect_q12(fb, stride, pixfmt, 576u,  0u,   512u,  24u, kBorderWhiteQ12);
-  fill_rect_q12(fb, stride, pixfmt, 192u,  936u, 1280u, 24u, kBorderWhiteQ12);
-  fill_rect_q12(fb, stride, pixfmt, 0u,    192u, 56u,   576u, kBorderWhiteQ12);
-  fill_rect_q12(fb, stride, pixfmt, 1608u, 192u, 56u,   576u, kBorderWhiteQ12);
+  auto alloc_data_pid_at = [&](uint32_t fseq_src, uint32_t slot_or_dense) noexcept -> uint32_t {
+    if (fine_blocks) return exact_noncolliding_tpc_id(fseq_src, slot_or_dense);
+    return (base_large_tpc + slot_or_dense) % kMaxDataPktId;
+  };
 
-  // 2. Blit 4 outer 180x180 CARACAL_FAR corner anchors + 2 interior 128x128 CARACAL_FAR center-third anchors!
-  for (uint32_t a = 0u; a < 4u; ++a) {
-    const uint32_t ax0 = kContinuousAnchorAx0[a];
-    const uint32_t ay0 = kContinuousAnchorAy0[a];
-    const uint8_t *ag = sender->corner_anchors[a];
-    for (uint32_t dy = 0u; dy < kContinuousAnchorPx; ++dy) {
-      uint8_t *row = fb + static_cast<ptrdiff_t>(ay0 + dy) * stride;
-      for (uint32_t dx = 0u; dx < kContinuousAnchorPx; ++dx) {
-        const uint8_t v = ag[dy * kContinuousAnchorPx + dx];
-        write_pixel_any(row, ax0 + dx, pixfmt, v, v, v);
+  auto emit_codeword224_at = [&](uint32_t fseq_src, uint32_t slot_or_dense, uint32_t salt, bool is_manifest, int8_t out224[224]) noexcept {
+    uint8_t payload8[8] = {};
+    uint32_t pid = 0u;
+    uint32_t key_seed = data_seed;
+    if (is_manifest) {
+      key_seed = kDefaultSessionSeed;
+      pid = kManifestBit | (tx_epoch8 << 15u) | (slot_or_dense & 0x7FFFu);
+      const uint32_t rfb = sender->raw_fountain_bytes;
+      payload8[0] = static_cast<uint8_t>(rfb & 0xFFu);
+      payload8[1] = static_cast<uint8_t>((rfb >> 8u) & 0xFFu);
+      payload8[2] = static_cast<uint8_t>((rfb >> 16u) & 0xFFu);
+      payload8[3] = static_cast<uint8_t>((rfb >> 24u) & 0x3Fu);
+      const uint32_t es = sender->eff_session_seed;
+      payload8[4] = static_cast<uint8_t>(es & 0xFFu);
+      payload8[5] = static_cast<uint8_t>((es >> 8u) & 0xFFu);
+      payload8[6] = static_cast<uint8_t>((es >> 16u) & 0xFFu);
+      payload8[7] = static_cast<uint8_t>((es >> 24u) & 0xFFu);
+    } else {
+      pid = alloc_data_pid_at(fseq_src, slot_or_dense);
+      const uint32_t wh_pid = pid >> shift_m;
+      const uint32_t slice_i = pid & (slices_per_blk - 1u);
+      if (!tx->has_cached_wh || tx->cached_wh_pid != wh_pid) {
+        std::memset(tx->wh_block_buf, 0, bsz);
+        uint32_t emitted = 0u;
+        (void)wirehair_v3_encoder_emit_packet(
+            sender->wh_enc, wh_pid, tx->wh_block_buf, bsz, &emitted);
+        tx->cached_wh_pid = wh_pid;
+        tx->has_cached_wh = true;
       }
+      std::memcpy(payload8, tx->wh_block_buf + slice_i * 8u, 8u);
     }
+    uint8_t msg15[15];
+    pack_verified_msg15(pid, payload8, key_seed, salt, msg15);
+    tpc16_encode_signs224(msg15, out224);
+  };
+
+  auto emit_codeword224 = [&](uint32_t slot_or_dense, uint32_t salt, bool is_manifest, int8_t out224[224]) noexcept {
+    emit_codeword224_at(frame_seq, slot_or_dense, salt, is_manifest, out224);
+  };
+
+  for (uint32_t t = 0u; t < kNumTiles; ++t) {
+    tx->sm1_signs[t * 2u + 0u] = int8_t{+1};
+    tx->sm1_signs[t * 2u + 1u] = int8_t{-1};
   }
-  for (uint32_t ia = 0u; ia < 2u; ++ia) {
-    const uint32_t ax0 = kContinuousInteriorAx0[ia];
-    const uint32_t ay0 = kContinuousInteriorAy0[ia];
-    const uint8_t *ag = sender->interior_anchors[ia];
-    for (uint32_t dy = 0u; dy < kContinuousInteriorAnchorPx; ++dy) {
-      uint8_t *row = fb + static_cast<ptrdiff_t>(ay0 + dy) * stride;
-      for (uint32_t dx = 0u; dx < kContinuousInteriorAnchorPx; ++dx) {
-        const uint8_t v = ag[dy * kContinuousInteriorAnchorPx + dx];
-        write_pixel_any(row, ax0 + dx, pixfmt, v, v, v);
-      }
-    }
-  }
-  for (uint32_t ma = 0u; ma < 4u; ++ma) {
-    const uint32_t ax0 = kContinuousMicroAx0[ma];
-    const uint32_t ay0 = kContinuousMicroAy0[ma];
-    const uint8_t *ag = sender->micro_anchors[ma];
-    for (uint32_t dy = 0u; dy < kContinuousMicroAnchorPx; ++dy) {
-      uint8_t *row = fb + static_cast<ptrdiff_t>(ay0 + dy) * stride;
-      for (uint32_t dx = 0u; dx < kContinuousMicroAnchorPx; ++dx) {
-        const uint8_t v = ag[dy * kContinuousMicroAnchorPx + dx];
-        write_pixel_any(row, ax0 + dx, pixfmt, v, v, v);
+  {
+    const uint32_t sm1_fseq = frame_seq & ~3u;
+    int8_t sm1_cw[224];
+    for (uint32_t uidx = 0u; uidx < 3u; ++uidx) {
+      const bool man = (!fine_blocks) || (((uidx + (sm1_fseq >> 2u)) % 4u) == 0u);
+      emit_codeword224_at(sm1_fseq, 1066u + uidx, unit_salt_for(sm1_fseq, 4u, uidx), man, sm1_cw);
+      const uint32_t tx_base = 1u + uidx * 8u;
+      for (uint32_t ty = 0u; ty < 14u; ++ty) {
+        for (uint32_t dx = 0u; dx < 8u; ++dx) {
+          const uint32_t tidx = ty * kTilesX + (tx_base + dx);
+          const uint32_t bi = (ty * 8u + dx) * 2u;
+          tx->sm1_signs[tidx * 2u + 0u] = sm1_cw[bi + 0u];
+          tx->sm1_signs[tidx * 2u + 1u] = sm1_cw[bi + 1u];
+        }
       }
     }
   }
 
-  // 3. Draw Dual 5-knot static gray staircases + Dual 2-patch temporal step pilots (Bottom Bezel AND Mid Hub!)
-  for (uint32_t g = 0u; g < 5u; ++g) {
-    const double x_norm = -1.0 + 0.5 * static_cast<double>(g);
-    const int32_t lin_q = std::clamp(
-        kMidLinearQ12 + static_cast<int32_t>(std::lround(x_norm * amp_q12)), 4, 3960);
-    // Bottom staircase: 5 x 60 px patches centered at x = 560 + g*64, y = 916
-    fill_rect_q12(fb, stride, pixfmt, 530u + g * 64u, 898u, 60u, 36u, lin_q);
-    // Mid-hub staircase: 5 x 50 px patches centered at x = 667 + g*52, y = 496
-    fill_rect_q12(fb, stride, pixfmt, 642u + g * 52u, 482u, 50u, 28u, lin_q);
-  }
-  const uint32_t m4 = frame_seq & 3u;
-  for (uint32_t sp_i = 0u; sp_i < 2u; ++sp_i) {
-    const bool hi = (kStepPilotSeq[sp_i][m4] != 0u);
-    const int32_t lin_q = std::clamp(kMidLinearQ12 + (hi ? +amp_q12 : -amp_q12), 4, 3960);
-    // Bottom step pilots: x in [850..894) and [898..942), y in [898..934)
-    fill_rect_q12(fb, stride, pixfmt, 850u + sp_i * 48u, 898u, 44u, 36u, lin_q);
-    // Mid-hub step pilots: x in [904..960) and [964..1020), y in [482..510)
-    fill_rect_q12(fb, stride, pixfmt, 904u + sp_i * 60u, 482u, 56u, 28u, lin_q);
-  }
-
-  // 4. Encode & render all 5 redundant 24-bit Klein-parity M17 Golay headers (TopL, TopR, Mid, BotL, BotR)
-  uint8_t hdr_cw3[3] = {};
-  if (!encode_cont_golay_hdr24(
-          sender->bobcat_ctx, sender->bobcat_ws, sender->bobcat_ws_bytes,
-          pair_idx & 0xFFu, far_mode, large_blk, phase, hdr_cw3)) {
-    return AIRGAP_ERR_INTERNAL;
-  }
-  const int32_t hdr_hi = std::clamp(kMidLinearQ12 + static_cast<int32_t>(std::lround(1660.0 * depth_sc)), 4, 3960);
-  const int32_t hdr_lo = std::clamp(kMidLinearQ12 - static_cast<int32_t>(std::lround(1660.0 * depth_sc)), 4, 4091);
-
-  for (uint32_t band = 0u; band < kNumGolayBands; ++band) {
-    const auto &bg = kGolayBands[band];
-    for (uint32_t c = 0u; c < 24u; ++c) {
-      const uint32_t bit_idx = golay_band_bit_idx(band, c);
-      const uint32_t bit = bit_get_msb(hdr_cw3, bit_idx);
-      const uint32_t cx0 = bg.bx_base + (c * bg.bx_span) / 24u;
-      const uint32_t cx1 = bg.bx_base + ((c + 1u) * bg.bx_span) / 24u;
-      const uint32_t cw  = cx1 - cx0;
-      const int32_t pos_q = bit ? hdr_lo : hdr_hi;
-      const int32_t neg_q = bit ? hdr_hi : hdr_lo;
-      if (phase == 0u) {
-        const uint32_t hw = cw >> 1u;
-        fill_rect_q12(fb, stride, pixfmt, cx0,      bg.by0, hw,      bg.bh, pos_q);
-        fill_rect_q12(fb, stride, pixfmt, cx0 + hw, bg.by0, cw - hw, bg.bh, neg_q);
-      } else {
-        const uint32_t hh = bg.bh >> 1u;
-        fill_rect_q12(fb, stride, pixfmt, cx0, bg.by0,      cw, hh,         pos_q);
-        fill_rect_q12(fb, stride, pixfmt, cx0, bg.by0 + hh, cw, bg.bh - hh, neg_q);
+  std::memset(tx->s0_signs, 1, sizeof(tx->s0_signs));
+  const bool is_far_frame = ((frame_seq % 3u) == 0u);
+  if (is_far_frame) {
+    int8_t cw224[224];
+    for (uint32_t q = 0u; q < kNumFarQuads; ++q) {
+      const bool man = (!fine_blocks) || (((q + (frame_seq / 3u)) % 9u) == 0u);
+      emit_codeword224(q, unit_salt_for(frame_seq, 3u, q), man, cw224);
+      for (uint32_t ti = 0u; ti < 16u; ++ti) {
+        const uint32_t tidx = static_cast<uint32_t>(kLatticeTables.far_quad_ty[q][ti]) * kTilesX +
+                              kLatticeTables.far_quad_tx[q][ti];
+        int8_t *dst = tx->s0_signs + tidx * 56u;
+        for (uint32_t g = 0u; g < 14u; ++g) {
+          const int8_t s = cw224[ti * 14u + g];
+          dst[g * 4u + 0u] = s;
+          dst[g * 4u + 1u] = s;
+          dst[g * 4u + 2u] = s;
+          dst[g * 4u + 3u] = s;
+        }
       }
     }
-  }
-
-  // 5. Render all 282 (256 payload + 26 pilot) 64x64 Klein-parity DPW-Tree super-cells
-  const uint8_t *lut = srgb_lut_q12();
-  const uint16_t fseq16 = static_cast<uint16_t>(frame_seq & 0xFFFFu);
-  const uint32_t l3_m = phase ? 64u   : 128u;
-  const uint32_t l4_m = phase ? 256u  : 512u;
-  const uint32_t l5_m = phase ? 1024u : 2048u;
-
-  for (uint32_t tidx = 0u; tidx < kContinuousActiveTiles; ++tidx) {
-    const auto &ti = kContMap.active[tidx];
-    const bool is_pil = (ti.is_pilot != 0u);
-    const uint32_t r_ord = ti.role_ord;
-
-    auto get_bit = [&](uint32_t level, uint32_t m) noexcept -> uint32_t {
-      if (is_pil) return cont_pilot_bit(fseq16, level, r_ord, m);
-      switch (level) {
-        case 0u: return bit_get_msb(tx->l0_slice, r_ord);
-        case 1u: return bit_get_msb(tx->l1_slice, r_ord * 4u + m);
-        case 2u: return bit_get_msb(tx->l2_slice, r_ord * 16u + m);
-        case 3u: return bit_get_msb(tx->l3_wire,  r_ord * l3_m + m);
-        case 4u: return bit_get_msb(tx->l4_wire,  r_ord * l4_m + m);
-        default: return bit_get_msb(tx->l5_wire,  r_ord * l5_m + m);
-      }
-    };
-
-    std::memset(tx->tile_c4, 0, sizeof(tx->tile_c4));
-    for (uint32_t level = 0u; level < 4u; ++level) {
-      const uint32_t M = 1u << level;
-      const uint32_t bstep = 8u >> level;
-      for (uint32_t my = 0u; my < M; ++my) {
-        for (uint32_t mx = 0u; mx < M; ++mx) {
-          const uint32_t sq = my * M + mx;
-          const int32_t s0 = bit_to_sign(get_bit(level, sq));
-          const int32_t s1 = (level == 3u && phase == 0u) ? bit_to_sign(get_bit(level, 64u + sq)) : s0;
-          const double cur = static_cast<double>(tx->tile_c4[(my * 2u * bstep) * 16u + (mx * 2u * bstep)]);
-          const double step = dpw_coarse_step(prof, level, cur);
-          for (uint32_t by = 0u; by < 2u * bstep; ++by) {
-            for (uint32_t bx = 0u; bx < 2u * bstep; ++bx) {
-              const double d = (phase == 0u)
-                  ? (step * static_cast<double>(((bx < bstep) ? +1 : -1) * ((by < bstep) ? s0 : s1)))
-                  : (step * static_cast<double>(((by < bstep) ? +1 : -1) * s0));
-              tx->tile_c4[(my * 2u * bstep + by) * 16u + (mx * 2u * bstep + bx)] = static_cast<float>(cur + d);
-            }
+  } else {
+    int8_t cw224[224];
+    for (uint32_t hv = 0u; hv < kHubsY; ++hv) {
+      for (uint32_t hu = 0u; hu < kHubsX; ++hu) {
+        const uint32_t hidx = hv * kHubsX + hu;
+        const bool man = (!fine_blocks) || (((hidx + frame_seq * 3u) % 13u) == 0u);
+        emit_codeword224(hidx, unit_salt_for(frame_seq, 0u, hidx), man, cw224);
+        for (uint32_t qy = 0u; qy < 2u; ++qy) {
+          for (uint32_t qx = 0u; qx < 2u; ++qx) {
+            const uint32_t tidx = (hv * 2u + qy) * kTilesX + (hu * 2u + qx);
+            std::memcpy(tx->s0_signs + tidx * 56u, cw224 + (qy * 2u + qx) * 56u, 56u);
           }
         }
       }
     }
+  }
 
-    const float w4 = static_cast<float>(prof.wf[0]);
-    const float w5 = static_cast<float>(prof.wf[1]);
-    const float f_states[4] = {
-        (+w4) + (+w5),
-        (+w4) + (-w5),
-        (-w4) + (+w5),
-        (-w4) + (-w5),
-    };
-    const uint32_t px0 = kContinuousMarginPx + static_cast<uint32_t>(ti.tx) * 64u;
-    const uint32_t py0 = kContinuousMarginPx + static_cast<uint32_t>(ti.ty) * 64u;
-    const bool fast32 = (pixfmt == AIRGAP_PIXFMT_RGBA8 || pixfmt == AIRGAP_PIXFMT_BGRA8);
-
-    for (uint32_t by = 0u; by < 16u; ++by) {
-      uint8_t *rows4[4] = {
-          fb + static_cast<ptrdiff_t>(py0 + by * 4u + 0u) * stride,
-          fb + static_cast<ptrdiff_t>(py0 + by * 4u + 1u) * stride,
-          fb + static_cast<ptrdiff_t>(py0 + by * 4u + 2u) * stride,
-          fb + static_cast<ptrdiff_t>(py0 + by * 4u + 3u) * stride,
-      };
-      for (uint32_t bx = 0u; bx < 16u; ++bx) {
-        const uint32_t sq4 = by * 16u + bx;
-        const float c = tx->tile_c4[sq4];
-        const float rem = 1.0f - std::abs(c);
-        uint8_t sv4[4];
-        uint32_t px32[4];
-        for (uint32_t k = 0u; k < 4u; ++k) {
-          const float x = c + rem * f_states[k];
-          const int32_t lin_q12 = std::clamp(
-              kMidLinearQ12 + static_cast<int32_t>(std::lround(static_cast<double>(x) * amp_q12)),
-              0, 3960);
-          const uint8_t sv = lut[lin_q12];
-          sv4[k] = sv;
-          px32[k] = 0xFF000000u |
-                    (static_cast<uint32_t>(sv) << 16u) |
-                    (static_cast<uint32_t>(sv) << 8u)  |
-                    static_cast<uint32_t>(sv);
+  {
+    int8_t cw224[224];
+    if ((frame_seq & 1u) == 0u || !fine_blocks) {
+      for (uint32_t ty = 0u; ty < kTilesY; ++ty) {
+        for (uint32_t d = 0u; d < 13u; ++d) {
+          const uint32_t uidx = ty * 13u + d;
+          if (fine_blocks) {
+            const bool man = (((uidx + frame_seq * 5u) % 19u) == 0u);
+            emit_codeword224(91u + uidx, unit_salt_for(frame_seq, 1u, uidx), man, cw224);
+          } else {
+            const bool man = (uidx >= 128u);
+            const uint32_t slot_id = man ? (91u + uidx) : uidx;
+            emit_codeword224(slot_id, unit_salt_for(frame_seq, 1u, uidx), man, cw224);
+          }
+          const uint32_t t0 = ty * kTilesX + d * 2u;
+          std::memcpy(tx->s1_signs + t0 * 112u, cw224, 112u);
+          std::memcpy(tx->s1_signs + (t0 + 1u) * 112u, cw224 + 112u, 112u);
         }
+      }
+    } else {
+      uint32_t uidx = 0u;
+      for (uint32_t d = 0u; d < 7u; ++d) {
+        for (uint32_t tcol = 0u; tcol < kTilesX; ++tcol, ++uidx) {
+          const bool man = (((uidx + frame_seq * 5u) % 19u) == 0u);
+          emit_codeword224(91u + uidx, unit_salt_for(frame_seq, 1u, uidx), man, cw224);
+          const uint32_t t0 = (d * 2u) * kTilesX + tcol;
+          std::memcpy(tx->s1_signs + t0 * 112u, cw224, 112u);
+          std::memcpy(tx->s1_signs + (t0 + kTilesX) * 112u, cw224 + 112u, 112u);
+        }
+      }
+      for (uint32_t d = 0u; d < 13u; ++d, ++uidx) {
+        const bool man = (((uidx + frame_seq * 5u) % 19u) == 0u);
+        emit_codeword224(91u + uidx, unit_salt_for(frame_seq, 1u, uidx), man, cw224);
+        const uint32_t t0 = 14u * kTilesX + d * 2u;
+        std::memcpy(tx->s1_signs + t0 * 112u, cw224, 112u);
+        std::memcpy(tx->s1_signs + (t0 + 1u) * 112u, cw224 + 112u, 112u);
+      }
+    }
+  }
 
-        const int32_t s4_0 = bit_to_sign(get_bit(4u, sq4));
-        const int32_t s4_1 = (phase == 0u) ? bit_to_sign(get_bit(4u, 256u + sq4)) : s4_0;
-        const uint32_t bx_px = px0 + bx * 4u;
+  for (uint32_t tidx = 0u; tidx < kNumTiles; ++tidx) {
+    for (uint32_t sub = 0u; sub < 2u; ++sub) {
+      const uint32_t uidx = tidx * 2u + sub;
+      if (fine_blocks) {
+        const bool man = (((uidx + frame_seq * 7u) % 17u) == 0u);
+        emit_codeword224(286u + uidx, unit_salt_for(frame_seq, 2u, uidx), man,
+                         tx->s2_signs + uidx * 224u);
+      } else {
+        const bool man = (uidx >= 768u);
+        const uint32_t slot_id = man ? (286u + uidx) : (128u + uidx);
+        emit_codeword224(slot_id, unit_salt_for(frame_seq, 2u, uidx), man,
+                         tx->s2_signs + uidx * 224u);
+      }
+    }
+  }
 
-        for (uint32_t qy = 0u; qy < 2u; ++qy) {
-          const uint32_t my5 = by * 2u + qy;
-          const int32_t s4_y = (phase == 0u) ? ((qy == 0u) ? s4_0 : s4_1) : ((qy == 0u) ? s4_0 : -s4_0);
-          for (uint32_t qx = 0u; qx < 2u; ++qx) {
-            const uint32_t sq5 = my5 * 32u + (bx * 2u + qx);
-            const int32_t s5_0 = bit_to_sign(get_bit(5u, sq5));
-            const int32_t s5_1 = (phase == 0u) ? bit_to_sign(get_bit(5u, 1024u + sq5)) : s5_0;
-            const uint32_t k4 = ((phase == 0u) ? ((qx == 0u) ? s4_y : -s4_y) : s4_y) < 0 ? 2u : 0u;
+  const bool even_f = ((frame_seq & 1u) == 0u);
+  for (uint32_t ty = 0u; ty < kTilesY; ++ty) {
+    const uint32_t qy = (ty < 14u) ? (ty & 1u) : 1u;
+    for (uint32_t tx_col = 0u; tx_col < kTilesX; ++tx_col) {
+      const uint32_t qx = tx_col & 1u;
+      const uint32_t tidx = ty * kTilesX + tx_col;
+      const int8_t *pm1  = tx->sm1_signs + tidx * 2u;
+      const int8_t *p0   = tx->s0_signs  + tidx * 56u;
+      const int8_t *p1   = tx->s1_signs  + tidx * 112u;
+      const int8_t *p2_0 = tx->s2_signs  + (tidx * 2u + 0u) * 224u;
+      const int8_t *p2_1 = tx->s2_signs  + (tidx * 2u + 1u) * 224u;
 
-            for (uint32_t sy = 0u; sy < 2u; ++sy) {
-              uint8_t *rptr = rows4[qy * 2u + sy];
-              const int32_t s5_y = (phase == 0u) ? ((sy == 0u) ? s5_0 : s5_1) : ((sy == 0u) ? s5_0 : -s5_0);
-              const uint32_t idx0 = k4 | ((((phase == 0u) ? +s5_y : s5_y) < 0) ? 1u : 0u);
-              const uint32_t idx1 = k4 | ((((phase == 0u) ? -s5_y : s5_y) < 0) ? 1u : 0u);
-              const uint32_t x_left = bx_px + qx * 2u;
-              if (fast32) {
-                std::memcpy(rptr + static_cast<size_t>(x_left) * 4u,      &px32[idx0], 4u);
-                std::memcpy(rptr + static_cast<size_t>(x_left + 1u) * 4u, &px32[idx1], 4u);
-              } else {
-                write_pixel_any(rptr, x_left,      pixfmt, sv4[idx0], sv4[idx0], sv4[idx0]);
-                write_pixel_any(rptr, x_left + 1u, pixfmt, sv4[idx1], sv4[idx1], sv4[idx1]);
+      int sum_h0 = 0, sum_h1 = 0;
+      for (uint32_t c = 0u;  c < 28u; ++c) sum_h0 += static_cast<int>(p0[c]);
+      for (uint32_t c = 28u; c < 56u; ++c) sum_h1 += static_cast<int>(p0[c]);
+      const float dc_shift0 = kAmpSm1 * static_cast<float>(pm1[0]) - (kAmpS0 * static_cast<float>(sum_h0) * (1.0f / 28.0f));
+      const float dc_shift1 = kAmpSm1 * static_cast<float>(pm1[1]) - (kAmpS0 * static_cast<float>(sum_h1) * (1.0f / 28.0f));
+
+      for (uint32_t py = 0u; py < 64u; ++py) {
+        int16_t *drow = tx->luma_q12 + static_cast<size_t>(ty * 64u + py) * kDispW + tx_col * 64u;
+        std::memset(drow, 0, 64u * sizeof(int16_t));
+      }
+      if (ty == 14u) {
+        for (uint32_t cy = 0u; cy < 3u; ++cy) {
+          for (uint32_t cx = 0u; cx < 3u; ++cx) {
+            const uint32_t ix = (qx == 0u) ? (7u - cx) : cx;
+            if ((ix < 2u && cy < 2u) || (ix == 2u && cy < 2u) || (cy == 2u && ix < 2u)) {
+              const int16_t val_q12 = ((cx + cy) & 1u) ? int16_t{3891} : int16_t{-3891};
+              for (uint32_t dy = 0u; dy < 8u; ++dy) {
+                int16_t *drow = tx->luma_q12 + static_cast<size_t>(ty * 64u + cy * 8u + dy) * kDispW + tx_col * 64u + cx * 8u;
+                for (uint32_t dx = 0u; dx < 8u; ++dx) drow[dx] = val_q12;
+              }
+            }
+          }
+        }
+      }
+
+      for (uint32_t c = 0u; c < 56u; ++c) {
+        const uint32_t cx = kLatticeTables.data_cell_cx[qy][qx][c];
+        const uint32_t cy = kLatticeTables.data_cell_cy[qy][qx][c];
+        const float v0 = kAmpS0 * static_cast<float>(p0[c]) + ((c < 28u) ? dc_shift0 : dc_shift1);
+        const float b1 = static_cast<float>(p1[c * 2u + 0u]);
+        const float b2 = static_cast<float>(p1[c * 2u + 1u]);
+        const float q1[4] = {+kAmpS1 * b1, +kAmpS1 * b2, -kAmpS1 * b2, -kAmpS1 * b1};
+
+        const uint32_t bx0 = tx_col * 64u + cx * 8u;
+        const uint32_t by0 = ty * 64u + cy * 8u;
+
+        for (uint32_t qv = 0u; qv < 2u; ++qv) {
+          for (uint32_t qu = 0u; qu < 2u; ++qu) {
+            const uint32_t q_i = qv * 2u + qu;
+            const uint32_t q_idx = c * 4u + q_i;
+            const float base01 = v0 + q1[q_i];
+            const float u0 = static_cast<float>(p2_0[q_idx]);
+            const float u1 = static_cast<float>(p2_1[q_idx]);
+            const float dp = 0.5f * kAmpS2 * (u0 + u1);
+            const float dm = 0.5f * kAmpS2 * (u0 - u1);
+            float mv_arr[4];
+            if (even_f) {
+              mv_arr[0] = base01 + dp; mv_arr[1] = base01 + dm;
+              mv_arr[2] = base01 - dp; mv_arr[3] = base01 - dm;
+            } else {
+              mv_arr[0] = base01 + dp; mv_arr[1] = base01 - dp;
+              mv_arr[2] = base01 + dm; mv_arr[3] = base01 - dm;
+            }
+
+            for (uint32_t mv = 0u; mv < 2u; ++mv) {
+              for (uint32_t mu = 0u; mu < 2u; ++mu) {
+                const float pv = std::clamp(mv_arr[mv * 2u + mu], -1.0f, +1.0f);
+                const int16_t pq12 = static_cast<int16_t>(fast_round_i32(pv * 4096.0f));
+                const uint32_t px0 = bx0 + qu * 4u + mu * 2u;
+                const uint32_t py0 = by0 + qv * 4u + mv * 2u;
+                tx->luma_q12[static_cast<size_t>(py0 + 0u) * kDispW + px0 + 0u] = pq12;
+                tx->luma_q12[static_cast<size_t>(py0 + 0u) * kDispW + px0 + 1u] = pq12;
+                tx->luma_q12[static_cast<size_t>(py0 + 1u) * kDispW + px0 + 0u] = pq12;
+                tx->luma_q12[static_cast<size_t>(py0 + 1u) * kDispW + px0 + 1u] = pq12;
               }
             }
           }
@@ -3163,869 +2605,1604 @@ __attribute__((noinline)) airgap_status_t render_continuous_frame(
     }
   }
 
+  const uint32_t r_mod8 = frame_seq & 7u;
+  const uint32_t epoch9 = (frame_seq >> 3u) & 511u;
+
+  for (uint32_t hv = 0u; hv < kHubsY; ++hv) {
+    for (uint32_t hu = 0u; hu < kHubsX; ++hu) {
+      const uint32_t hidx = hv * kHubsX + hu;
+      const int cx_hub = static_cast<int>(64u + 128u * hu);
+      const int cy_hub = static_cast<int>(64u + 128u * hv);
+
+      for (int dy = -16; dy < 16; ++dy) {
+        int16_t *drow = tx->luma_q12 + static_cast<size_t>(cy_hub + dy) * kDispW + (cx_hub - 16);
+        std::memcpy(drow, kLatticeTables.bullseye_q12[dy + 16], 32u * sizeof(int16_t));
+      }
+
+      const int8_t ep_s = kLatticeTables.epoch_hub_signs[epoch9][hidx];
+      for (int b = 0; b < 16; ++b) {
+        int16_t bq12 = 0;
+        if ((b & 1) == 0) {
+          bq12 = static_cast<int16_t>(3932 * static_cast<int>(kLatticeTables.static_coord_signs[hidx][b >> 1]));
+        } else {
+          const int k = b >> 1;
+          const int s_dyn = static_cast<int>(ep_s) *
+                            static_cast<int>(kLatticeTables.dyn_scramble_signs[hidx][k]) *
+                            static_cast<int>(kLatticeTables.H8[r_mod8][k]);
+          bq12 = static_cast<int16_t>(3932 * s_dyn);
+        }
+        const int x0 = cx_hub + static_cast<int>(kLatticeTables.beacon_off_dx[b]) - 4;
+        const int y0 = cy_hub + static_cast<int>(kLatticeTables.beacon_off_dy[b]) - 4;
+        for (int dy = 0; dy < 8; ++dy) {
+          int16_t *drow = tx->luma_q12 + static_cast<size_t>(y0 + dy) * kDispW + x0;
+          for (int dx = 0; dx < 8; ++dx) drow[dx] = bq12;
+        }
+      }
+    }
+  }
+
+  const double md_scale = std::clamp(sender->cfg.modulation_depth / 0.40, 0.25, 1.00);
+  const int32_t swing_q12 = fast_round_d32(1946.0 * md_scale);
+  auto *out_base = static_cast<uint8_t *>(pixels_out);
+  const ptrdiff_t st = static_cast<ptrdiff_t>(stride_bytes);
+
+  for (uint32_t y = 0u; y < kDispH; ++y) {
+    const int16_t *srow = tx->luma_q12 + static_cast<size_t>(y) * kDispW;
+    uint8_t *drow = out_base + static_cast<ptrdiff_t>(y) * st;
+    if (pixfmt == AIRGAP_PIXFMT_RGBA8 || pixfmt == AIRGAP_PIXFMT_BGRA8) {
+      for (uint32_t x = 0u; x < kDispW; ++x) {
+        int32_t lin_q = 2048 + ((static_cast<int32_t>(srow[x]) * swing_q12) >> 12);
+        lin_q = std::clamp(lin_q, 48, 3994);
+        const uint8_t u = kTpc16Tables.q12_to_gamma22[lin_q];
+        drow[x * 4u + 0u] = u;
+        drow[x * 4u + 1u] = u;
+        drow[x * 4u + 2u] = u;
+        drow[x * 4u + 3u] = 255u;
+      }
+    } else {
+      for (uint32_t x = 0u; x < kDispW; ++x) {
+        int32_t lin_q = 2048 + ((static_cast<int32_t>(srow[x]) * swing_q12) >> 12);
+        lin_q = std::clamp(lin_q, 48, 3994);
+        const uint8_t u = kTpc16Tables.q12_to_gamma22[lin_q];
+        write_pixel_any(drow, x, pixfmt, u, u, u);
+      }
+    }
+  }
+
+  sender->frames_rendered++;
+  sender->emitted_payload_bytes += 8552u;
   return AIRGAP_OK;
 }
 
-__attribute__((noinline)) airgap_status_t ingest_continuous_frame(
+// ============================================================================
+// Far-Field Heavy-Defocus 728-Chip Static-Collar Homography Matcher (<= 600x360)
+// ============================================================================
+__attribute__((noinline)) static bool acquire_or_track_far_collar_homography(
+    const uint16_t *lin_q12, uint32_t w, uint32_t h,
+    bool have_seed_H, const double seed_H[9],
+    ContinuousV3TransientHdr &tr,
+    double H_out[9], float res_dx_out[kNumHubs], float res_dy_out[kNumHubs],
+    float &out_est_tile, uint32_t &out_num_idx, double &out_rms_px) noexcept {
+  if (w < 160u || h < 120u || w > 600u || h > 360u) return false;
+
+  static constexpr float kDispCX[4] = {0.0f, 1664.0f, 1664.0f, 0.0f};
+  static constexpr float kDispCY[4] = {0.0f, 0.0f,    960.0f,  960.0f};
+
+  auto eval_collar_z = [&](const double H[9], uint32_t u_lo, uint32_t u_hi,
+                           uint32_t v_lo, uint32_t v_hi, uint32_t &out_valid) noexcept -> float {
+    float corr = 0.0f, sq = 0.0f;
+    uint32_t valid = 0u;
+    const float max_x = static_cast<float>(w) - 2.2f;
+    const float max_y = static_cast<float>(h) - 2.2f;
+    for (uint32_t hv = v_lo; hv <= v_hi; ++hv) {
+      const float Yc = static_cast<float>(64u + 128u * hv);
+      for (uint32_t hu = u_lo; hu <= u_hi; ++hu) {
+        const float Xc = static_cast<float>(64u + 128u * hu);
+        const uint32_t hidx = hv * kHubsX + hu;
+        float vals[8];
+        float sum8 = 0.0f;
+        bool ib = true;
+        for (int k = 0; k < 8; ++k) {
+          float cu = 0.0f, cv = 0.0f;
+          project_disp_raw(H,
+                           Xc + static_cast<float>(kLatticeTables.beacon_off_dx[k * 2]),
+                           Yc + static_cast<float>(kLatticeTables.beacon_off_dy[k * 2]),
+                           cu, cv);
+          if (!(cu >= 1.2f && cv >= 1.2f && cu < max_x && cv < max_y)) {
+            ib = false;
+            break;
+          }
+          const float v = bilerp_q12_norm(lin_q12, w, h, cu, cv);
+          vals[k] = v;
+          sum8 += v;
+        }
+        if (!ib) continue;
+        const float mean8 = sum8 * 0.125f;
+        const int8_t *signs = kLatticeTables.static_coord_signs[hidx];
+        for (int k = 0; k < 8; ++k) {
+          const float dv = vals[k] - mean8;
+          corr += dv * static_cast<float>(signs[k]);
+          sq   += dv * dv;
+        }
+        ++valid;
+      }
+    }
+    out_valid = valid;
+    if (valid < 6u || sq < 1e-6f) return -1e9f;
+    return corr / std::sqrt(sq);
+  };
+
+  auto refine_corners_8dof = [&](float qx[4], float qy[4], double H_best[9],
+                                 uint32_t &out_valid) noexcept -> float {
+    static constexpr float kModeX[8][4] = {
+        {+1.0f, +1.0f, +1.0f, +1.0f},
+        { 0.0f,  0.0f,  0.0f,  0.0f},
+        {-1.0f, +1.0f, +1.0f, -1.0f},
+        {-1.0f, +1.0f, +1.0f, -1.0f},
+        {+0.58f, +0.58f, -0.58f, -0.58f},
+        {-1.0f, -1.0f, +1.0f, +1.0f},
+        {+1.0f, -1.0f, +1.0f, -1.0f},
+        { 0.0f,  0.0f,  0.0f,  0.0f},
+    };
+    static constexpr float kModeY[8][4] = {
+        { 0.0f,  0.0f,  0.0f,  0.0f},
+        {+1.0f, +1.0f, +1.0f, +1.0f},
+        {-0.58f, -0.58f, +0.58f, +0.58f},
+        {+0.58f, +0.58f, -0.58f, -0.58f},
+        {-1.0f, +1.0f, +1.0f, -1.0f},
+        { 0.0f,  0.0f,  0.0f,  0.0f},
+        {-0.35f, -0.35f, -0.35f, -0.35f},
+        {-1.0f, +1.0f, -1.0f, +1.0f},
+    };
+
+    if (!solve_homography_dlt(kDispCX, kDispCY, qx, qy, 4u, H_best)) return -1e9f;
+
+    struct StageSpec { float step; uint32_t ulo, uhi, vlo, vhi; };
+    const StageSpec stages[5] = {
+        {2.20f, 3u, 9u,  1u, 5u},
+        {1.15f, 2u, 10u, 1u, 5u},
+        {1.00f, 0u, 12u, 0u, 6u},
+        {0.45f, 0u, 12u, 0u, 6u},
+        {0.18f, 0u, 12u, 0u, 6u},
+    };
+    const int start_st = have_seed_H ? 2 : 0;
+    float cur_z = -1e9f;
+    uint32_t cur_v = 0u;
+    for (int si = start_st; si < 5; ++si) {
+      const auto &st = stages[si];
+      cur_z = eval_collar_z(H_best, st.ulo, st.uhi, st.vlo, st.vhi, cur_v);
+      for (int pass = 0; pass < 2; ++pass) {
+        bool improved = false;
+        for (int m = 0; m < 8; ++m) {
+          for (int sgn = -1; sgn <= +1; sgn += 2) {
+            float tx[4], ty[4];
+            const float d = st.step * static_cast<float>(sgn);
+            for (int c = 0; c < 4; ++c) {
+              tx[c] = qx[c] + d * kModeX[m][c];
+              ty[c] = qy[c] + d * kModeY[m][c];
+            }
+            double H_try[9];
+            if (!solve_homography_dlt(kDispCX, kDispCY, tx, ty, 4u, H_try)) continue;
+            uint32_t tv = 0u;
+            const float tz = eval_collar_z(H_try, st.ulo, st.uhi, st.vlo, st.vhi, tv);
+            if (tz > cur_z + 1e-4f) {
+              cur_z = tz;
+              cur_v = tv;
+              for (int c = 0; c < 4; ++c) { qx[c] = tx[c]; qy[c] = ty[c]; }
+              std::memcpy(H_best, H_try, sizeof(H_try));
+              improved = true;
+              break;
+            }
+          }
+        }
+        if (!improved) break;
+      }
+    }
+    out_valid = cur_v;
+    return eval_collar_z(H_best, 0u, 12u, 0u, 6u, out_valid);
+  };
+
+  double best_H[9] = {};
+  float best_z = -1e9f;
+  uint32_t best_valid = 0u;
+
+  if (have_seed_H) {
+    float qx[4], qy[4];
+    for (int c = 0; c < 4; ++c) {
+      project_disp_raw(seed_H, kDispCX[c], kDispCY[c], qx[c], qy[c]);
+      if (!std::isfinite(qx[c]) || !std::isfinite(qy[c])) return false;
+    }
+    best_z = refine_corners_8dof(qx, qy, best_H, best_valid);
+  } else {
+    static constexpr float kFarScales[16] = {
+        0.150f, 0.158f, 0.166f, 0.175f, 0.184f, 0.193f, 0.203f, 0.214f,
+        0.225f, 0.236f, 0.249f, 0.262f, 0.275f, 0.290f, 0.305f, 0.320f};
+    struct CoarsePeak { float sc, s, cx0, cy0; };
+    CoarsePeak peaks[6] = {{-1e9f, 0, 0, 0}, {-1e9f, 0, 0, 0}, {-1e9f, 0, 0, 0},
+                           {-1e9f, 0, 0, 0}, {-1e9f, 0, 0, 0}, {-1e9f, 0, 0, 0}};
+
+    // 6 central hubs (u=5..6, v=2..4) around (X0=768, Y0=448): 48 zero-sum integer chips
+    int16_t dx_disp[48], dy_disp[48], w_chip[48];
+    int n_ch = 0;
+    for (uint32_t hv = 2u; hv <= 4u; ++hv) {
+      for (uint32_t hu = 5u; hu <= 6u; ++hu) {
+        const uint32_t hidx = hv * kHubsX + hu;
+        int p_cnt = 0;
+        for (int k = 0; k < 8; ++k) if (kLatticeTables.static_coord_signs[hidx][k] > 0) ++p_cnt;
+        const int n_cnt = 8 - p_cnt;
+        const int hx = static_cast<int>(64u + 128u * hu) - 768;
+        const int hy = static_cast<int>(64u + 128u * hv) - 448;
+        for (int k = 0; k < 8; ++k) {
+          dx_disp[n_ch] = static_cast<int16_t>(hx + kLatticeTables.beacon_off_dx[k * 2]);
+          dy_disp[n_ch] = static_cast<int16_t>(hy + kLatticeTables.beacon_off_dy[k * 2]);
+          w_chip[n_ch]  = static_cast<int16_t>((kLatticeTables.static_coord_signs[hidx][k] > 0) ? n_cnt : -p_cnt);
+          ++n_ch;
+        }
+      }
+    }
+
+    int32_t row_byte_off[48];
+    const int iw = static_cast<int>(w);
+    const int ih = static_cast<int>(h);
+    for (int si = 0; si < 16; ++si) {
+      const float s = kFarScales[si];
+      int min_ox = 0, max_ox = 0, min_oy = 0, max_oy = 0;
+      for (int c = 0; c < 48; ++c) {
+        const int ox = fast_round_i32(static_cast<float>(dx_disp[c]) * s);
+        const int oy = fast_round_i32(static_cast<float>(dy_disp[c]) * s);
+        row_byte_off[c] = oy * iw + ox;
+        if (ox < min_ox) min_ox = ox;
+        if (ox > max_ox) max_ox = ox;
+        if (oy < min_oy) min_oy = oy;
+        if (oy > max_oy) max_oy = oy;
+      }
+      const int x_lo = std::max(2 - min_ox, static_cast<int>(w * 24u / 100u));
+      const int x_hi = std::min(iw - 3 - max_ox, static_cast<int>(w * 76u / 100u));
+      const int y_lo = std::max(2 - min_oy, static_cast<int>(h * 22u / 100u));
+      const int y_hi = std::min(ih - 3 - max_oy, static_cast<int>(h * 78u / 100u));
+      if (x_lo > x_hi || y_lo > y_hi) continue;
+
+      for (int cy = y_lo; cy <= y_hi; ++cy) {
+        const int base_row = cy * iw;
+        for (int cx = x_lo; cx <= x_hi; ++cx) {
+          const int center_idx = base_row + cx;
+          int64_t acc = 0;
+          for (int c = 0; c < 48; ++c) {
+            acc += static_cast<int64_t>(w_chip[c]) *
+                   static_cast<int64_t>(lin_q12[center_idx + row_byte_off[c]]);
+          }
+          const float fsc = static_cast<float>(acc);
+          if (fsc <= peaks[5].sc) continue;
+
+          bool merged = false;
+          for (int p = 0; p < 6; ++p) {
+            if (peaks[p].sc > -1e8f &&
+                std::abs(peaks[p].s - s) < 0.025f &&
+                (static_cast<float>(cx) - peaks[p].cx0) * (static_cast<float>(cx) - peaks[p].cx0) +
+                (static_cast<float>(cy) - peaks[p].cy0) * (static_cast<float>(cy) - peaks[p].cy0) < 25.0f) {
+              if (fsc > peaks[p].sc) {
+                peaks[p] = CoarsePeak{fsc, s, static_cast<float>(cx), static_cast<float>(cy)};
+              }
+              merged = true;
+              break;
+            }
+          }
+          if (!merged) {
+            peaks[5] = CoarsePeak{fsc, s, static_cast<float>(cx), static_cast<float>(cy)};
+          }
+          for (int p = 5; p > 0; --p) {
+            if (peaks[p].sc > peaks[p - 1].sc) std::swap(peaks[p], peaks[p - 1]);
+          }
+        }
+      }
+    }
+
+    for (int p = 0; p < 6; ++p) {
+      if (peaks[p].sc <= 0.0f) break;
+      float qx[4], qy[4];
+      for (int c = 0; c < 4; ++c) {
+        qx[c] = peaks[p].cx0 + (kDispCX[c] - 768.0f) * peaks[p].s;
+        qy[c] = peaks[p].cy0 + (kDispCY[c] - 448.0f) * peaks[p].s;
+      }
+      double H_cand[9];
+      uint32_t cand_valid = 0u;
+      const float cz = refine_corners_8dof(qx, qy, H_cand, cand_valid);
+      if (cz > best_z) {
+        best_z = cz;
+        best_valid = cand_valid;
+        std::memcpy(best_H, H_cand, sizeof(H_cand));
+      }
+    }
+  }
+
+  if (best_valid < 20u || best_z < 8.5f) return false;
+
+  float p0x, p0y, p1x, p1y, p2x, p2y;
+  project_disp_raw(best_H, 832.0f, 448.0f, p0x, p0y);
+  project_disp_raw(best_H, 896.0f, 448.0f, p1x, p1y);
+  project_disp_raw(best_H, 832.0f, 512.0f, p2x, p2y);
+  const float est_t = 0.5f * (std::hypot(p1x - p0x, p1y - p0y) + std::hypot(p2x - p0x, p2y - p0y));
+  if (!(est_t >= 7.5f && est_t <= 26.0f)) return false;
+
+  std::memset(res_dx_out, 0, kNumHubs * sizeof(float));
+  std::memset(res_dy_out, 0, kNumHubs * sizeof(float));
+  std::memset(tr.hub_detected, 0, sizeof(tr.hub_detected));
+
+  uint32_t n_idx = 0u;
+  const float max_x = static_cast<float>(w) - 3.0f;
+  const float max_y = static_cast<float>(h) - 3.0f;
+  for (uint32_t hv = 0u; hv < kHubsY; ++hv) {
+    for (uint32_t hu = 0u; hu < kHubsX; ++hu) {
+      const float Xc = static_cast<float>(64u + 128u * hu);
+      const float Yc = static_cast<float>(64u + 128u * hv);
+      float cu = 0.0f, cv = 0.0f;
+      project_disp_raw(best_H, Xc, Yc, cu, cv);
+      if (!(cu >= 3.0f && cv >= 3.0f && cu < max_x && cv < max_y)) continue;
+      IndexedHub ih{};
+      ih.u = static_cast<int16_t>(hu);
+      ih.v = static_cast<int16_t>(hv);
+      ih.cx = cu;
+      ih.cy = cv;
+      ih.l_black = 0.35f;
+      ih.l_white = 0.65f;
+      tr.idx_nodes[n_idx++] = ih;
+      tr.hub_detected[hv * kHubsX + hu] = 1u;
+    }
+  }
+  if (n_idx < 20u) return false;
+
+  std::memcpy(H_out, best_H, sizeof(best_H));
+  out_est_tile = est_t;
+  out_num_idx  = n_idx;
+  out_rms_px   = 0.12;
+  return true;
+}
+
+// ============================================================================
+// Production Zero-Allocation Receiver Pipeline (Compact <= 4.8 MiB Arena!)
+// ============================================================================
+__attribute__((noinline)) airgap_status_t try_ingest_continuous_frame(
     airgap_receiver_t *receiver,
-    const ScreenRegistration &reg,
+    bool force_continuous,
     uint32_t pixfmt,
     const void *pixels,
     uint32_t width,
     uint32_t height,
     size_t stride_bytes,
-    airgap_frame_stats_t *out_stats) noexcept {
-  if (receiver->mrc_ring == nullptr || receiver->mrc_ring_bytes < sizeof(ContinuousRxState)) {
-    return AIRGAP_ERR_INTERNAL;
-  }
-  auto *st = reinterpret_cast<ContinuousRxState *>(receiver->mrc_ring);
-  if (!receiver->continuous_initialized) {
-    std::memset(st, 0, sizeof(*st));
-    receiver->continuous_initialized = true;
-  }
+    airgap_frame_stats_t *out_stats,
+    bool *out_matched) noexcept {
+  if (out_matched != nullptr) *out_matched = false;
 
   airgap_frame_stats_t stats{};
-  stats.anchors_detected = reg.anchors_detected;
-  stats.saddles_tracked  = reg.saddles_tracked;
-  stats.detected_preset  = AIRGAP_PRESET_CONTINUOUS;
-  stats.detected_grid    = AIRGAP_GRID_COARSE_69X40;
-  stats.estimated_radial_k1 = reg.radial_k1;
-  stats.measured_px_per_cell = reg.measured_px_per_cell;
-  std::memcpy(stats.corners_xy, reg.screen_quad, sizeof(stats.corners_xy));
-
-  // 1. Sample Dual 5-knot gray staircase (Bottom bezel x = 560 + g*64, y = 916 AND Mid hub x = 667 + g*52, y = 496)
-  auto sample_patch_rgb = [&](double cx, double cy, double rx, double ry, uint32_t knot_idx, double out_rgb[3]) noexcept -> bool {
-    double sr = 0.0, sg = 0.0, sb = 0.0;
-    uint32_t cnt = 0u, hard_clip = 0u, spec_glare = 0u;
-    for (int iy = -2; iy <= 2; ++iy) {
-      for (int ix = -2; ix <= 2; ++ix) {
-        double u = 0.0, v = 0.0;
-        map_display_to_camera(reg, cx + ix * 0.38 * rx, cy + iy * 0.38 * ry, &u, &v);
-        if (!(u >= 1.0 && v >= 1.0 && u <= static_cast<double>(width - 2u) && v <= static_cast<double>(height - 2u))) {
-          return false; // Cropped off-camera!
-        }
-        const int32_t xi = std::clamp(static_cast<int32_t>(u + 0.5), 0, static_cast<int32_t>(width) - 1);
-        const int32_t yi = std::clamp(static_cast<int32_t>(v + 0.5), 0, static_cast<int32_t>(height) - 1);
-        const uint8_t *row = static_cast<const uint8_t *>(pixels) + static_cast<ptrdiff_t>(yi) * static_cast<ptrdiff_t>(stride_bytes);
-        uint8_t r = 0u, g = 0u, b = 0u;
-        if (pixfmt == AIRGAP_PIXFMT_RGBA8)      { r = row[xi * 4 + 0]; g = row[xi * 4 + 1]; b = row[xi * 4 + 2]; }
-        else if (pixfmt == AIRGAP_PIXFMT_BGRA8) { b = row[xi * 4 + 0]; g = row[xi * 4 + 1]; r = row[xi * 4 + 2]; }
-        else if (pixfmt == AIRGAP_PIXFMT_RGB8)  { r = row[xi * 3 + 0]; g = row[xi * 3 + 1]; b = row[xi * 3 + 2]; }
-        else                                    { r = g = b = row[xi]; }
-        if (r == 255u || g == 255u || b == 255u) {
-          ++hard_clip;
-        } else if (knot_idx < 4u && (r >= kGlareThresholdDn || g >= kGlareThresholdDn || b >= kGlareThresholdDn)) {
-          ++spec_glare;
-        } else {
-          sr += r; sg += g; sb += b;
-          ++cnt;
-        }
-      }
-    }
-    if (spec_glare > 4u || hard_clip > 12u || cnt < 10u) return false;
-    const double inv = 1.0 / static_cast<double>(cnt);
-    out_rgb[0] = sr * inv;
-    out_rgb[1] = sg * inv;
-    out_rgb[2] = sb * inv;
-    return true;
-  };
-
-  static constexpr double kNominalKnotDn[5] = {48.0, 136.0, 183.0, 217.0, 243.0};
-  double dn_c[3][5] = {};
-  bool knot_have[5] = {};
-  uint32_t valid_knots = 0u;
-  for (uint32_t g = 0u; g < 5u; ++g) {
-    double rgb_bot[3] = {}, rgb_mid[3] = {}, rgb_p[3] = {};
-    const bool ok_bot = sample_patch_rgb(560.0 + static_cast<double>(g) * 64.0, 916.0, 18.0, 9.0, g, rgb_bot);
-    const bool ok_mid = sample_patch_rgb(667.0 + static_cast<double>(g) * 52.0, 496.0, 16.0, 8.0, g, rgb_mid);
-    if (ok_bot || ok_mid) {
-      for (int c = 0; c < 3; ++c) {
-        rgb_p[c] = (ok_bot && ok_mid) ? (0.5 * (rgb_bot[c] + rgb_mid[c])) : (ok_bot ? rgb_bot[c] : rgb_mid[c]);
-        dn_c[c][g] = st->has_prev_gray_knot[g]
-            ? (0.20 * st->prev_gray_dn[c][g] + 0.80 * rgb_p[c])
-            : rgb_p[c];
-        st->prev_gray_dn[c][g] = dn_c[c][g];
-      }
-      st->has_prev_gray_knot[g] = true;
-      knot_have[g] = true;
-      ++valid_knots;
-    } else if (st->has_prev_gray_knot[g]) {
-      for (int c = 0; c < 3; ++c) dn_c[c][g] = st->prev_gray_dn[c][g];
-      knot_have[g] = true;
-      ++valid_knots;
-    }
-  }
-
-  if (valid_knots < 5u && reg.corner_mask != 0u) {
-    for (uint32_t vis_a = 0u; vis_a < 10u; ++vis_a) {
-      if (((reg.corner_mask >> vis_a) & 1u) == 0u) continue;
-      const double ax = (vis_a >= 6u) ? static_cast<double>(kContinuousMicroAx0[vis_a - 6u])
-                      : ((vis_a >= 4u) ? static_cast<double>(kContinuousInteriorAx0[vis_a - 4u])
-                                       : static_cast<double>(kContinuousAnchorAx0[vis_a]));
-      const double ay = (vis_a >= 6u) ? static_cast<double>(kContinuousMicroAy0[vis_a - 6u])
-                      : ((vis_a >= 4u) ? static_cast<double>(kContinuousInteriorAy0[vis_a - 4u])
-                                       : static_cast<double>(kContinuousAnchorAy0[vis_a]));
-      const double apx = (vis_a >= 6u) ? static_cast<double>(kContinuousMicroAnchorPx)
-                       : ((vis_a >= 4u) ? static_cast<double>(kContinuousInteriorAnchorPx)
-                                        : static_cast<double>(kContinuousAnchorPx));
-      double rgb_w[3] = {}, rgb_k[3] = {};
-      const double rx_p = std::max(2.0, 0.045 * apx);
-      const double ry_p = std::max(1.0, 0.018 * apx);
-      if (sample_patch_rgb(ax + 0.50 * apx, ay + 0.050 * apx, rx_p, ry_p, 4u, rgb_w) &&
-          sample_patch_rgb(ax + 0.50 * apx, ay + 0.133 * apx, rx_p, ry_p, 0u, rgb_k)) {
-        static constexpr double kAnchorSrgbKnot[5] = {73.0, 146.0, 188.0, 222.0, 248.0};
-        bool ok_anc = false;
-        for (int c = 0; c < 3; ++c) {
-          if (rgb_w[c] > rgb_k[c] + 20.0) {
-            const double anc_black = (vis_a >= 6u) ? 16.0 : 12.0;
-            const double anc_white = (vis_a >= 6u) ? 214.0 : 235.0;
-            const double gain_dn = (rgb_w[c] - rgb_k[c]) / (anc_white - anc_black);
-            for (uint32_t g = 0u; g < 5u; ++g) {
-              const double anc_est = std::clamp(rgb_k[c] + (kAnchorSrgbKnot[g] - anc_black) * gain_dn, 1.0, 254.8);
-              if (!knot_have[g]) {
-                dn_c[c][g] = anc_est;
-              }
-            }
-            for (uint32_t g = 1u; g < 5u; ++g) {
-              if (dn_c[c][g] < dn_c[c][g - 1u] + 2.0) dn_c[c][g] = std::min(254.8, dn_c[c][g - 1u] + 2.0);
-            }
-            ok_anc = true;
-          }
-        }
-        if (ok_anc) {
-          for (uint32_t g = 0u; g < 5u; ++g) knot_have[g] = true;
-          valid_knots = 5u;
-          break;
-        }
-      }
-    }
-  }
-
-  if (valid_knots < 5u) {
-    if (valid_knots >= 2u) {
-      for (int c = 0; c < 3; ++c) {
-        for (uint32_t g = 0u; g < 5u; ++g) {
-          if (knot_have[g]) continue;
-          int lo = static_cast<int>(g) - 1;
-          while (lo >= 0 && !knot_have[lo]) --lo;
-          int hi = static_cast<int>(g) + 1;
-          while (hi < 5 && !knot_have[hi]) ++hi;
-          if (lo >= 0 && hi < 5) {
-            const double t_k = (kNominalKnotDn[g] - kNominalKnotDn[lo]) / (kNominalKnotDn[hi] - kNominalKnotDn[lo]);
-            dn_c[c][g] = dn_c[c][lo] + t_k * (dn_c[c][hi] - dn_c[c][lo]);
-          } else if (lo >= 0) {
-            dn_c[c][g] = std::min(254.8, dn_c[c][lo] + (kNominalKnotDn[g] - kNominalKnotDn[lo]));
-          } else if (hi < 5) {
-            dn_c[c][g] = std::max(1.0, dn_c[c][hi] - (kNominalKnotDn[hi] - kNominalKnotDn[g]));
-          }
-        }
-      }
-    } else {
-      for (int c = 0; c < 3; ++c) {
-        for (uint32_t g = 0u; g < 5u; ++g) dn_c[c][g] = kNominalKnotDn[g];
-      }
-    }
-  }
-
-  receiver->diag.stair_min_dn = (dn_c[0][0] + 2.0 * dn_c[1][0] + dn_c[2][0]) * 0.25;
-  receiver->diag.stair_max_dn = (dn_c[0][4] + 2.0 * dn_c[1][4] + dn_c[2][4]) * 0.25;
-
-  int16_t lut_r[256], lut_g[256], lut_b[256];
-  build_cont_pwl5_lut(dn_c[0], lut_r);
-  build_cont_pwl5_lut(dn_c[1], lut_g);
-  build_cont_pwl5_lut(dn_c[2], lut_b);
-
-  auto box_in_camera = [&](double x0, double y0, double bw, double bh) noexcept -> bool {
-    const double xs[4] = {x0, x0 + bw, x0 + bw, x0};
-    const double ys[4] = {y0, y0, y0 + bh, y0 + bh};
-    for (int k = 0; k < 4; ++k) {
-      double u = 0.0, v = 0.0;
-      map_display_to_camera(reg, xs[k], ys[k], &u, &v);
-      if (!(u >= 0.5 && v >= 0.5 &&
-            u <= static_cast<double>(width) - 1.5 &&
-            v <= static_cast<double>(height) - 1.5)) {
-        return false;
-      }
-    }
-    return true;
-  };
-
-  auto sample_box_q12 = [&](double x0, double y0, double bw, double bh) noexcept -> double {
-    double acc = 0.0;
-    for (int iy = 0; iy < 4; ++iy) {
-      const double dy = (y0 - 0.5) + (0.16 + 0.226 * iy) * bh;
-      for (int ix = 0; ix < 4; ++ix) {
-        const double dx = (x0 - 0.5) + (0.16 + 0.226 * ix) * bw;
-        double u = 0.0, v = 0.0;
-        map_display_to_camera(reg, dx, dy, &u, &v);
-        int32_t q = 0;
-        (void)sample_luma_q12_lut(pixels, pixfmt, width, height, stride_bytes, lut_r, lut_g, lut_b, u, v, &q);
-        acc += static_cast<double>(q);
-      }
-    }
-    return acc * (1.0 / 16.0);
-  };
-
-  double q_step0 = 0.0, q_step1 = 0.0;
-  uint32_t n_step_src = 0u;
-  if (box_in_camera(850.0, 898.0, 92.0, 36.0)) {
-    q_step0 += sample_box_q12(852.0, 904.0, 40.0, 24.0);
-    q_step1 += sample_box_q12(900.0, 904.0, 40.0, 24.0);
-    ++n_step_src;
-  }
-  if (box_in_camera(904.0, 482.0, 116.0, 28.0)) {
-    q_step0 += sample_box_q12(906.0, 486.0, 52.0, 20.0);
-    q_step1 += sample_box_q12(966.0, 486.0, 52.0, 20.0);
-    ++n_step_src;
-  }
-  if (n_step_src > 0u) {
-    q_step0 /= static_cast<double>(n_step_src);
-    q_step1 /= static_cast<double>(n_step_src);
-  }
-  const double y_step0 = std::clamp(0.5 + q_step0 * (1.0 / 3520.0), 0.0, 1.0);
-  const double y_step1 = std::clamp(0.5 + q_step1 * (1.0 / 3520.0), 0.0, 1.0);
-
-  std::memset(st->obs_band, 0, sizeof(st->obs_band));
-  std::memset(st->obs_all,  0, sizeof(st->obs_all));
-  std::memset(st->obs_top,  0, sizeof(st->obs_top));
-  std::memset(st->obs_mid,  0, sizeof(st->obs_mid));
-  std::memset(st->obs_bot,  0, sizeof(st->obs_bot));
-  std::memset(st->band_cell_erased, 1, sizeof(st->band_cell_erased));
-  std::memset(st->group_bit_seen,   0, sizeof(st->group_bit_seen));
-
-  bool full_top_all24 = false;
-  for (uint32_t band = 0u; band < kNumGolayBands; ++band) {
-    const auto &bg = kGolayBands[band];
-    if ((band == 1u || band == 2u) && full_top_all24) {
-      st->band_in_frame[band] = false;
-      continue;
-    }
-    if (reg.measured_px_per_cell < bg.min_px_per_cell) {
-      st->band_in_frame[band] = false;
-      continue;
-    }
-
-    const double hh = 0.5 * static_cast<double>(bg.bh);
-    const double y_pad = (bg.bh >= 24u) ? 1.0 : 0.6;
-    const double qh = std::max(2.5, hh - 2.0 * y_pad - 0.5);
-    const double y_top_off = y_pad;
-    const double y_bot_off = hh + y_pad + 0.5;
-    uint32_t vis_cells = 0u;
-    for (uint32_t c = 0u; c < 24u; ++c) {
-      const uint32_t bit_idx = golay_band_bit_idx(band, c);
-      const double cx0 = static_cast<double>(bg.bx_base + (c * bg.bx_span) / 24u);
-      const double cx1 = static_cast<double>(bg.bx_base + ((c + 1u) * bg.bx_span) / 24u);
-      if (!box_in_camera(cx0, static_cast<double>(bg.by0), cx1 - cx0, static_cast<double>(bg.bh))) {
-        st->band_cell_erased[band][bit_idx] = 1u;
-        continue;
-      }
-      st->band_cell_erased[band][bit_idx] = 0u;
-      ++vis_cells;
-      const double hw  = 0.5 * (cx1 - cx0);
-      const double qw  = std::max(2.5, hw - 2.0);
-      const double q00 = sample_box_q12(cx0 + 0.8,      static_cast<double>(bg.by0) + y_top_off, qw, qh);
-      const double q10 = sample_box_q12(cx0 + hw + 1.0, static_cast<double>(bg.by0) + y_top_off, qw, qh);
-      const double q01 = sample_box_q12(cx0 + 0.8,      static_cast<double>(bg.by0) + y_bot_off, qw, qh);
-      const double q11 = sample_box_q12(cx0 + hw + 1.0, static_cast<double>(bg.by0) + y_bot_off, qw, qh);
-      st->hq[band][c][0] = q00; st->hq[band][c][1] = q10;
-      st->hq[band][c][2] = q01; st->hq[band][c][3] = q11;
-      const double dx0 = q00 - q10, dx1 = q01 - q11;
-      const double dy0 = q00 - q01, dy1 = q10 - q11;
-      st->obs_band[band][0][0][bit_idx] = dx0; st->obs_band[band][0][1][bit_idx] = dx1;
-      st->obs_band[band][1][0][bit_idx] = dy0; st->obs_band[band][1][1][bit_idx] = dy1;
-
-      st->obs_all[0][0][bit_idx] += bg.weight * dx0; st->obs_all[0][1][bit_idx] += bg.weight * dx1;
-      st->obs_all[1][0][bit_idx] += bg.weight * dy0; st->obs_all[1][1][bit_idx] += bg.weight * dy1;
-      st->group_bit_seen[0][bit_idx] = 1u;
-      if (band <= 2u) {
-        st->obs_top[0][0][bit_idx] += dx0; st->obs_top[0][1][bit_idx] += dx1;
-        st->obs_top[1][0][bit_idx] += dy0; st->obs_top[1][1][bit_idx] += dy1;
-        st->group_bit_seen[1][bit_idx] = 1u;
-      } else if (band == 3u) {
-        st->obs_mid[0][0][bit_idx] = dx0; st->obs_mid[0][1][bit_idx] = dx1;
-        st->obs_mid[1][0][bit_idx] = dy0; st->obs_mid[1][1][bit_idx] = dy1;
-        st->group_bit_seen[2][bit_idx] = 1u;
-      } else {
-        st->obs_bot[0][0][bit_idx] += dx0; st->obs_bot[0][1][bit_idx] += dx1;
-        st->obs_bot[1][0][bit_idx] += dy0; st->obs_bot[1][1][bit_idx] += dy1;
-        st->group_bit_seen[3][bit_idx] = 1u;
-      }
-    }
-    if (band == 0u && vis_cells == 24u) full_top_all24 = true;
-    st->band_in_frame[band] = (vis_cells >= 16u);
-  }
-
-  uint8_t group_erased[4][24];
-  for (uint32_t g = 0u; g < 4u; ++g) {
-    for (uint32_t b = 0u; b < 24u; ++b) {
-      group_erased[g][b] = (st->group_bit_seen[g][b] != 0u) ? 0u : 1u;
-    }
-  }
-
-  ContHeaderHyp multi_hyps[4] = {};
-  uint32_t n_multi_hyps = 0u;
-  auto push_unique_hyp = [&](const ContHeaderHyp &h, uint32_t ph) noexcept {
-    if (!h.valid) return;
-    for (uint32_t i = 0u; i < n_multi_hyps; ++i) {
-      if (multi_hyps[i].fseq == h.fseq && (multi_hyps[i].fseq & 1u) == ph) {
-        if (h.rms > multi_hyps[i].rms) multi_hyps[i] = h;
-        return;
-      }
-    }
-    if (n_multi_hyps < 4u) {
-      multi_hyps[n_multi_hyps++] = h;
-    }
-  };
-
-  uint32_t hdr_band_ok_mask = 0u;
-  ContHeaderHyp band_hyps[kNumGolayBands][2] = {};
-  for (uint32_t band = 0u; band < kNumGolayBands; ++band) {
-    if (!st->band_in_frame[band]) continue;
-    for (uint32_t ph = 0u; ph < 2u; ++ph) {
-      ContHeaderHyp tmp{};
-      if (try_decode_cont_golay_band(receiver->bobcat_ctx, receiver->bobcat_ws, receiver->bobcat_ws_bytes,
-                                     st->obs_band[band][ph][0], st->obs_band[band][ph][1], ph,
-                                     st->has_last_pair, st->last_pair_idx, &tmp,
-                                     st->band_cell_erased[band])) {
-        hdr_band_ok_mask |= (1u << band);
-        band_hyps[band][ph] = tmp;
-      }
-    }
-  }
-
-  ContHeaderHyp hyps[2] = {};
-  for (uint32_t ph = 0u; ph < 2u; ++ph) {
-    // Try coherent all-band sum first (max far-field SNR, immune to single-band Golay false positives!).
-    ContHeaderHyp gh_all{};
-    if (try_decode_cont_golay_band(receiver->bobcat_ctx, receiver->bobcat_ws, receiver->bobcat_ws_bytes,
-                                   st->obs_all[ph][0], st->obs_all[ph][1], ph,
-                                   st->has_last_pair, st->last_pair_idx, &gh_all, group_erased[0])) {
-      hyps[ph] = gh_all;
-      push_unique_hyp(gh_all, ph);
-      continue;
-    }
-    // Coherent sum failed (e.g. 50/50 same-parity rolling-shutter tear cancelling Top vs Bottom):
-    // try Top/Mid/Bot sums and individual visible bands, picking highest-RMS primary hypothesis!
-    const double (*gcands[3])[24] = {st->obs_top[ph], st->obs_mid[ph], st->obs_bot[ph]};
-    ContHeaderHyp sub_cands[9] = {};
-    uint32_t n_sub = 0u;
-    for (uint32_t gi = 0u; gi < 3u; ++gi) {
-      ContHeaderHyp gh{};
-      if (try_decode_cont_golay_band(receiver->bobcat_ctx, receiver->bobcat_ws, receiver->bobcat_ws_bytes,
-                                     gcands[gi][0], gcands[gi][1], ph,
-                                     st->has_last_pair, st->last_pair_idx, &gh, group_erased[gi + 1u])) {
-        sub_cands[n_sub++] = gh;
-      }
-    }
-    for (uint32_t band = 0u; band < kNumGolayBands; ++band) {
-      if (band_hyps[band][ph].valid) sub_cands[n_sub++] = band_hyps[band][ph];
-    }
-    for (uint32_t i = 0u; i < n_sub; ++i) {
-      if (!hyps[ph].valid || sub_cands[i].rms > hyps[ph].rms) {
-        hyps[ph] = sub_cands[i];
-      }
-    }
-    if (hyps[ph].valid) {
-      push_unique_hyp(hyps[ph], ph);
-      if (reg.measured_px_per_cell >= 20.0) {
-        for (uint32_t i = 0u; i < n_sub; ++i) {
-          const ContHeaderHyp &sc = sub_cands[i];
-          if (sc.fseq != hyps[ph].fseq &&
-              sc.far_profile == hyps[ph].far_profile &&
-              sc.large_block == hyps[ph].large_block &&
-              std::abs(static_cast<int32_t>(sc.fseq) - static_cast<int32_t>(hyps[ph].fseq)) == 2) {
-            push_unique_hyp(sc, ph);
-          }
-        }
-      }
-    }
-  }
-
-  // Dual-phase single-frame consistency guard: Even & Odd refreshes on the same camera frame cannot differ by > 5 frames!
-  if (hyps[0].valid && hyps[1].valid &&
-      std::abs(static_cast<int32_t>(hyps[1].fseq) - static_cast<int32_t>(hyps[0].fseq)) > 5) {
-    bool keep0 = true;
-    if (st->has_last_pair) {
-      keep0 = (std::abs(hyps[0].pair_delta) <= std::abs(hyps[1].pair_delta));
-    } else if (receiver->fountain_initialized) {
-      const bool exp_lrg = (receiver->block_bytes != kContinuousFineBlockBytes);
-      if (hyps[0].large_block != hyps[1].large_block) keep0 = (hyps[0].large_block == exp_lrg);
-      else keep0 = (hyps[0].rms >= hyps[1].rms);
-    } else {
-      keep0 = (hyps[0].rms >= hyps[1].rms);
-    }
-    const uint32_t drop_ph = keep0 ? 1u : 0u;
-    hyps[drop_ph].valid = false;
-    uint32_t wn = 0u;
-    for (uint32_t i = 0u; i < n_multi_hyps; ++i) {
-      if ((multi_hyps[i].fseq & 1u) != drop_ph) multi_hyps[wn++] = multi_hyps[i];
-    }
-    n_multi_hyps = wn;
-  }
-
-  if ((hyps[0].valid ^ hyps[1].valid) && n_step_src > 0u) {
-    const uint32_t ph_first  = hyps[0].valid ? 0u : 1u;
-    const uint32_t ph_second = 1u - ph_first;
-    const uint32_t fseq_first = hyps[ph_first].fseq;
-    if (fseq_first >= 1u) {
-      double u_r_c = 0.0, u_f_c = 0.0, c_p_c = 0.0;
-      estimate_lcd_step_taus(fseq_first, y_step0, y_step1, 0.50, &u_r_c, &u_f_c, &c_p_c);
-      if (st->has_lcd_ema && c_p_c < 0.02) {
-        u_r_c = st->ema_u_r;
-        u_f_c = st->ema_u_f;
-        double wr = 0.0, er = 0.0, wf = 0.0, ef = 0.0;
-        lcd_rc_coeffs(u_r_c, &wr, &er);
-        lcd_rc_coeffs(u_f_c, &wf, &ef);
-        c_p_c = 0.5 * (0.5 * (wr + wf)) * (1.0 + 0.5 * (er + ef));
-      }
-      if (c_p_c > 0.04) {
-        uint8_t cw_prev[3] = {}, cw_first[3] = {};
-        const uint32_t pair_prev  = (fseq_first - 1u) >> 1u;
-        const uint32_t pair_first = fseq_first >> 1u;
-        const bool far_m = hyps[ph_first].far_profile;
-        const bool lrg_m = hyps[ph_first].large_block;
-        if (encode_cont_golay_hdr24(
-                receiver->bobcat_ctx, receiver->bobcat_ws, receiver->bobcat_ws_bytes,
-                pair_prev & 0xFFu, far_m, lrg_m, ph_second, cw_prev) &&
-            encode_cont_golay_hdr24(
-                receiver->bobcat_ctx, receiver->bobcat_ws, receiver->bobcat_ws_bytes,
-                pair_first & 0xFFu, far_m, lrg_m, ph_first, cw_first)) {
-          double wr = 0.0, er = 0.0, wf = 0.0, ef = 0.0;
-          lcd_rc_coeffs(u_r_c, &wr, &er);
-          lcd_rc_coeffs(u_f_c, &wf, &ef);
-          constexpr double m_hi = 0.5 + 0.5 * (1660.0 / 1760.0);
-          constexpr double m_lo = 0.5 - 0.5 * (1660.0 / 1760.0);
-          double c_sum[2][24] = {};
-          for (uint32_t band = 0u; band < kNumGolayBands; ++band) {
-            if (!st->band_in_frame[band]) continue;
-            const double w_b = kGolayBands[band].weight;
-            double c_band[2][24] = {};
-            for (uint32_t c = 0u; c < 24u; ++c) {
-              const uint32_t bidx = golay_band_bit_idx(band, c);
-              if (st->band_cell_erased[band][bidx] != 0u) continue;
-              const uint32_t bp = bit_get_msb(cw_prev,  bidx);
-              const uint32_t bf = bit_get_msb(cw_first, bidx);
-              double q_c[4];
-              for (uint32_t q = 0u; q < 4u; ++q) {
-                const bool pos_p = (ph_second == 0u) ? ((q & 1u) == 0u) : ((q & 2u) == 0u);
-                const bool pos_f = (ph_first  == 0u) ? ((q & 1u) == 0u) : ((q & 2u) == 0u);
-                const double mp = (bp != 0u) ? (pos_p ? m_lo : m_hi) : (pos_p ? m_hi : m_lo);
-                const double mf = (bf != 0u) ? (pos_f ? m_lo : m_hi) : (pos_f ? m_hi : m_lo);
-                q_c[q] = cancel_lcd_ghost_q12(st->hq[band][c][q], mp, mf, wr, er, wf, ef, c_p_c);
-              }
-              const double v0 = (ph_second == 0u) ? (q_c[0] - q_c[1]) : (q_c[0] - q_c[2]);
-              const double v1 = (ph_second == 0u) ? (q_c[2] - q_c[3]) : (q_c[1] - q_c[3]);
-              c_band[0][bidx] = v0;
-              c_band[1][bidx] = v1;
-              c_sum[0][bidx] += w_b * v0;
-              c_sum[1][bidx] += w_b * v1;
-            }
-            ContHeaderHyp cand_b{};
-            if (!hyps[ph_second].valid &&
-                try_decode_cont_golay_band(receiver->bobcat_ctx, receiver->bobcat_ws, receiver->bobcat_ws_bytes,
-                                           c_band[0], c_band[1], ph_second, st->has_last_pair, st->last_pair_idx,
-                                           &cand_b, st->band_cell_erased[band]) &&
-                cand_b.fseq == fseq_first + 1u) {
-              hyps[ph_second] = cand_b;
-              push_unique_hyp(cand_b, ph_second);
-            }
-          }
-          ContHeaderHyp cand_h{};
-          if (!hyps[ph_second].valid &&
-              try_decode_cont_golay_band(receiver->bobcat_ctx, receiver->bobcat_ws, receiver->bobcat_ws_bytes,
-                                         c_sum[0], c_sum[1], ph_second, st->has_last_pair, st->last_pair_idx,
-                                         &cand_h, group_erased[0]) &&
-              cand_h.fseq == fseq_first + 1u) {
-            hyps[ph_second] = cand_h;
-            push_unique_hyp(cand_h, ph_second);
-          }
-        }
-      }
-    }
-  }
-
-#if !defined(__wasm__)
-  const auto t_dpw0 = std::chrono::steady_clock::now();
-#endif
-
-  const uint32_t grid_r = (reg.measured_px_per_cell >= 48.0)
-      ? 64u
-      : ((reg.measured_px_per_cell >= 20.0)
-             ? 32u
-             : ((reg.measured_px_per_cell >= 9.0) ? 16u : 8u));
-  st->active_grid_r = grid_r;
-  receiver->diag.active_resample_grid = grid_r;
-
-  uint32_t x_lo = 0u, x_hi = width - 1u, y_lo = 0u, y_hi = height - 1u;
-  if (std::abs(reg.radial_k1) < 1e-4) {
-    const double umin_q = std::min({reg.screen_quad[0], reg.screen_quad[2], reg.screen_quad[4], reg.screen_quad[6]});
-    const double umax_q = std::max({reg.screen_quad[0], reg.screen_quad[2], reg.screen_quad[4], reg.screen_quad[6]});
-    const double vmin_q = std::min({reg.screen_quad[1], reg.screen_quad[3], reg.screen_quad[5], reg.screen_quad[7]});
-    const double vmax_q = std::max({reg.screen_quad[1], reg.screen_quad[3], reg.screen_quad[5], reg.screen_quad[7]});
-    if (umax_q >= 0.0 && vmax_q >= 0.0 && umin_q < static_cast<double>(width) && vmin_q < static_cast<double>(height)) {
-      x_lo = static_cast<uint32_t>(std::max(0, static_cast<int32_t>(std::floor(umin_q)) - 4));
-      y_lo = static_cast<uint32_t>(std::max(0, static_cast<int32_t>(std::floor(vmin_q)) - 4));
-      x_hi = static_cast<uint32_t>(std::min(static_cast<int32_t>(width) - 1,  static_cast<int32_t>(std::ceil(umax_q)) + 4));
-      y_hi = static_cast<uint32_t>(std::min(static_cast<int32_t>(height) - 1, static_cast<int32_t>(std::ceil(vmax_q)) + 4));
-    }
-  }
-  uint16_t *lin_plane = reinterpret_cast<uint16_t *>(receiver->caracal_ws);
-  build_linearized_camera_plane(
-      pixels, pixfmt, width, stride_bytes, y_lo, y_hi, x_lo, x_hi, lut_r, lut_g, lut_b, lin_plane);
-
-  const uint32_t sub_blocks = (grid_r == 64u) ? 8u : ((grid_r == 32u) ? 4u : 2u);
-  const uint32_t sub_pts    = grid_r / sub_blocks;
-  const double   disp_bstep = 64.0 / static_cast<double>(sub_blocks);
-  const double   px_step    = 64.0 / static_cast<double>(grid_r);
-  const double   px_center  = 0.5 * (px_step - 1.0);
-  const bool supersample_2x2 = false;
-  const uint32_t total_tile_samples = grid_r * grid_r * (supersample_2x2 ? 4u : 1u);
-
-  uint32_t vis_cnt = 0u, crop_cnt = 0u, glare_tile_cnt = 0u;
-  for (uint32_t tidx = 0u; tidx < kContinuousActiveTiles; ++tidx) {
-    const auto &ti = kContMap.active[tidx];
-    const double x0 = static_cast<double>(kContinuousMarginPx + static_cast<uint32_t>(ti.tx) * 64u);
-    const double y0 = static_cast<double>(kContinuousMarginPx + static_cast<uint32_t>(ti.ty) * 64u);
-
-    double cu[4], cv[4];
-    map_display_to_camera(reg, x0 + px_center,          y0 + px_center,          &cu[0], &cv[0]);
-    map_display_to_camera(reg, x0 + 63.0 - px_center,   y0 + px_center,          &cu[1], &cv[1]);
-    map_display_to_camera(reg, x0 + 63.0 - px_center,   y0 + 63.0 - px_center,   &cu[2], &cv[2]);
-    map_display_to_camera(reg, x0 + px_center,          y0 + 63.0 - px_center,   &cu[3], &cv[3]);
-    bool corner_oob = false;
-    for (int c = 0; c < 4; ++c) {
-      if (!(cu[c] >= -0.75 && cv[c] >= -0.75 &&
-            cu[c] <= static_cast<double>(width) - 0.25 &&
-            cv[c] <= static_cast<double>(height) - 0.25)) {
-        corner_oob = true;
-        break;
-      }
-    }
-    if (corner_oob) {
-      st->tile_cropped[tidx] = 1u;
-      st->tile_glare[tidx] = 1u;
-      ++crop_cnt;
-      continue;
-    }
-
-    double gu[9][9], gv[9][9];
-    for (uint32_t gy = 0u; gy <= sub_blocks; ++gy) {
-      const double py = y0 + px_center + static_cast<double>(gy) * disp_bstep;
-      for (uint32_t gx = 0u; gx <= sub_blocks; ++gx) {
-        map_display_to_camera(reg, x0 + px_center + static_cast<double>(gx) * disp_bstep, py, &gu[gy][gx], &gv[gy][gx]);
-      }
-    }
-
-    int16_t *dst = st->tile_in_q12 + static_cast<size_t>(tidx) * 4096u;
-    bool off_cam = false;
-    uint32_t glare_cnt = 0u;
-    const double inv_sub = 1.0 / static_cast<double>(sub_pts);
-
-    for (uint32_t by = 0u; by < sub_blocks; ++by) {
-      for (uint32_t bx = 0u; bx < sub_blocks; ++bx) {
-        const double u00 = gu[by][bx],         v00 = gv[by][bx];
-        const double u10 = gu[by][bx + 1],     v10 = gv[by][bx + 1];
-        const double u01 = gu[by + 1][bx],     v01 = gv[by + 1][bx];
-        const double u11 = gu[by + 1][bx + 1], v11 = gv[by + 1][bx + 1];
-        for (uint32_t sy = 0u; sy < sub_pts; ++sy) {
-          const uint32_t ly = by * sub_pts + sy;
-          int16_t *drow = dst + ly * grid_r + bx * sub_pts;
-          if (!supersample_2x2) {
-            const double ty_f = static_cast<double>(sy) * inv_sub;
-            const double ul = u00 + (u01 - u00) * ty_f, vl = v00 + (v01 - v00) * ty_f;
-            const double ur = u10 + (u11 - u10) * ty_f, vr = v10 + (v11 - v10) * ty_f;
-            const double du = (ur - ul) * inv_sub, dv = (vr - vl) * inv_sub;
-            double u = ul, v = vl;
-            for (uint32_t sx = 0u; sx < sub_pts; ++sx, u += du, v += dv) {
-              int32_t q = 0;
-              bool oob = false, pgl = false;
-              sample_luma_q12_plane(lin_plane, width, height, u, v, &q, &oob, &pgl);
-              if (oob) off_cam = true;
-              if (pgl) ++glare_cnt;
-              drow[sx] = static_cast<int16_t>(q);
-            }
-          } else {
-            for (uint32_t sx = 0u; sx < sub_pts; ++sx) {
-              int32_t acc_q = 0;
-              for (int qy = 0; qy < 2; ++qy) {
-                const double ty_f = (static_cast<double>(sy) + (qy ? 0.25 : -0.25)) * inv_sub;
-                const double ul = u00 + (u01 - u00) * ty_f, vl = v00 + (v01 - v00) * ty_f;
-                const double ur = u10 + (u11 - u10) * ty_f, vr = v10 + (v11 - v10) * ty_f;
-                for (int qx = 0; qx < 2; ++qx) {
-                  const double tx_f = (static_cast<double>(sx) + (qx ? 0.25 : -0.25)) * inv_sub;
-                  int32_t q = 0;
-                  bool oob = false, pgl = false;
-                  sample_luma_q12_plane(
-                      lin_plane, width, height, ul + (ur - ul) * tx_f, vl + (vr - vl) * tx_f, &q, &oob, &pgl);
-                  if (oob) off_cam = true;
-                  if (pgl) ++glare_cnt;
-                  acc_q += q;
-                }
-              }
-              drow[sx] = static_cast<int16_t>((acc_q + 2) >> 2);
-            }
-          }
-        }
-      }
-    }
-    if (off_cam) {
-      st->tile_cropped[tidx] = 1u;
-      st->tile_glare[tidx] = 1u;
-      ++crop_cnt;
-    } else {
-      st->tile_cropped[tidx] = 0u;
-      const bool is_glared = (glare_cnt * 20u >= total_tile_samples * 11u);
-      st->tile_glare[tidx] = is_glared ? 1u : 0u;
-      if (is_glared) ++glare_tile_cnt;
-      else ++vis_cnt;
-      run_dpw_tree_adaptive(receiver, grid_r, dst, st->tile_modes + static_cast<size_t>(tidx) * 4096u);
-    }
-  }
-  if (grid_r == 64u && crop_cnt == 0u && glare_tile_cnt == 0u && kContinuousActiveTiles > 1u) {
-    receiver->kt->dpw_tree64_batch_q12(st->tile_in_q12, st->tile_modes, 0u);
-  }
-
-#if !defined(__wasm__)
-  const auto t_dpw1 = std::chrono::steady_clock::now();
-  receiver->diag.resample_dpw_us = static_cast<uint32_t>(
-      std::chrono::duration_cast<std::chrono::microseconds>(t_dpw1 - t_dpw0).count());
-#endif
-
-  receiver->diag.tiles_total   = kContinuousActiveTiles;
-  receiver->diag.tiles_visible = vis_cnt;
-  receiver->diag.tiles_cropped = crop_cnt;
-  receiver->diag.tiles_glared  = glare_tile_cnt;
-  const uint32_t in_view = vis_cnt + glare_tile_cnt;
-  receiver->diag.glare_pct = (in_view > 0u)
-      ? (100.0 * static_cast<double>(glare_tile_cnt) / static_cast<double>(in_view))
-      : 0.0;
-  for (uint32_t vb = 0u; vb < 4u; ++vb) receiver->diag.band_snr_db[vb] = 0.0;
-  for (uint32_t lv = 0u; lv < 6u; ++lv) receiver->diag.level_snr_db[lv] = 0.0;
-
-  if (!hyps[0].valid && !hyps[1].valid && vis_cnt >= 8u) {
-    if (try_sync_header_from_visible_pilots(
-            st, reg, receiver->fountain_initialized, receiver->block_bytes, hyps)) {
-      if (hyps[0].valid) push_unique_hyp(hyps[0], 0u);
-      if (hyps[1].valid) push_unique_hyp(hyps[1], 1u);
-    }
-  }
-
-  if (grid_r >= 32u && n_multi_hyps > 0u && n_multi_hyps < 4u) {
-    const uint32_t base_n = n_multi_hyps;
-    for (uint32_t hi = 0u; hi < base_n; ++hi) {
-      const ContHeaderHyp bh = multi_hyps[hi];
-      const uint32_t ph = bh.fseq & 1u;
-      const DpwProfile &bprof = select_dpw_profile(bh.far_profile);
-      double max_base_pil = 0.0;
-      for (uint32_t p = 0u; p < kContinuousPilotTiles; ++p) {
-        if (st->tile_glare[kContMap.pilot_active_idx[p]] != 0u) continue;
-        max_base_pil = std::max(max_base_pil, eval_single_pilot_corr(st, bprof, ph, bh.fseq & 0xFFFFu, p));
-      }
-      const double min_tear_q = std::max(195.0, 0.45 * max_base_pil);
-      for (int step_f : {-2, +2}) {
-        if (step_f < 0 && bh.fseq < 2u) continue;
-        const uint32_t cand_fseq = static_cast<uint32_t>(static_cast<int32_t>(bh.fseq) + step_f);
-        uint32_t strong_pil = 0u;
-        double sum_q = 0.0;
-        for (uint32_t p = 0u; p < kContinuousPilotTiles; ++p) {
-          if (st->tile_glare[kContMap.pilot_active_idx[p]] != 0u) continue;
-          const double qc = eval_single_pilot_corr(st, bprof, ph, cand_fseq & 0xFFFFu, p);
-          const double qb = eval_single_pilot_corr(st, bprof, ph, bh.fseq & 0xFFFFu, p);
-          if (qc >= min_tear_q && qc > 1.85 * std::max(0.0, qb)) {
-            ++strong_pil;
-            sum_q += qc;
-          }
-        }
-        if (strong_pil >= 3u) {
-          ContHeaderHyp nh = bh;
-          nh.fseq = cand_fseq;
-          nh.pair_idx = cand_fseq >> 1u;
-          nh.rms = sum_q / static_cast<double>(strong_pil);
-          push_unique_hyp(nh, ph);
-        }
-      }
-    }
-  }
-
-  receiver->diag.hdr_band_mask = hdr_band_ok_mask;
-  receiver->diag.hdr_top_ok = ((hdr_band_ok_mask & 0x7u) != 0u) ? 1u : 0u;
-  receiver->diag.hdr_mid_ok = ((hdr_band_ok_mask & 0x8u) != 0u) ? 1u : 0u;
-  receiver->diag.hdr_bot_ok = ((hdr_band_ok_mask & 0x30u) != 0u) ? 1u : 0u;
-  receiver->diag.hdr_phases_valid =
-      (hyps[0].valid ? 1u : 0u) | (hyps[1].valid ? 2u : 0u);
-  if (hyps[0].valid) receiver->diag.hdr_phase0_fseq = hyps[0].fseq;
-  if (hyps[1].valid) receiver->diag.hdr_phase1_fseq = hyps[1].fseq;
-
-  if (n_multi_hyps == 0u) {
-    receiver->last_rx_locked = false;
-    receiver->zero_decode_streak++;
-    stats.unique_blocks_collected = receiver->unique_blocks;
-    stats.blocks_needed = receiver->total_blocks;
-    stats.recommended_grid = receiver->recommended_grid;
-    if (out_stats != nullptr) *out_stats = stats;
-    return AIRGAP_NEED_MORE;
-  }
-
-  for (uint32_t i = 1u; i < n_multi_hyps; ++i) {
-    const ContHeaderHyp key = multi_hyps[i];
-    uint32_t j = i;
-    while (j > 0u && static_cast<int32_t>(key.fseq - multi_hyps[j - 1u].fseq) < 0) {
-      multi_hyps[j] = multi_hyps[j - 1u];
-      --j;
-    }
-    multi_hyps[j] = key;
-  }
-
-  receiver->diag.frames_locked++;
-  const uint32_t lead_fseq = multi_hyps[n_multi_hyps - 1u].fseq;
-  if (receiver->has_last_diag_fseq) {
-    receiver->diag.fseq_delta = static_cast<int32_t>(lead_fseq) - static_cast<int32_t>(receiver->last_diag_fseq);
-  } else {
-    receiver->diag.fseq_delta = 0;
-  }
-  receiver->last_diag_fseq = lead_fseq;
-  receiver->has_last_diag_fseq = true;
-
-  receiver->active_preset = AIRGAP_PRESET_CONTINUOUS;
-  receiver->active_grid = AIRGAP_GRID_COARSE_69X40;
-  bool big_gap = false;
-  for (uint32_t hi = 0u; hi < n_multi_hyps; ++hi) {
-    if (st->has_last_pair && (multi_hyps[hi].pair_delta < -32 || multi_hyps[hi].pair_delta > 32)) {
-      big_gap = true;
-    }
-  }
-  st->last_pair_idx = lead_fseq >> 1u;
-  st->has_last_pair = true;
-
-  if (big_gap) {
-    st->hist_valid[0] = false;
-    st->hist_valid[1] = false;
-    for (uint32_t p = 0u; p < 2u; ++p) {
-      for (auto &s0 : st->l0_slots[p]) s0.occupied = 0u;
-      for (auto &s1 : st->l1_slots[p]) s1.occupied = 0u;
-      for (auto &s2 : st->l2_slots[p]) s2.occupied = 0u;
-      for (auto &s3 : st->l3_slots[p]) s3.occupied = 0u;
-      for (auto &s4 : st->l4_slots[p]) s4.occupied = 0u;
-    }
-  }
-
-  for (uint32_t ph = 0u; ph < 2u; ++ph) {
-    if (hyps[ph].valid) {
-      estimate_rolling_shutter_2d_envelope(
-          st, hyps[ph], ph, st->row_q[ph], st->row_active[ph],
-          st->tile_q_2d[ph], st->tile_active_2d[ph]);
-    } else {
-      std::memset(st->row_q[ph], 0, sizeof(st->row_q[ph]));
-      std::memset(st->row_active[ph], 0, sizeof(st->row_active[ph]));
-      std::memset(st->tile_q_2d[ph], 0, sizeof(st->tile_q_2d[ph]));
-      std::memset(st->tile_active_2d[ph], 0, sizeof(st->tile_active_2d[ph]));
-    }
-  }
-
-  uint32_t order[2] = {0u, 1u};
-  if (hyps[0].valid && hyps[1].valid && static_cast<int32_t>(hyps[1].fseq - hyps[0].fseq) < 0) {
-    order[0] = 1u;
-    order[1] = 0u;
-  }
-  const double blend_alpha_hdr =
-      (hyps[0].valid && hyps[1].valid && (hyps[0].rms + hyps[1].rms) > 1e-3)
-          ? (hyps[order[1]].rms / (hyps[0].rms + hyps[1].rms))
-          : 0.50;
-  const bool is_adjacent_pair =
-      (n_multi_hyps == 2u) && hyps[0].valid && hyps[1].valid && (hyps[order[1]].fseq == hyps[order[0]].fseq + 1u);
-  uint32_t overlap_tiles = 0u;
-  for (uint32_t tidx = 0u; tidx < kContinuousActiveTiles; ++tidx) {
-    if (st->tile_active_2d[0][tidx] != 0u && st->tile_active_2d[1][tidx] != 0u) ++overlap_tiles;
-  }
-
-  double active_u_r = 0.0, active_u_f = 0.0, active_c_p = 0.0;
-  if (is_adjacent_pair && n_step_src > 0u && overlap_tiles >= 64u) {
-    double obs_ur = 0.0, obs_uf = 0.0, obs_cp = 0.0;
-    estimate_lcd_step_taus(hyps[order[0]].fseq, y_step0, y_step1, blend_alpha_hdr, &obs_ur, &obs_uf, &obs_cp);
-    if (st->has_lcd_ema) {
-      st->ema_u_r = 0.60 * st->ema_u_r + 0.40 * obs_ur;
-      st->ema_u_f = 0.60 * st->ema_u_f + 0.40 * obs_uf;
-    } else {
-      st->ema_u_r = obs_ur;
-      st->ema_u_f = obs_uf;
-      st->has_lcd_ema = true;
-    }
-    active_u_r = st->ema_u_r;
-    active_u_f = st->ema_u_f;
-    double wr = 0.0, er = 0.0, wf = 0.0, ef = 0.0;
-    lcd_rc_coeffs(active_u_r, &wr, &er);
-    lcd_rc_coeffs(active_u_f, &wf, &ef);
-    active_c_p = 0.5 * (0.5 * (wr + wf)) * (1.0 + 0.5 * (er + ef));
-    stats.estimated_ghost_beta = active_c_p;
-  }
-
-#if !defined(__wasm__)
-  const auto t_fec0 = std::chrono::steady_clock::now();
-#endif
-
-  double snr_db_acc = 0.0;
-  uint32_t snr_cnt = 0u;
-  if (is_adjacent_pair) {
-    const uint32_t ph0 = order[0];
-    const uint32_t ph1 = order[1];
-    process_continuous_phase_hypothesis(
-        receiver, st, reg, hyps[ph0], ph0, &stats, &snr_db_acc, &snr_cnt);
-    if (active_c_p > 0.025 && hyps[ph0].fseq >= 1u && overlap_tiles > 0u) {
-      apply_temporal_lcd_dfe_to_tiles(
-          receiver, st, ph0, hyps[ph0].fseq, hyps[ph0].far_profile,
-          active_u_r, active_u_f, active_c_p);
-      stats.strips_dfgc_applied++;
-    }
-    process_continuous_phase_hypothesis(
-        receiver, st, reg, hyps[ph1], ph1, &stats, &snr_db_acc, &snr_cnt);
-  } else {
-    for (uint32_t hi = 0u; hi < n_multi_hyps && !receiver->transfer_complete; ++hi) {
-      const uint32_t ph = multi_hyps[hi].fseq & 1u;
-      process_continuous_phase_hypothesis(
-          receiver, st, reg, multi_hyps[hi], ph, &stats, &snr_db_acc, &snr_cnt);
-    }
-  }
-
-#if !defined(__wasm__)
-  receiver->diag.fec_decode_us = static_cast<uint32_t>(
-      std::chrono::duration_cast<std::chrono::microseconds>(
-          std::chrono::steady_clock::now() - t_fec0).count());
-#endif
-
-  receiver->last_rx_locked = true;
-  if (stats.strips_decoded_this_frame > 0u) {
-    receiver->zero_decode_streak = 0u;
-  } else {
-    receiver->zero_decode_streak++;
-  }
-  receiver->last_cam_px_per_disp_px = reg.cam_px_per_disp_px;
-  receiver->last_measured_px_per_cell = reg.measured_px_per_cell;
-  const double mean_snr_db = (snr_cnt > 0u) ? (snr_db_acc / static_cast<double>(snr_cnt)) : 0.0;
-  if (snr_cnt > 0u) {
-    receiver->ema_pilot_snr_db = receiver->has_snr_ema
-        ? (0.65 * receiver->ema_pilot_snr_db + 0.35 * mean_snr_db)
-        : mean_snr_db;
-    receiver->has_snr_ema = true;
-  }
-  if (reg.cam_px_per_disp_px >= 0.78) receiver->recommended_grid = AIRGAP_GRID_DENSE_208X120;
-  else if (reg.cam_px_per_disp_px >= 0.52) receiver->recommended_grid = AIRGAP_GRID_MED_138X80;
-  else if (reg.cam_px_per_disp_px >= 0.35) receiver->recommended_grid = AIRGAP_GRID_WIDE_104X60;
-  else receiver->recommended_grid = AIRGAP_GRID_COARSE_69X40;
-  receiver->recommended_preset = (receiver->ema_pilot_snr_db >= 14.0)
-      ? AIRGAP_PRESET_TURBO
-      : ((receiver->ema_pilot_snr_db >= 9.0) ? AIRGAP_PRESET_BALANCED : AIRGAP_PRESET_SAFE);
-
-  if (hyps[0].valid && hyps[1].valid && (hyps[0].rms + hyps[1].rms) > 1e-3) {
-    const uint32_t newer_ph = order[1];
-    stats.estimated_blend_alpha = hyps[newer_ph].rms / (hyps[0].rms + hyps[1].rms);
-  } else {
-    stats.estimated_blend_alpha = 0.0;
-  }
-  stats.mean_pilot_snr_db = mean_snr_db;
+  stats.detected_preset = force_continuous ? static_cast<uint32_t>(AIRGAP_PRESET_CONTINUOUS) : receiver->active_preset;
+  stats.detected_grid   = receiver->active_grid;
   stats.recommended_grid = receiver->recommended_grid;
   stats.unique_blocks_collected = receiver->unique_blocks;
   stats.blocks_needed = receiver->total_blocks;
   stats.transfer_complete = receiver->transfer_complete ? 1u : 0u;
+  stats.measured_px_per_cell = receiver->last_measured_px_per_cell;
+  stats.mean_pilot_snr_db = receiver->ema_pilot_snr_db;
+
+#if !defined(__wasm__)
+  const auto t_start = std::chrono::steady_clock::now();
+#endif
+
+  auto *lin_q12 = reinterpret_cast<uint16_t *>(receiver->caracal_ws);
+  const auto *src_base = static_cast<const uint8_t *>(pixels);
+  const ptrdiff_t st_bytes = static_cast<ptrdiff_t>(stride_bytes);
+
+  auto linearize_rows = [&](uint32_t y_begin, uint32_t y_end) noexcept {
+    const uint16_t *lut = kTpc16Tables.gamma22_to_q12;
+    for (uint32_t y = y_begin; y < y_end; ++y) {
+      const uint8_t *s = src_base + static_cast<ptrdiff_t>(y) * st_bytes;
+      uint16_t *d = lin_q12 + static_cast<size_t>(y) * width;
+      switch (pixfmt) {
+        case AIRGAP_PIXFMT_RGBA8: {
+          uint32_t x = 0u;
+          for (; x + 4u <= width; x += 4u) {
+            const uint8_t *p = s + x * 4u;
+            d[x + 0u] = static_cast<uint16_t>((static_cast<uint32_t>(lut[p[0]])  + 2u * static_cast<uint32_t>(lut[p[1]])  + static_cast<uint32_t>(lut[p[2]])  + 2u) >> 2u);
+            d[x + 1u] = static_cast<uint16_t>((static_cast<uint32_t>(lut[p[4]])  + 2u * static_cast<uint32_t>(lut[p[5]])  + static_cast<uint32_t>(lut[p[6]])  + 2u) >> 2u);
+            d[x + 2u] = static_cast<uint16_t>((static_cast<uint32_t>(lut[p[8]])  + 2u * static_cast<uint32_t>(lut[p[9]])  + static_cast<uint32_t>(lut[p[10]]) + 2u) >> 2u);
+            d[x + 3u] = static_cast<uint16_t>((static_cast<uint32_t>(lut[p[12]]) + 2u * static_cast<uint32_t>(lut[p[13]]) + static_cast<uint32_t>(lut[p[14]]) + 2u) >> 2u);
+          }
+          for (; x < width; ++x) {
+            d[x] = static_cast<uint16_t>((static_cast<uint32_t>(lut[s[x * 4u + 0u]]) + 2u * static_cast<uint32_t>(lut[s[x * 4u + 1u]]) + static_cast<uint32_t>(lut[s[x * 4u + 2u]]) + 2u) >> 2u);
+          }
+          break;
+        }
+        case AIRGAP_PIXFMT_BGRA8:
+          for (uint32_t x = 0u; x < width; ++x) {
+            d[x] = static_cast<uint16_t>((static_cast<uint32_t>(lut[s[x * 4u + 2u]]) + 2u * static_cast<uint32_t>(lut[s[x * 4u + 1u]]) + static_cast<uint32_t>(lut[s[x * 4u + 0u]]) + 2u) >> 2u);
+          }
+          break;
+        case AIRGAP_PIXFMT_RGB8:
+          for (uint32_t x = 0u; x < width; ++x) {
+            d[x] = static_cast<uint16_t>((static_cast<uint32_t>(lut[s[x * 3u + 0u]]) + 2u * static_cast<uint32_t>(lut[s[x * 3u + 1u]]) + static_cast<uint32_t>(lut[s[x * 3u + 2u]]) + 2u) >> 2u);
+          }
+          break;
+        default:
+          for (uint32_t x = 0u; x < width; ++x) {
+            d[x] = lut[s[x]];
+          }
+          break;
+      }
+    }
+  };
+
+  auto *tr_base = reinterpret_cast<uint8_t *>(receiver->scratch);
+  auto &tr = *reinterpret_cast<ContinuousV3TransientHdr *>(tr_base);
+  uint8_t *overlay_base = tr_base + align_up_64(sizeof(ContinuousV3TransientHdr));
+
+  auto *ps_cand = reinterpret_cast<ContinuousV3Persistent *>(receiver->mrc_ring);
+  const bool have_live_ps = receiver->continuous_initialized && (ps_cand->magic == kContV3PersistMagic);
+
+  uint32_t lin_y0 = 0u, lin_y1 = height;
+  if (have_live_ps && ps_cand->tracked_valid) {
+    float cu0, cv0, cu1, cv1, cu2, cv2, cu3, cv3;
+    project_disp_mesh(ps_cand->H, ps_cand->hub_res_dx, ps_cand->hub_res_dy, -48.0f,   -48.0f,  cu0, cv0);
+    project_disp_mesh(ps_cand->H, ps_cand->hub_res_dx, ps_cand->hub_res_dy, 1712.0f,  -48.0f,  cu1, cv1);
+    project_disp_mesh(ps_cand->H, ps_cand->hub_res_dx, ps_cand->hub_res_dy, 1712.0f, 1008.0f,  cu2, cv2);
+    project_disp_mesh(ps_cand->H, ps_cand->hub_res_dx, ps_cand->hub_res_dy, -48.0f,  1008.0f,  cu3, cv3);
+    const float min_vy = std::min({cv0, cv1, cv2, cv3});
+    const float max_vy = std::max({cv0, cv1, cv2, cv3});
+    const int margin_y = std::max(32, static_cast<int>(std::ceil(ps_cand->est_px_per_tile * 1.0f)));
+    if (std::isfinite(min_vy) && std::isfinite(max_vy) && max_vy >= min_vy) {
+      lin_y0 = static_cast<uint32_t>(std::clamp(static_cast<int>(std::floor(min_vy)) - margin_y, 0, static_cast<int>(height)));
+      lin_y1 = static_cast<uint32_t>(std::clamp(static_cast<int>(std::ceil(max_vy))  + margin_y, 0, static_cast<int>(height)));
+      if (lin_y1 <= lin_y0) { lin_y0 = 0u; lin_y1 = height; }
+    }
+  }
+  linearize_rows(lin_y0, lin_y1);
+
+  bool lattice_ok = false;
+  bool used_blob_now = have_live_ps ? ps_cand->last_used_blob : false;
+  uint32_t num_idx = 0u;
+  double reproj_rms = 0.0;
+  double H_loc[9] = {};
+  float est_tile_loc = 0.0f;
+
+  if (have_live_ps && ps_cand->tracked_valid) {
+    lattice_ok = try_lock_tracked_lattice(lin_q12, width, height, *ps_cand, tr, num_idx, reproj_rms);
+    if (lattice_ok) {
+      std::memcpy(H_loc, ps_cand->H, sizeof(H_loc));
+      std::memcpy(tr.hub_res_dx, ps_cand->hub_res_dx, sizeof(tr.hub_res_dx));
+      std::memcpy(tr.hub_res_dy, ps_cand->hub_res_dy, sizeof(tr.hub_res_dy));
+      est_tile_loc = ps_cand->est_px_per_tile;
+    } else if (ps_cand->last_used_blob && width <= 600u && height <= 360u) {
+      if (lin_y0 > 0u) linearize_rows(0u, lin_y0);
+      if (lin_y1 < height) linearize_rows(lin_y1, height);
+      lin_y0 = 0u;
+      lin_y1 = height;
+      lattice_ok = acquire_or_track_far_collar_homography(
+          lin_q12, width, height, /*have_seed_H=*/true, ps_cand->H,
+          tr, H_loc, tr.hub_res_dx, tr.hub_res_dy, est_tile_loc, num_idx, reproj_rms);
+      if (lattice_ok) used_blob_now = true;
+    }
+  }
+
+  if (!lattice_ok) {
+    if (lin_y0 > 0u) linearize_rows(0u, lin_y0);
+    if (lin_y1 < height) linearize_rows(lin_y1, height);
+    used_blob_now = false;
+    const uint32_t w2 = width >> 1u, h2 = height >> 1u;
+    const uint32_t w4 = w2 >> 1u,    h4 = h2 >> 1u;
+    const uint32_t w8 = w4 >> 1u,    h8 = h4 >> 1u;
+
+    auto &p1 = *reinterpret_cast<ContinuousV3Phase1Scratch *>(overlay_base);
+    uint8_t *p1_after = overlay_base + align_up_64(sizeof(ContinuousV3Phase1Scratch));
+    auto *pyr2 = reinterpret_cast<uint16_t *>(p1_after);
+    auto *pyr4 = pyr2 + static_cast<size_t>(w2 + 2u) * (h2 + 2u);
+    auto *pyr8 = pyr4 + static_cast<size_t>(w4 + 2u) * (h4 + 2u);
+    const size_t pyr_bytes = align_up_64(
+        (static_cast<size_t>(w2 + 2u) * (h2 + 2u) +
+         static_cast<size_t>(w4 + 2u) * (h4 + 2u) +
+         static_cast<size_t>(w8 + 2u) * (h8 + 2u)) * sizeof(uint16_t));
+    auto *integ_ring32 = reinterpret_cast<uint32_t *>(p1_after + pyr_bytes);
+
+    if (w2 >= 8u && h2 >= 8u) receiver->kt->pyr_downsample_2x_q12(lin_q12, width, pyr2, w2, h2);
+    if (w4 >= 8u && h4 >= 8u) receiver->kt->pyr_downsample_2x_q12(pyr2, w2, pyr4, w4, h4);
+    if (w8 >= 8u && h8 >= 8u) receiver->kt->pyr_downsample_2x_q12(pyr4, w4, pyr8, w8, h8);
+
+    uint32_t num_cands = 0u;
+    detect_bullseyes_on_plane(pyr8, w8, h8, 8.0f, lin_q12, width, height, false, integ_ring32, p1, num_cands);
+    const uint32_t n_pyr8 = num_cands;
+    detect_bullseyes_on_plane(pyr4, w4, h4, 4.0f, lin_q12, width, height, false, integ_ring32, p1, num_cands);
+    const uint32_t n_pyr4_only = num_cands - n_pyr8;
+    const uint32_t n_saved4 = std::min<uint32_t>(n_pyr4_only, 192u);
+    if (n_saved4 > 0u) std::memcpy(p1.saved_coarse, p1.cands + n_pyr8, n_saved4 * sizeof(BullCand));
+
+    dedup_candidates(p1, num_cands);
+    if (num_cands >= 4u) {
+      lattice_ok = assemble_and_index_lattice(
+          lin_q12, width, height, num_cands, p1, tr, H_loc, tr.hub_res_dx, tr.hub_res_dy,
+          est_tile_loc, num_idx, reproj_rms);
+    }
+
+    if (!lattice_ok) {
+      std::memcpy(p1.cands, p1.saved_coarse, n_saved4 * sizeof(BullCand));
+      num_cands = n_saved4;
+      detect_bullseyes_on_plane(pyr2, w2, h2, 2.0f, lin_q12, width, height, false, integ_ring32, p1, num_cands);
+      const uint32_t n_pyr2_only = num_cands - n_saved4;
+      const uint32_t n_saved2 = std::min<uint32_t>(n_pyr2_only, 192u);
+      if (n_saved2 > 0u) std::memcpy(p1.saved_coarse, p1.cands + n_saved4, n_saved2 * sizeof(BullCand));
+
+      dedup_candidates(p1, num_cands);
+      if (num_cands >= 4u) {
+        lattice_ok = assemble_and_index_lattice(
+            lin_q12, width, height, num_cands, p1, tr, H_loc, tr.hub_res_dx, tr.hub_res_dy,
+            est_tile_loc, num_idx, reproj_rms);
+      }
+
+      if (!lattice_ok) {
+        std::memcpy(p1.cands, p1.saved_coarse, n_saved2 * sizeof(BullCand));
+        num_cands = n_saved2;
+        detect_bullseyes_on_plane(lin_q12, width, height, 1.0f, lin_q12, width, height, false, integ_ring32, p1, num_cands);
+        dedup_candidates(p1, num_cands);
+        if (num_cands >= 4u) {
+          lattice_ok = assemble_and_index_lattice(
+              lin_q12, width, height, num_cands, p1, tr, H_loc, tr.hub_res_dx, tr.hub_res_dy,
+              est_tile_loc, num_idx, reproj_rms);
+        }
+      }
+    }
+
+    if (!lattice_ok) {
+      num_cands = 0u;
+      detect_bullseyes_on_plane(pyr2, w2, h2, 2.0f, lin_q12, width, height, true, integ_ring32, p1, num_cands);
+      detect_bullseyes_on_plane(lin_q12, width, height, 1.0f, lin_q12, width, height, true, integ_ring32, p1, num_cands);
+      dedup_candidates(p1, num_cands);
+      if (num_cands >= 6u) {
+        lattice_ok = assemble_and_index_lattice(
+            lin_q12, width, height, num_cands, p1, tr, H_loc, tr.hub_res_dx, tr.hub_res_dy,
+            est_tile_loc, num_idx, reproj_rms, /*low_contrast_blur=*/true);
+        if (lattice_ok) used_blob_now = true;
+      }
+    }
+
+    if (!lattice_ok && width <= 600u && height <= 360u) {
+      lattice_ok = acquire_or_track_far_collar_homography(
+          lin_q12, width, height, /*have_seed_H=*/false, nullptr,
+          tr, H_loc, tr.hub_res_dx, tr.hub_res_dy, est_tile_loc, num_idx, reproj_rms);
+      if (lattice_ok) used_blob_now = true;
+    }
+  }
+
+  if (lattice_ok && !used_blob_now && num_idx < 64u && width <= 600u && height <= 360u) {
+    if (lin_y0 > 0u) { linearize_rows(0u, lin_y0); lin_y0 = 0u; }
+    if (lin_y1 < height) { linearize_rows(lin_y1, height); lin_y1 = height; }
+    double H_up[9] = {};
+    float res_dx_up[kNumHubs] = {}, res_dy_up[kNumHubs] = {};
+    float tile_up = 0.0f;
+    uint32_t n_up = 0u;
+    double rms_up = 0.0;
+    if (acquire_or_track_far_collar_homography(
+            lin_q12, width, height, /*have_seed_H=*/true, H_loc,
+            tr, H_up, res_dx_up, res_dy_up, tile_up, n_up, rms_up) &&
+        n_up > num_idx) {
+      std::memcpy(H_loc, H_up, sizeof(H_loc));
+      std::memcpy(tr.hub_res_dx, res_dx_up, sizeof(tr.hub_res_dx));
+      std::memcpy(tr.hub_res_dy, res_dy_up, sizeof(tr.hub_res_dy));
+      est_tile_loc = tile_up;
+      num_idx = n_up;
+      reproj_rms = rms_up;
+      used_blob_now = true;
+    }
+  }
+
+#if !defined(__wasm__)
+  const auto t_after_grid = std::chrono::steady_clock::now();
+  const uint32_t grid_us = static_cast<uint32_t>(
+      std::chrono::duration_cast<std::chrono::microseconds>(t_after_grid - t_start).count());
+#endif
+
+  if (!lattice_ok) {
+    if (have_live_ps) ps_cand->tracked_valid = false;
+    if (force_continuous) {
+#if !defined(__wasm__)
+      receiver->diag.caracal_us = grid_us;
+#endif
+      receiver->last_rx_locked = false;
+      if (out_stats != nullptr) *out_stats = stats;
+    }
+    return AIRGAP_NEED_MORE;
+  }
+
+  uint32_t dom_fseq = 0u;
+  float mean_alpha = 0.0f, mean_beta = 0.0f;
+  double collar_snr_db = 0.0;
+  uint32_t vis_tiles = 0u, crop_tiles = 0u;
+
+  const bool hdr_ok = decode_hub_beacons_and_fseq(
+      lin_q12, width, height,
+      have_live_ps ? ps_cand->has_last_fseq : false,
+      have_live_ps ? ps_cand->epoch_confirmed : false,
+      have_live_ps ? ps_cand->last_fseq : 0u,
+      used_blob_now,
+      H_loc, tr.hub_res_dx, tr.hub_res_dy,
+      tr, num_idx,
+      dom_fseq, mean_alpha, mean_beta, collar_snr_db, vis_tiles, crop_tiles);
+
+  if (!hdr_ok) {
+    if (have_live_ps) ps_cand->tracked_valid = false;
+    if (force_continuous) {
+#if !defined(__wasm__)
+      receiver->diag.caracal_us = grid_us;
+#endif
+      receiver->last_rx_locked = false;
+      if (out_stats != nullptr) *out_stats = stats;
+    }
+    return AIRGAP_NEED_MORE;
+  }
+
+  if (out_matched != nullptr) *out_matched = true;
+  if (!receiver->continuous_initialized || ps_cand->magic != kContV3PersistMagic) {
+    std::memset(receiver->mrc_ring, 0, receiver->mrc_ring_bytes);
+    ps_cand->magic = kContV3PersistMagic;
+    for (uint32_t i = 0u; i < kTotalSm1Slots; ++i) ps_cand->sm1_ring[i].fseq = 0xFFFFFFFFu;
+    for (uint32_t i = 0u; i < kTotalFarSlots; ++i) ps_cand->far_ring[i].fseq = 0xFFFFFFFFu;
+    for (uint32_t i = 0u; i < kTotalS0Slots;  ++i) ps_cand->s0_ring[i].fseq  = 0xFFFFFFFFu;
+    for (uint32_t i = 0u; i < kTotalS1Slots;  ++i) ps_cand->s1_ring[i].fseq  = 0xFFFFFFFFu;
+    for (uint32_t i = 0u; i < kTotalS2Slots;  ++i) ps_cand->s2_ring[i].fseq  = 0xFFFFFFFFu;
+    receiver->continuous_initialized = true;
+  }
+  receiver->active_preset = AIRGAP_PRESET_CONTINUOUS;
+
+  ContinuousV3Persistent &ps = *ps_cand;
+  std::memcpy(ps.H, H_loc, sizeof(H_loc));
+  std::memcpy(ps.hub_res_dx, tr.hub_res_dx, sizeof(ps.hub_res_dx));
+  std::memcpy(ps.hub_res_dy, tr.hub_res_dy, sizeof(ps.hub_res_dy));
+  ps.est_px_per_tile = est_tile_loc;
+  ps.last_used_blob  = used_blob_now;
+  ps.tracked_valid   = true;
+  ps.last_fseq       = dom_fseq;
+  ps.has_last_fseq   = true;
+
+  const bool support_large = (static_cast<uint64_t>(AIRGAP_MANIFEST_WIRE_BYTES) +
+                              receiver->cfg.max_transfer_bytes) > 262208ULL;
+  auto *large_stage = support_large
+      ? reinterpret_cast<LargeBlockStage *>(
+            reinterpret_cast<uint8_t *>(&ps) + align_up_64(sizeof(ContinuousV3Persistent)))
+      : nullptr;
+
+  auto &p2 = *reinterpret_cast<ContinuousV3Phase2Scratch *>(overlay_base);
+  const bool sample_s2 = (est_tile_loc >= 42.5f);
+  uint32_t glared_tiles = 0u;
+  resample_visible_tiles(
+      receiver->kt, lin_q12, width, height, sample_s2,
+      ps.H, ps.hub_res_dx, ps.hub_res_dy,
+      tr, ps, p2, vis_tiles, glared_tiles);
+
+#if !defined(__wasm__)
+  const auto t_after_res = std::chrono::steady_clock::now();
+  const uint32_t res_us = static_cast<uint32_t>(
+      std::chrono::duration_cast<std::chrono::microseconds>(t_after_res - t_after_grid).count());
+#endif
+
+  p2.num_conv = 0u;
+  uint32_t mrc_combines = 0u;
+  uint32_t sic_cancels  = 0u;
+  uint32_t crc_rej      = 0u;
+  uint32_t dec_per_shell[5] = {};
+  uint32_t ep_search_budget = (num_idx >= 16u) ? 2u : 8u;
+
+  auto try_verify_or_resolve_epoch = [&](uint32_t &io_qfseq, uint16_t shell_kind, uint16_t uidx,
+                                         uint32_t expected_slot, const uint8_t raw_msg15[15]) noexcept -> bool {
+    uint32_t pid = 0u;
+    uint8_t pay8[8];
+    const uint32_t ep8 = receiver->has_latched_epoch
+        ? (receiver->latched_epoch & 0xFFu)
+        : (receiver->cfg.session_epoch & 0xFFu);
+    const uint32_t dseed = kDefaultSessionSeed ^ (ep8 * 0x9E3779B1u);
+    const uint32_t salt  = unit_salt_for(io_qfseq, shell_kind, uidx);
+
+    if (unpack_and_verify_msg15(raw_msg15, kDefaultSessionSeed, salt, pid, pay8) &&
+        ((pid & kManifestBit) != 0u) && ((pid & 0x7FFFu) == (expected_slot & 0x7FFFu))) {
+      ps.epoch_confirmed = true;
+      ps.last_fseq = io_qfseq;
+      return true;
+    }
+    if (unpack_and_verify_msg15(raw_msg15, dseed, salt, pid, pay8) &&
+        ((pid & kManifestBit) == 0u) && (pid < kMaxDataPktId)) {
+      ps.epoch_confirmed = true;
+      ps.last_fseq = io_qfseq;
+      return true;
+    }
+    if (!ps.epoch_confirmed && ep_search_budget > 0u) {
+      --ep_search_budget;
+      const uint32_t r_low = io_qfseq & 7u;
+      for (uint32_t ep_try = 0u; ep_try < 512u; ++ep_try) {
+        const uint32_t q_try = (ep_try << 3u) | r_low;
+        const uint32_t s_try = unit_salt_for(q_try, shell_kind, uidx);
+        uint32_t pid_try = 0u;
+        uint8_t pay_try[8];
+        bool match = false;
+        if (unpack_and_verify_msg15(raw_msg15, kDefaultSessionSeed, s_try, pid_try, pay_try) &&
+            ((pid_try & kManifestBit) != 0u) && ((pid_try & 0x7FFFu) == (expected_slot & 0x7FFFu))) {
+          match = true;
+        } else if (unpack_and_verify_msg15(raw_msg15, dseed, s_try, pid_try, pay_try) &&
+                   ((pid_try & kManifestBit) == 0u) && (pid_try < kMaxDataPktId) &&
+                   ((pid_try % kFrameSlotStride) == expected_slot)) {
+          match = true;
+        }
+        if (match) {
+          const int q_delta = static_cast<int>(q_try) - static_cast<int>(io_qfseq);
+          io_qfseq = q_try;
+          for (uint32_t t = 0u; t < kNumTiles; ++t) {
+            if (!tr.tile_vis[t]) continue;
+            tr.tile_qmain[t] = static_cast<uint32_t>((static_cast<int>(tr.tile_qmain[t]) + q_delta) & 4095);
+            tr.tile_qalt[t]  = static_cast<uint32_t>((static_cast<int>(tr.tile_qalt[t])  + q_delta) & 4095);
+          }
+          dom_fseq = q_try;
+          ps.epoch_confirmed = true;
+          ps.last_fseq = q_try;
+          return true;
+        }
+      }
+    }
+    return false;
+  };
+
+  auto stage_converged_i16 = [&](UnitSlotI16 &slot, uint16_t shell_kind, uint16_t uidx, uint32_t expected_slot) noexcept -> bool {
+    if (slot.decoded != 0u) return true;
+    uint32_t l1_sum = 0u;
+    for (uint32_t b = 0u; b < 224u; ++b) {
+      l1_sum += static_cast<uint32_t>(std::abs(static_cast<int>(slot.llr[b])));
+    }
+    if (l1_sum < 64u) return false;
+    uint8_t raw_msg15[15];
+    if (!tpc16_decode_soft224_i16(receiver->kt, slot.llr, raw_msg15)) {
+      return false;
+    }
+    uint32_t q_eff = slot.fseq;
+    const bool verified_now = try_verify_or_resolve_epoch(q_eff, shell_kind, uidx, expected_slot, raw_msg15);
+    slot.fseq = q_eff;
+    if (verified_now) {
+      slot.decoded = 1u;
+      tpc16_encode_packed_bits28(raw_msg15, slot.tx_bits);
+      if (slot.obs_count >= 2u) ++mrc_combines;
+    }
+    if (p2.num_conv < 1536u) {
+      ConvergedUnit &cu = p2.conv[p2.num_conv++];
+      cu.ring_kind = shell_kind;
+      cu.unit_idx  = uidx;
+      cu.slot_idx  = expected_slot;
+      cu.q_fseq    = q_eff;
+      std::memcpy(cu.raw_msg15, raw_msg15, 15u);
+    }
+    return verified_now;
+  };
+
+  auto stage_converged_s2 = [&](UnitSlotI8 &slot, uint16_t uidx, uint32_t expected_slot) noexcept -> bool {
+    if (slot.decoded != 0u) return true;
+    uint32_t l1_sum = 0u;
+    for (uint32_t b = 0u; b < 224u; ++b) {
+      l1_sum += static_cast<uint32_t>(std::abs(static_cast<int>(slot.llr[b])));
+    }
+    if (l1_sum < 32u) return false;
+    uint8_t raw_msg15[15];
+    if (!tpc16_decode_soft224_i8(receiver->kt, slot.llr, raw_msg15)) {
+      return false;
+    }
+    uint32_t q_eff = slot.fseq;
+    const bool verified_now = try_verify_or_resolve_epoch(q_eff, 2u, uidx, expected_slot, raw_msg15);
+    slot.fseq = q_eff;
+    if (verified_now) {
+      slot.decoded = 1u;
+      tpc16_encode_packed_bits28(raw_msg15, slot.tx_bits);
+      if (slot.obs_count >= 2u) ++mrc_combines;
+    }
+    if (p2.num_conv < 1536u) {
+      ConvergedUnit &cu = p2.conv[p2.num_conv++];
+      cu.ring_kind = 2u;
+      cu.unit_idx  = uidx;
+      cu.slot_idx  = expected_slot;
+      cu.q_fseq    = q_eff;
+      std::memcpy(cu.raw_msg15, raw_msg15, 15u);
+    }
+    return verified_now;
+  };
+
+  for (uint32_t t = 0u; t < kNumTiles; ++t) {
+    if (!tr.tile_vis[t]) {
+      ps.tile_half_dc_q8[t * 2u + 0u] = 0;
+      ps.tile_half_dc_q8[t * 2u + 1u] = 0;
+      continue;
+    }
+    const int8_t *q4 = ps.tile_q4_q5 + static_cast<size_t>(t) * 224u;
+    int32_t s_h0 = 0, s_h1 = 0;
+    for (uint32_t i = 0u;   i < 112u; ++i) s_h0 += static_cast<int32_t>(q4[i]);
+    for (uint32_t i = 112u; i < 224u; ++i) s_h1 += static_cast<int32_t>(q4[i]);
+    ps.tile_half_dc_q8[t * 2u + 0u] = static_cast<int16_t>((s_h0 * 8) / 112);
+    ps.tile_half_dc_q8[t * 2u + 1u] = static_cast<int16_t>((s_h1 * 8) / 112);
+  }
+
+  for (uint32_t uidx = 0u; uidx < 3u; ++uidx) {
+    const uint32_t tx_base = 1u + uidx * 8u;
+    uint32_t q_cands[4] = {0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu};
+    uint32_t n_qc = 0u;
+    auto push_qc = [&](uint32_t qv) noexcept {
+      const uint32_t qb = qv & 4092u;
+      for (uint32_t i = 0u; i < n_qc; ++i) if (q_cands[i] == qb) return;
+      if (n_qc < 4u) q_cands[n_qc++] = qb;
+    };
+    for (uint32_t ty = 0u; ty < 14u && n_qc < 4u; ++ty) {
+      for (uint32_t dx = 0u; dx < 8u && n_qc < 4u; ++dx) {
+        const uint32_t tidx = ty * kTilesX + (tx_base + dx);
+        if (!tr.tile_vis[tidx]) continue;
+        push_qc(tr.tile_qmain[tidx]);
+        if (tr.tile_walt[tidx] > 0.10f) push_qc(tr.tile_qalt[tidx]);
+      }
+    }
+    for (uint32_t qci = 0u; qci < n_qc; ++qci) {
+      const uint32_t q_tar = q_cands[qci];
+      UnitSlotI16 &mslot = get_sm1_ring_slot_i16(ps.sm1_ring, uidx, q_tar);
+      if (mslot.decoded) continue;
+
+      double dc_bias_sum = 0.0;
+      uint32_t dc_bias_cnt = 0u;
+      for (uint32_t ty = 0u; ty < 14u; ++ty) {
+        for (uint32_t dx = 0u; dx < 8u; ++dx) {
+          const uint32_t tidx = ty * kTilesX + (tx_base + dx);
+          if (!tr.tile_vis[tidx]) continue;
+          const uint32_t qm_b = tr.tile_qmain[tidx] & 4092u;
+          const uint32_t qa_b = tr.tile_qalt[tidx] & 4092u;
+          const bool is_main = (qm_b == q_tar);
+          const bool is_alt  = (qa_b == q_tar && tr.tile_walt[tidx] > 0.10f);
+          if (!is_main && !is_alt) continue;
+          dc_bias_sum += static_cast<double>(ps.tile_half_dc_q8[tidx * 2u + 0u]) * (1.0 / 256.0) +
+                         static_cast<double>(ps.tile_half_dc_q8[tidx * 2u + 1u]) * (1.0 / 256.0);
+          dc_bias_cnt += 2u;
+        }
+      }
+      const float band_dc_bias = (dc_bias_cnt >= 32u)
+          ? static_cast<float>(dc_bias_sum / static_cast<double>(dc_bias_cnt))
+          : 0.0f;
+
+      bool any_added = false;
+      for (uint32_t ty = 0u; ty < 14u; ++ty) {
+        for (uint32_t dx = 0u; dx < 8u; ++dx) {
+          const uint32_t tidx = ty * kTilesX + (tx_base + dx);
+          if (!tr.tile_vis[tidx]) continue;
+          const uint32_t qm_b = tr.tile_qmain[tidx] & 4092u;
+          const uint32_t qa_b = tr.tile_qalt[tidx] & 4092u;
+          const bool is_main = (qm_b == q_tar);
+          const bool is_alt  = (qa_b == q_tar && tr.tile_walt[tidx] > 0.10f);
+          if (!is_main && !is_alt) continue;
+          any_added = true;
+
+          float wm = 0.0f, wa = 0.0f;
+          uint32_t q_other_b = q_tar;
+          if (is_main && (qa_b == q_tar)) {
+            wm = tr.tile_wmain[tidx] + tr.tile_walt[tidx];
+            wa = 0.0f;
+          } else if (is_main) {
+            wm = tr.tile_wmain[tidx];
+            wa = tr.tile_walt[tidx];
+            q_other_b = qa_b;
+          } else {
+            wm = tr.tile_walt[tidx];
+            wa = tr.tile_wmain[tidx];
+            q_other_b = qm_b;
+          }
+          const UnitSlotI16 *other_dec = (wa > 0.02f && q_other_b != q_tar)
+              ? find_decoded_sm1_slot_i16(ps.sm1_ring, uidx, q_other_b)
+              : nullptr;
+          const float wp = is_main ? tr.tile_wprev[tidx] : 0.0f;
+          const float rem_i = (other_dec ? 0.0f : wa) + wp * 0.5f;
+          const float w_llr = wiener_llr_weight_exact(kAmpSm1, wm, rem_i, tr.tile_nstd[tidx] * 0.16f);
+          const uint32_t bi = (ty * 8u + dx) * 2u;
+          float h0 = static_cast<float>(ps.tile_half_dc_q8[tidx * 2u + 0u]) * (1.0f / 256.0f) - band_dc_bias;
+          float h1 = static_cast<float>(ps.tile_half_dc_q8[tidx * 2u + 1u]) * (1.0f / 256.0f) - band_dc_bias;
+          if (other_dec) {
+            h0 -= wa * kAmpSm1 * packed_tx_sign(other_dec->tx_bits, bi + 0u);
+            h1 -= wa * kAmpSm1 * packed_tx_sign(other_dec->tx_bits, bi + 1u);
+          }
+          accum_llr_i16(mslot.llr[bi + 0u], w_llr, h0);
+          accum_llr_i16(mslot.llr[bi + 1u], w_llr, h1);
+        }
+      }
+      if (any_added) {
+        if (mslot.obs_count < 250u) mslot.obs_count++;
+        uint32_t filled = 0u;
+        for (uint32_t b = 0u; b < 224u; ++b) if (mslot.llr[b] != 0) ++filled;
+        if (filled >= 168u) {
+          (void)stage_converged_i16(mslot, 4u, static_cast<uint16_t>(uidx), 1066u + uidx);
+        }
+      }
+    }
+  }
+
+  // Decode S_far FIRST so any converged q % 3 == 0 frame can be subtracted from S_0 on 50/50 straddles
+  for (uint32_t q = 0u; q < kNumFarQuads; ++q) {
+    uint32_t q_cands[4] = {0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu};
+    uint32_t n_qc = 0u;
+    auto push_qc = [&](uint32_t qv) noexcept {
+      if ((qv % 3u) != 0u) return;
+      for (uint32_t i = 0u; i < n_qc; ++i) if (q_cands[i] == qv) return;
+      if (n_qc < 4u) q_cands[n_qc++] = qv;
+    };
+    for (uint32_t ti = 0u; ti < 16u; ++ti) {
+      const uint32_t tidx = static_cast<uint32_t>(kLatticeTables.far_quad_ty[q][ti]) * kTilesX +
+                            kLatticeTables.far_quad_tx[q][ti];
+      if (!tr.tile_vis[tidx]) continue;
+      push_qc(tr.tile_qmain[tidx]);
+      if (tr.tile_walt[tidx] > 0.16f) push_qc(tr.tile_qalt[tidx]);
+    }
+    for (uint32_t qci = 0u; qci < n_qc; ++qci) {
+      const uint32_t q_tar = q_cands[qci];
+      UnitSlotI16 &fslot = get_ring_slot_i16(ps.far_ring, q, q_tar);
+      if (fslot.decoded) continue;
+
+      bool any_added = false;
+      for (uint32_t ti = 0u; ti < 16u; ++ti) {
+        const uint32_t tidx = static_cast<uint32_t>(kLatticeTables.far_quad_ty[q][ti]) * kTilesX +
+                              kLatticeTables.far_quad_tx[q][ti];
+        if (!tr.tile_vis[tidx]) continue;
+        const bool is_main = (tr.tile_qmain[tidx] == q_tar);
+        const bool is_alt  = (tr.tile_qalt[tidx] == q_tar && tr.tile_walt[tidx] > 0.16f);
+        if (!is_main && !is_alt) continue;
+        any_added = true;
+
+        const float wm = is_main ? tr.tile_wmain[tidx] : tr.tile_walt[tidx];
+        const float wa = is_main ? tr.tile_walt[tidx]  : tr.tile_wmain[tidx];
+        const float wp = is_main ? tr.tile_wprev[tidx] : 0.0f;
+        const int8_t *q4 = ps.tile_q4_q5 + static_cast<size_t>(tidx) * 224u;
+        const float hdc0 = static_cast<float>(ps.tile_half_dc_q8[tidx * 2u + 0u]) * (1.0f / 256.0f);
+        const float hdc1 = static_cast<float>(ps.tile_half_dc_q8[tidx * 2u + 1u]) * (1.0f / 256.0f);
+        const float w_llr = wiener_llr_weight_exact(kAmpS0, wm, (wa + wp) * 0.5f, tr.tile_nstd[tidx] * 0.35f);
+        for (uint32_t g = 0u; g < 14u; ++g) {
+          int32_t sum16 = 0;
+          for (uint32_t s = 0u; s < 16u; ++s) sum16 += static_cast<int32_t>(q4[g * 16u + s]);
+          const float y_far = static_cast<float>(sum16) * (1.0f / (16.0f * 32.0f)) - ((g < 7u) ? hdc0 : hdc1);
+          accum_llr_i16(fslot.llr[ti * 14u + g], w_llr, y_far);
+        }
+      }
+      if (any_added) {
+        if (fslot.obs_count < 250u) fslot.obs_count++;
+        uint32_t filled = 0u;
+        for (uint32_t b = 0u; b < 224u; ++b) if (fslot.llr[b] != 0) ++filled;
+        if (filled >= 168u) {
+          (void)stage_converged_i16(fslot, 3u, static_cast<uint16_t>(q), q);
+        }
+      }
+    }
+  }
+
+  for (uint32_t hv = 0u; hv < kHubsY; ++hv) {
+    for (uint32_t hu = 0u; hu < kHubsX; ++hu) {
+      const uint32_t hidx = hv * kHubsX + hu;
+      const uint32_t t00 = (hv * 2u + 0u) * kTilesX + (hu * 2u + 0u);
+      const uint32_t t10 = t00 + 1u;
+      const uint32_t t01 = t00 + kTilesX;
+      const uint32_t t11 = t01 + 1u;
+      const uint32_t t_arr[4] = {t00, t10, t01, t11};
+      if (!tr.tile_vis[t00] || !tr.tile_vis[t10] || !tr.tile_vis[t01] || !tr.tile_vis[t11]) continue;
+
+      uint32_t q_cands[4] = {0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu};
+      uint32_t n_qc = 0u;
+      auto push_s0_qc = [&](uint32_t qv) noexcept {
+        if ((qv % 3u) == 0u) return;
+        for (uint32_t i = 0u; i < n_qc; ++i) if (q_cands[i] == qv) return;
+        if (n_qc < 4u) q_cands[n_qc++] = qv;
+      };
+      push_s0_qc(tr.tile_qmain[t00]);
+      push_s0_qc(tr.tile_qmain[t11]);
+      if (tr.tile_walt[t00] > 0.16f) push_s0_qc(tr.tile_qalt[t00]);
+      if (tr.tile_walt[t11] > 0.16f) push_s0_qc(tr.tile_qalt[t11]);
+
+      for (uint32_t qci = 0u; qci < n_qc; ++qci) {
+        const uint32_t qm = q_cands[qci];
+        UnitSlotI16 &slot_m = get_ring_slot_i16(ps.s0_ring, hidx, qm);
+        if (slot_m.decoded) continue;
+
+        bool used_sic = false;
+        for (uint32_t q_ord = 0u; q_ord < 4u; ++q_ord) {
+          const uint32_t tidx = t_arr[q_ord];
+          const bool is_main = (tr.tile_qmain[tidx] == qm);
+          const bool is_alt  = (tr.tile_qalt[tidx] == qm && tr.tile_walt[tidx] > 0.12f);
+          if (!is_main && !is_alt) continue;
+
+          const int8_t *q4 = ps.tile_q4_q5 + static_cast<size_t>(tidx) * 224u;
+          const float hdc0 = static_cast<float>(ps.tile_half_dc_q8[tidx * 2u + 0u]) * (1.0f / 256.0f);
+          const float hdc1 = static_cast<float>(ps.tile_half_dc_q8[tidx * 2u + 1u]) * (1.0f / 256.0f);
+          const float wm = is_main ? tr.tile_wmain[tidx] : tr.tile_walt[tidx];
+          const float wa = is_main ? tr.tile_walt[tidx]  : tr.tile_wmain[tidx];
+          const uint32_t q_other = is_main ? tr.tile_qalt[tidx] : tr.tile_qmain[tidx];
+          const float wp = is_main ? tr.tile_wprev[tidx] : 0.0f;
+          const uint32_t q_prev = (qm + 4095u) & 4095u;
+
+          const int fq = kLatticeTables.tile_far_q[tidx];
+          const uint32_t fti = kLatticeTables.tile_far_ti[tidx];
+
+          const UnitSlotI16 *alt_s0  = (wa > 0.02f && q_other != qm && (q_other % 3u) != 0u)
+              ? find_decoded_slot_i16(ps.s0_ring, hidx, q_other) : nullptr;
+          const UnitSlotI16 *alt_far = (wa > 0.02f && q_other != qm && (q_other % 3u) == 0u && fq >= 0)
+              ? find_decoded_slot_i16(ps.far_ring, static_cast<uint32_t>(fq), q_other) : nullptr;
+          const bool alt_far_gap = (wa > 0.02f && q_other != qm && (q_other % 3u) == 0u && fq < 0);
+          const bool have_alt_sic = (alt_s0 != nullptr) || (alt_far != nullptr) || alt_far_gap;
+
+          const UnitSlotI16 *prev_s0  = (wp > 0.02f && (q_prev % 3u) != 0u)
+              ? find_decoded_slot_i16(ps.s0_ring, hidx, q_prev) : nullptr;
+          const UnitSlotI16 *prev_far = (wp > 0.02f && (q_prev % 3u) == 0u && fq >= 0)
+              ? find_decoded_slot_i16(ps.far_ring, static_cast<uint32_t>(fq), q_prev) : nullptr;
+          const bool prev_far_gap = (wp > 0.02f && (q_prev % 3u) == 0u && fq < 0);
+          const bool have_prev_sic = (prev_s0 != nullptr) || (prev_far != nullptr) || prev_far_gap;
+
+          if (have_alt_sic || have_prev_sic) used_sic = true;
+
+          const float rem_i = (have_alt_sic ? 0.0f : wa) + (have_prev_sic ? 0.0f : wp);
+          const float w_llr = wiener_llr_weight_exact(kAmpS0, wm, rem_i, tr.tile_nstd[tidx] * 0.5f);
+
+          for (uint32_t c = 0u; c < 56u; ++c) {
+            const int32_t sum4 = static_cast<int32_t>(q4[c * 4u + 0u]) + static_cast<int32_t>(q4[c * 4u + 1u]) +
+                                 static_cast<int32_t>(q4[c * 4u + 2u]) + static_cast<int32_t>(q4[c * 4u + 3u]);
+            float y_dc = static_cast<float>(sum4) * (0.25f / 32.0f) - ((c < 28u) ? hdc0 : hdc1);
+            const uint32_t bit_i = q_ord * 56u + c;
+            if (alt_s0)        y_dc -= wa * kAmpS0 * packed_tx_sign(alt_s0->tx_bits, bit_i);
+            else if (alt_far)  y_dc -= wa * kAmpS0 * packed_tx_sign(alt_far->tx_bits, fti * 14u + (c >> 2u));
+            else if (alt_far_gap) y_dc -= wa * kAmpS0;
+
+            if (prev_s0)       y_dc -= wp * kAmpS0 * packed_tx_sign(prev_s0->tx_bits, bit_i);
+            else if (prev_far) y_dc -= wp * kAmpS0 * packed_tx_sign(prev_far->tx_bits, fti * 14u + (c >> 2u));
+            else if (prev_far_gap) y_dc -= wp * kAmpS0;
+
+            accum_llr_i16(slot_m.llr[bit_i], w_llr, y_dc);
+          }
+        }
+        if (slot_m.obs_count < 250u) slot_m.obs_count++;
+        const bool newly_dec = stage_converged_i16(slot_m, 0u, static_cast<uint16_t>(hidx), hidx);
+        if (newly_dec && used_sic) ++sic_cancels;
+
+        if (newly_dec || slot_m.decoded) {
+          const uint32_t qm_now = slot_m.fseq;
+          const uint32_t qa = tr.tile_qalt[t00];
+          if (tr.tile_walt[t00] > 0.16f && qa != qm_now && ((qa % 3u) != 0u)) {
+            UnitSlotI16 &slot_a = get_ring_slot_i16(ps.s0_ring, hidx, qa);
+            if (!slot_a.decoded) {
+              for (uint32_t q_ord = 0u; q_ord < 4u; ++q_ord) {
+                const uint32_t tidx = t_arr[q_ord];
+                if (tr.tile_qmain[tidx] != qm_now || tr.tile_qalt[tidx] != qa) continue;
+                const int8_t *q4 = ps.tile_q4_q5 + static_cast<size_t>(tidx) * 224u;
+                const float hdc0 = static_cast<float>(ps.tile_half_dc_q8[tidx * 2u + 0u]) * (1.0f / 256.0f);
+                const float hdc1 = static_cast<float>(ps.tile_half_dc_q8[tidx * 2u + 1u]) * (1.0f / 256.0f);
+                const float w_llr = wiener_llr_weight_exact(kAmpS0, tr.tile_walt[tidx], tr.tile_wprev[tidx], tr.tile_nstd[tidx] * 0.55f);
+                for (uint32_t c = 0u; c < 56u; ++c) {
+                  const uint32_t bit_i = q_ord * 56u + c;
+                  const int32_t sum4 = static_cast<int32_t>(q4[c * 4u + 0u]) + static_cast<int32_t>(q4[c * 4u + 1u]) +
+                                       static_cast<int32_t>(q4[c * 4u + 2u]) + static_cast<int32_t>(q4[c * 4u + 3u]);
+                  const float y_dc = static_cast<float>(sum4) * (0.25f / 32.0f) - ((c < 28u) ? hdc0 : hdc1) -
+                                     tr.tile_wmain[tidx] * kAmpS0 * packed_tx_sign(slot_m.tx_bits, bit_i);
+                  accum_llr_i16(slot_a.llr[bit_i], w_llr, y_dc);
+                }
+              }
+              if (slot_a.obs_count < 250u) slot_a.obs_count++;
+              if (stage_converged_i16(slot_a, 0u, static_cast<uint16_t>(hidx), hidx)) ++sic_cancels;
+            }
+          }
+          if (newly_dec && ps.prev_tile_valid[t00] && ps.prev_tile_qalt[t00] == qm_now) {
+            const uint32_t qp = ps.prev_tile_qmain[t00];
+            if (qp != qm_now && ((qp % 3u) != 0u)) {
+              UnitSlotI16 &slot_p = get_ring_slot_i16(ps.s0_ring, hidx, qp);
+              if (!slot_p.decoded) {
+                for (uint32_t q_ord = 0u; q_ord < 4u; ++q_ord) {
+                  const uint32_t tidx = t_arr[q_ord];
+                  if (!ps.prev_tile_valid[tidx] || ps.prev_tile_qmain[tidx] != qp || ps.prev_tile_qalt[tidx] != qm_now) continue;
+                  const int8_t *pq4 = ps.prev_tile_q4_q5 + static_cast<size_t>(tidx) * 224u;
+                  const float phdc0 = static_cast<float>(ps.prev_tile_half_dc_q8[tidx * 2u + 0u]) * (1.0f / 256.0f);
+                  const float phdc1 = static_cast<float>(ps.prev_tile_half_dc_q8[tidx * 2u + 1u]) * (1.0f / 256.0f);
+                  const float pwm = static_cast<float>(ps.prev_tile_wmain_q8[tidx]) * (1.0f / 255.0f);
+                  const float pwa = static_cast<float>(ps.prev_tile_walt_q8[tidx])  * (1.0f / 255.0f);
+                  const float w_llr = wiener_llr_weight_exact(kAmpS0, pwm, 0.0f, tr.tile_nstd[tidx] * 0.55f);
+                  for (uint32_t c = 0u; c < 56u; ++c) {
+                    const uint32_t bit_i = q_ord * 56u + c;
+                    const int32_t sum4 = static_cast<int32_t>(pq4[c * 4u + 0u]) + static_cast<int32_t>(pq4[c * 4u + 1u]) +
+                                         static_cast<int32_t>(pq4[c * 4u + 2u]) + static_cast<int32_t>(pq4[c * 4u + 3u]);
+                    const float y_dc = static_cast<float>(sum4) * (0.25f / 32.0f) - ((c < 28u) ? phdc0 : phdc1) -
+                                       pwa * kAmpS0 * packed_tx_sign(slot_m.tx_bits, bit_i);
+                    accum_llr_i16(slot_p.llr[bit_i], w_llr, y_dc);
+                  }
+                }
+                if (slot_p.obs_count < 250u) slot_p.obs_count++;
+                if (stage_converged_i16(slot_p, 0u, static_cast<uint16_t>(hidx), hidx)) ++sic_cancels;
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  const bool fine_rx = !receiver->fountain_initialized || (receiver->block_bytes == 8u);
+  if (est_tile_loc >= 21.0f) {
+    auto process_s1_domino = [&](uint32_t q_target, uint32_t uidx, uint32_t t0, uint32_t t1) noexcept {
+      if (!tr.tile_vis[t0] || !tr.tile_vis[t1]) return;
+      UnitSlotI16 &slot = get_ring_slot_i16(ps.s1_ring, uidx, q_target);
+      if (slot.decoded) return;
+
+      const uint32_t ts[2] = {t0, t1};
+      bool any_added = false;
+      for (uint32_t half = 0u; half < 2u; ++half) {
+        const uint32_t tidx = ts[half];
+        const bool is_main = (tr.tile_qmain[tidx] == q_target);
+        const bool is_alt  = (tr.tile_qalt[tidx] == q_target && tr.tile_walt[tidx] > 0.18f);
+        if (!is_main && !is_alt) continue;
+
+        const int8_t *q4 = ps.tile_q4_q5 + static_cast<size_t>(tidx) * 224u;
+        const float w_self   = is_main ? tr.tile_wmain[tidx] : tr.tile_walt[tidx];
+        const float w_interf = is_main ? tr.tile_walt[tidx]  : tr.tile_wmain[tidx];
+        const float wp       = is_main ? tr.tile_wprev[tidx] : 0.0f;
+        const float w_llr    = wiener_llr_weight_exact(1.41421356f * kAmpS1, w_self, w_interf + wp, tr.tile_nstd[tidx]);
+
+        for (uint32_t c = 0u; c < 56u; ++c) {
+          const float d_b1 = 0.70710678f * (q5_i8_to_float(q4[c * 4u + 0u]) - q5_i8_to_float(q4[c * 4u + 3u]));
+          const float d_b2 = 0.70710678f * (q5_i8_to_float(q4[c * 4u + 1u]) - q5_i8_to_float(q4[c * 4u + 2u]));
+          accum_llr_i16(slot.llr[half * 112u + c * 2u + 0u], w_llr, d_b1);
+          accum_llr_i16(slot.llr[half * 112u + c * 2u + 1u], w_llr, d_b2);
+        }
+        any_added = true;
+      }
+      if (any_added) {
+        if (slot.obs_count < 250u) slot.obs_count++;
+        const uint32_t exp_slot = (fine_rx || uidx >= 128u) ? (91u + uidx) : uidx;
+        (void)stage_converged_i16(slot, 1u, static_cast<uint16_t>(uidx), exp_slot);
+      }
+    };
+
+    for (uint32_t pass = 0u; pass < 2u; ++pass) {
+      for (uint32_t ty = 0u; ty < kTilesY; ++ty) {
+        for (uint32_t d = 0u; d < 13u; ++d) {
+          const uint32_t t0 = ty * kTilesX + d * 2u;
+          const uint32_t t1 = t0 + 1u;
+          if (!tr.tile_vis[t0] || !tr.tile_vis[t1]) continue;
+          const uint32_t qt = (pass == 0u) ? tr.tile_qmain[t0] : tr.tile_qalt[t0];
+          if (pass == 1u && (tr.tile_walt[t0] <= 0.18f || qt == tr.tile_qmain[t0])) continue;
+          if ((qt & 1u) == 0u || !fine_rx) process_s1_domino(qt, ty * 13u + d, t0, t1);
+        }
+      }
+      if (fine_rx) {
+        uint32_t uidx = 0u;
+        for (uint32_t d = 0u; d < 7u; ++d) {
+          for (uint32_t tcol = 0u; tcol < kTilesX; ++tcol, ++uidx) {
+            const uint32_t t0 = (d * 2u) * kTilesX + tcol;
+            const uint32_t t1 = t0 + kTilesX;
+            if (!tr.tile_vis[t0] || !tr.tile_vis[t1]) continue;
+            const uint32_t qt = (pass == 0u) ? tr.tile_qmain[t0] : tr.tile_qalt[t0];
+            if (pass == 1u && (tr.tile_walt[t0] <= 0.18f || qt == tr.tile_qmain[t0])) continue;
+            if ((qt & 1u) == 1u) process_s1_domino(qt, uidx, t0, t1);
+          }
+        }
+        for (uint32_t d = 0u; d < 13u; ++d, ++uidx) {
+          const uint32_t t0 = 14u * kTilesX + d * 2u;
+          const uint32_t t1 = t0 + 1u;
+          if (!tr.tile_vis[t0] || !tr.tile_vis[t1]) continue;
+          const uint32_t qt = (pass == 0u) ? tr.tile_qmain[t0] : tr.tile_qalt[t0];
+          if (pass == 1u && (tr.tile_walt[t0] <= 0.18f || qt == tr.tile_qmain[t0])) continue;
+          if ((qt & 1u) == 1u) process_s1_domino(qt, uidx, t0, t1);
+        }
+      }
+    }
+  }
+
+  if (sample_s2) {
+    for (uint32_t tidx = 0u; tidx < kNumTiles; ++tidx) {
+      if (!tr.tile_vis[tidx]) continue;
+      const int8_t *m_src = p2.tile_m16_q7 + static_cast<size_t>(tidx) * 672u;
+      const uint32_t qm = tr.tile_qmain[tidx];
+      const uint32_t qa = tr.tile_qalt[tidx];
+      const float wm = tr.tile_wmain[tidx];
+      const float wa = tr.tile_walt[tidx];
+      const float wp = tr.tile_wprev[tidx];
+
+      // Sub-0 (uidx = tidx * 2 + 0): Even fseq modulates W_01 (m_src[0]), Odd fseq modulates W_10 (m_src[1]) — 0% cross-talk!
+      {
+        const uint32_t uidx0 = tidx * 2u + 0u;
+        const uint32_t exp_slot0 = (fine_rx || uidx0 >= 768u) ? (286u + uidx0) : (128u + uidx0);
+        auto decode_sub0_phase = [&](uint32_t qt, float w_self, uint32_t q_other, float w_other, float w_ghost) noexcept {
+          UnitSlotI8 &slot = get_s2_ring_slot(ps.s2_ring, uidx0, qt);
+          if (slot.decoded) return;
+          const uint32_t par = qt & 1u;
+          const float same_par_interf = (((q_other & 1u) == par) ? w_other : 0.0f);
+          const float w_llr = wiener_llr_weight_exact(kAmpS2, w_self, same_par_interf, tr.tile_nstd[tidx] * 1.15f);
+          for (uint32_t q_i = 0u; q_i < 224u; ++q_i) {
+            const float obs = q7_i8_to_float(m_src[q_i * 3u + par]);
+            accum_llr_s2_i8(slot.llr[q_i], w_llr, obs);
+          }
+          if (slot.obs_count < 250u) slot.obs_count++;
+          if (stage_converged_s2(slot, static_cast<uint16_t>(uidx0), exp_slot0) && w_ghost > 0.12f) {
+            ++sic_cancels;
+          }
+        };
+        decode_sub0_phase(qm, wm, qa, wa, wp);
+        if (wa > 0.16f && qa != qm) {
+          decode_sub0_phase(qa, wa, qm, wm, 0.0f);
+        }
+      }
+
+      // Sub-1 (uidx = tidx * 2 + 1): Modulates W_11 (m_src[2]) with Forward & Ghost SIC!
+      {
+        const uint32_t uidx1 = tidx * 2u + 1u;
+        const uint32_t exp_slot1 = (fine_rx || uidx1 >= 768u) ? (286u + uidx1) : (128u + uidx1);
+        UnitSlotI8 &slot_m = get_s2_ring_slot(ps.s2_ring, uidx1, qm);
+        if (!slot_m.decoded) {
+          const UnitSlotI8 *alt_dec  = (wa > 0.02f && qa != qm) ? find_decoded_s2_slot(ps.s2_ring, uidx1, qa) : nullptr;
+          const UnitSlotI8 *prev_dec = (wp > 0.02f) ? find_decoded_s2_slot(ps.s2_ring, uidx1, (qm + 4095u) & 4095u) : nullptr;
+          const float rem_i = (alt_dec ? 0.0f : wa) + (prev_dec ? 0.0f : wp);
+          const float w_llr = wiener_llr_weight_exact(kAmpS2, wm, rem_i, tr.tile_nstd[tidx] * 1.15f);
+
+          for (uint32_t q_i = 0u; q_i < 224u; ++q_i) {
+            float obs = q7_i8_to_float(m_src[q_i * 3u + 2u]);
+            if (alt_dec)  obs -= wa * kAmpS2 * packed_tx_sign(alt_dec->tx_bits, q_i);
+            if (prev_dec) obs -= wp * kAmpS2 * packed_tx_sign(prev_dec->tx_bits, q_i);
+            accum_llr_s2_i8(slot_m.llr[q_i], w_llr, obs);
+          }
+          if (slot_m.obs_count < 250u) slot_m.obs_count++;
+          const bool dec_ok = stage_converged_s2(slot_m, static_cast<uint16_t>(uidx1), exp_slot1);
+          if (dec_ok && (alt_dec != nullptr || prev_dec != nullptr)) ++sic_cancels;
+
+          if ((dec_ok || slot_m.decoded) && wa > 0.20f && qa != slot_m.fseq) {
+            UnitSlotI8 &slot_a = get_s2_ring_slot(ps.s2_ring, uidx1, qa);
+            if (!slot_a.decoded) {
+              const float w_llr_a = wiener_llr_weight_exact(kAmpS2, wa, wp, tr.tile_nstd[tidx] * 1.2f);
+              for (uint32_t q_i = 0u; q_i < 224u; ++q_i) {
+                const float obs = q7_i8_to_float(m_src[q_i * 3u + 2u]) -
+                                  wm * kAmpS2 * packed_tx_sign(slot_m.tx_bits, q_i);
+                accum_llr_s2_i8(slot_a.llr[q_i], w_llr_a, obs);
+              }
+              if (slot_a.obs_count < 250u) slot_a.obs_count++;
+              if (stage_converged_s2(slot_a, static_cast<uint16_t>(uidx1), exp_slot1)) ++sic_cancels;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  std::memcpy(ps.prev_tile_q4_q5, ps.tile_q4_q5, sizeof(ps.tile_q4_q5));
+  std::memcpy(ps.prev_tile_half_dc_q8, ps.tile_half_dc_q8, sizeof(ps.tile_half_dc_q8));
+  for (uint32_t t = 0u; t < kNumTiles; ++t) {
+    ps.prev_tile_valid[t]    = tr.tile_vis[t];
+    ps.prev_tile_qmain[t]    = tr.tile_qmain[t];
+    ps.prev_tile_qalt[t]     = tr.tile_qalt[t];
+    ps.prev_tile_wmain_q8[t] = static_cast<uint8_t>(std::clamp(fast_round_i32(tr.tile_wmain[t] * 255.0f), 0, 255));
+    ps.prev_tile_walt_q8[t]  = static_cast<uint8_t>(std::clamp(fast_round_i32(tr.tile_walt[t]  * 255.0f), 0, 255));
+  }
+
+  auto mark_ring_slot_decoded = [&](uint16_t rk, uint16_t uidx, uint32_t qf, const uint8_t msg15[15]) noexcept {
+    if (rk == 2u) {
+      UnitSlotI8 &sl = get_s2_ring_slot(ps.s2_ring, uidx, qf);
+      if (!sl.decoded) {
+        sl.decoded = 1u;
+        tpc16_encode_packed_bits28(msg15, sl.tx_bits);
+        if (sl.obs_count >= 2u) ++mrc_combines;
+      }
+    } else if (rk == 4u) {
+      UnitSlotI16 &sl = get_sm1_ring_slot_i16(ps.sm1_ring, uidx, qf);
+      if (!sl.decoded) {
+        sl.decoded = 1u;
+        tpc16_encode_packed_bits28(msg15, sl.tx_bits);
+        if (sl.obs_count >= 2u) ++mrc_combines;
+      }
+    } else {
+      UnitSlotI16 *ring = (rk == 0u) ? ps.s0_ring
+          : ((rk == 1u) ? ps.s1_ring : ps.far_ring);
+      UnitSlotI16 &sl = get_ring_slot_i16(ring, uidx, qf);
+      if (!sl.decoded) {
+        sl.decoded = 1u;
+        tpc16_encode_packed_bits28(msg15, sl.tx_bits);
+        if (sl.obs_count >= 2u) ++mrc_combines;
+      }
+    }
+  };
+
+  auto push_tpc_data_slice = [&](uint32_t tpc_id, const uint8_t pay8[8]) noexcept {
+    if (receiver->transfer_complete || receiver->corrupt_payload) return;
+    if (!receiver->fountain_initialized) {
+      if (ps.num_early < kMaxEarlyPkts) {
+        ps.early_tpc_id[ps.num_early] = tpc_id;
+        std::memcpy(ps.early_data[ps.num_early], pay8, 8u);
+        ps.num_early++;
+      }
+      return;
+    }
+    const uint32_t bsz = receiver->block_bytes;
+    if (bsz == 8u) {
+      (void)push_verified_fountain_packets(receiver, tpc_id, 1u, pay8);
+      return;
+    }
+    if (large_stage == nullptr) return;
+    const uint32_t slices_m = bsz >> 3u;
+    uint32_t shift_m = 0u;
+    while ((1u << shift_m) < slices_m) ++shift_m;
+    const uint32_t wh_pid = tpc_id >> shift_m;
+    const uint32_t sl_idx = tpc_id & (slices_m - 1u);
+
+    LargeBlockStage &st = large_stage[wh_pid & (kLargeStageSlots - 1u)];
+    if (st.wh_pkt_id != wh_pid || (st.lo_mask == 0ULL && st.hi_mask == 0ULL)) {
+      st.wh_pkt_id = wh_pid;
+      st.lo_mask = 0ULL;
+      st.hi_mask = 0ULL;
+    }
+    std::memcpy(st.data + sl_idx * 8u, pay8, 8u);
+    if (sl_idx < 64u) st.lo_mask |= (uint64_t{1} << sl_idx);
+    else              st.hi_mask |= (uint64_t{1} << (sl_idx - 64u));
+
+    const uint64_t want_lo = (slices_m >= 64u) ? ~uint64_t{0} : ((uint64_t{1} << slices_m) - 1ULL);
+    const uint64_t want_hi = (slices_m <= 64u) ? 0ULL
+        : ((slices_m >= 128u) ? ~uint64_t{0} : ((uint64_t{1} << (slices_m - 64u)) - 1ULL));
+    if (st.lo_mask == want_lo && st.hi_mask == want_hi) {
+      st.lo_mask = 0ULL;
+      st.hi_mask = 0ULL;
+      (void)push_verified_fountain_packets(receiver, wh_pid, 1u, st.data);
+    }
+  };
+
+  int epoch_shift_q = 0;
+  for (uint32_t ci = 0u; ci < p2.num_conv; ++ci) {
+    ConvergedUnit &cu = p2.conv[ci];
+    uint32_t q_eff = static_cast<uint32_t>((static_cast<int>(cu.q_fseq) + epoch_shift_q) & 4095);
+    uint32_t pid = 0u;
+    uint8_t pay8[8];
+
+    bool is_man = unpack_and_verify_msg15(
+        cu.raw_msg15, kDefaultSessionSeed, unit_salt_for(q_eff, cu.ring_kind, cu.unit_idx), pid, pay8) &&
+        ((pid & kManifestBit) != 0u) && ((pid & 0x7FFFu) == (cu.slot_idx & 0x7FFFu));
+
+    if (!is_man && !ps.epoch_confirmed && ep_search_budget > 0u) {
+      --ep_search_budget;
+      const uint32_t r_low = q_eff & 7u;
+      for (uint32_t ep_try = 0u; ep_try < 512u; ++ep_try) {
+        const uint32_t q_try = (ep_try << 3u) | r_low;
+        uint32_t pid_try = 0u;
+        uint8_t pay_try[8];
+        if (unpack_and_verify_msg15(
+                cu.raw_msg15, kDefaultSessionSeed,
+                unit_salt_for(q_try, cu.ring_kind, cu.unit_idx), pid_try, pay_try) &&
+            ((pid_try & kManifestBit) != 0u) &&
+            ((pid_try & 0x7FFFu) == (cu.slot_idx & 0x7FFFu))) {
+          epoch_shift_q = static_cast<int>(q_try) - static_cast<int>(cu.q_fseq);
+          q_eff = q_try;
+          pid = pid_try;
+          std::memcpy(pay8, pay_try, 8u);
+          is_man = true;
+          break;
+        }
+      }
+    }
+
+    if (!is_man) continue;
+
+    const uint32_t tx_epoch8 = (pid >> 15u) & 0xFFu;
+    if (receiver->has_latched_epoch && ((tx_epoch8 ^ receiver->latched_epoch) & 0xFFu) != 0u) {
+      continue;
+    }
+
+    const uint32_t raw_fb = (static_cast<uint32_t>(pay8[0]) |
+                             (static_cast<uint32_t>(pay8[1]) << 8u) |
+                             (static_cast<uint32_t>(pay8[2]) << 16u) |
+                             (static_cast<uint32_t>(pay8[3] & 0x3Fu) << 24u));
+    const uint32_t tx_seed = static_cast<uint32_t>(pay8[4]) |
+                             (static_cast<uint32_t>(pay8[5]) << 8u) |
+                             (static_cast<uint32_t>(pay8[6]) << 16u) |
+                             (static_cast<uint32_t>(pay8[7]) << 24u);
+    if (raw_fb < AIRGAP_MANIFEST_WIRE_BYTES ||
+        raw_fb > AIRGAP_MANIFEST_WIRE_BYTES + receiver->cfg.max_transfer_bytes) {
+      continue;
+    }
+
+    const uint32_t blk_sz = continuous_fountain_block_bytes(raw_fb);
+    if (!ensure_receiver_fountain(
+            receiver, AIRGAP_PRESET_CONTINUOUS, /*adaptive_subblocks=*/false,
+            blk_sz, raw_fb, tx_seed)) {
+      continue;
+    }
+    if (!receiver->has_latched_epoch) {
+      receiver->has_latched_epoch = true;
+      receiver->latched_epoch = tx_epoch8;
+    }
+    ps.epoch_confirmed = true;
+    ps.last_fseq = q_eff;
+    mark_ring_slot_decoded(cu.ring_kind, cu.unit_idx, q_eff, cu.raw_msg15);
+    const uint32_t sh_diag = (cu.ring_kind == 4u) ? 0u : ((cu.ring_kind == 3u) ? 1u : (cu.ring_kind + 2u));
+    dec_per_shell[sh_diag]++;
+    cu.ring_kind = 0xFFFFu;
+
+    if (ps.num_early > 0u) {
+      const uint32_t ne = ps.num_early;
+      ps.num_early = 0u;
+      for (uint32_t ei = 0u; ei < ne; ++ei) {
+        push_tpc_data_slice(ps.early_tpc_id[ei], ps.early_data[ei]);
+      }
+    }
+  }
+
+  const uint32_t cand_ep8 = receiver->has_latched_epoch
+      ? (receiver->latched_epoch & 0xFFu)
+      : (receiver->cfg.session_epoch & 0xFFu);
+  const uint32_t data_key = kDefaultSessionSeed ^ (cand_ep8 * 0x9E3779B1u);
+
+  for (uint32_t ci = 0u; ci < p2.num_conv; ++ci) {
+    ConvergedUnit &cu = p2.conv[ci];
+    if (cu.ring_kind == 0xFFFFu) continue;
+    uint32_t q_eff = static_cast<uint32_t>((static_cast<int>(cu.q_fseq) + epoch_shift_q) & 4095);
+    uint32_t pid = 0u;
+    uint8_t pay8[8];
+
+    bool ok = unpack_and_verify_msg15(
+        cu.raw_msg15, data_key, unit_salt_for(q_eff, cu.ring_kind, cu.unit_idx), pid, pay8) &&
+        ((pid & kManifestBit) == 0u) && (pid < kMaxDataPktId);
+
+    if (!ok && !ps.epoch_confirmed && ep_search_budget > 0u) {
+      --ep_search_budget;
+      const uint32_t r_low = q_eff & 7u;
+      for (uint32_t ep_try = 0u; ep_try < 512u; ++ep_try) {
+        const uint32_t q_try = (ep_try << 3u) | r_low;
+        uint32_t pid_try = 0u;
+        uint8_t pay_try[8];
+        if (unpack_and_verify_msg15(
+                cu.raw_msg15, data_key,
+                unit_salt_for(q_try, cu.ring_kind, cu.unit_idx), pid_try, pay_try) &&
+            ((pid_try & kManifestBit) == 0u) && (pid_try < kMaxDataPktId) &&
+            ((pid_try % kFrameSlotStride) == cu.slot_idx)) {
+          epoch_shift_q = static_cast<int>(q_try) - static_cast<int>(cu.q_fseq);
+          q_eff = q_try;
+          pid = pid_try;
+          std::memcpy(pay8, pay_try, 8u);
+          ok = true;
+          break;
+        }
+      }
+    }
+
+    if (!ok) {
+      ++crc_rej;
+      continue;
+    }
+
+    ps.epoch_confirmed = true;
+    ps.last_fseq = q_eff;
+    mark_ring_slot_decoded(cu.ring_kind, cu.unit_idx, q_eff, cu.raw_msg15);
+    const uint32_t sh_diag = (cu.ring_kind == 4u) ? 0u : ((cu.ring_kind == 3u) ? 1u : (cu.ring_kind + 2u));
+    dec_per_shell[sh_diag]++;
+    push_tpc_data_slice(pid, pay8);
+  }
+
+  const uint32_t total_dec_frame =
+      dec_per_shell[0] + dec_per_shell[1] + dec_per_shell[2] + dec_per_shell[3] + dec_per_shell[4];
+  if (total_dec_frame > 0u) {
+    ps.consec_zero_dec = 0u;
+  } else if (crc_rej > 0u) {
+    if (++ps.consec_zero_dec >= 3u) {
+      ps.epoch_confirmed = false;
+      ps.has_last_fseq = false;
+    }
+  }
+
+#if !defined(__wasm__)
+  const auto t_end = std::chrono::steady_clock::now();
+  const uint32_t fec_us = static_cast<uint32_t>(
+      std::chrono::duration_cast<std::chrono::microseconds>(t_end - t_after_res).count());
+#endif
+
+  uint32_t region_mask = 0u;
+  float min_lb = 1.0f, max_lw = 0.0f;
+  int min_det_v = 99, max_det_v = -99;
+  bool has_mid_v = false;
+  uint32_t phase_mask = 0u;
+  uint32_t seen_even_q = ((dom_fseq & 1u) == 0u) ? dom_fseq : ((dom_fseq + 1u) & 4095u);
+  uint32_t seen_odd_q  = ((dom_fseq & 1u) == 1u) ? dom_fseq : ((dom_fseq + 1u) & 4095u);
+  for (uint32_t i = 0u; i < num_idx; ++i) {
+    const IndexedHub &ih = tr.idx_nodes[i];
+    if (!ih.glare_bad) {
+      min_lb = std::min(min_lb, ih.l_black);
+      max_lw = std::max(max_lw, ih.l_white);
+      if ((ih.q_main & 1u) == 0u) { phase_mask |= 0x1u; seen_even_q = ih.q_main; }
+      else                        { phase_mask |= 0x2u; seen_odd_q  = ih.q_main; }
+      if (ih.w_alt > 0.16f) {
+        if ((ih.q_alt & 1u) == 0u) { phase_mask |= 0x1u; seen_even_q = ih.q_alt; }
+        else                       { phase_mask |= 0x2u; seen_odd_q  = ih.q_alt; }
+      }
+    }
+    min_det_v = std::min<int>(min_det_v, ih.v);
+    max_det_v = std::max<int>(max_det_v, ih.v);
+    if (ih.v >= 2 && ih.v <= 4) has_mid_v = true;
+
+    if (ih.u <= 1 && ih.v <= 1) region_mask |= (1u << 0);
+    if (ih.u >= 11 && ih.v <= 1) region_mask |= (1u << 1);
+    if (ih.u >= 11 && ih.v >= 5) region_mask |= (1u << 2);
+    if (ih.u <= 1 && ih.v >= 5) region_mask |= (1u << 3);
+    if (ih.u >= 2 && ih.u <= 3 && ih.v >= 2 && ih.v <= 4) region_mask |= (1u << 4);
+    if (ih.u >= 9 && ih.u <= 10 && ih.v >= 2 && ih.v <= 4) region_mask |= (1u << 5);
+    if (ih.u >= 5 && ih.u <= 7 && ih.v <= 2) region_mask |= (1u << 6);
+    if (ih.u >= 5 && ih.u <= 7 && ih.v >= 4) region_mask |= (1u << 7);
+    if (ih.u >= 2 && ih.u <= 5 && ih.v == 3) region_mask |= (1u << 8);
+    if (ih.u >= 7 && ih.u <= 10 && ih.v == 3) region_mask |= (1u << 9);
+  }
+
+  const uint32_t mapped_grid = (est_tile_loc >= 44.0f) ? AIRGAP_GRID_DENSE_208X120
+      : ((est_tile_loc >= 28.0f) ? AIRGAP_GRID_MED_138X80
+      : ((est_tile_loc >= 18.0f) ? AIRGAP_GRID_WIDE_104X60 : AIRGAP_GRID_COARSE_69X40));
+
+  receiver->active_grid = mapped_grid;
+  receiver->recommended_grid = mapped_grid;
+  receiver->recommended_preset = AIRGAP_PRESET_BALANCED;
+  receiver->last_rx_locked = true;
+  receiver->last_cam_px_per_disp_px = static_cast<double>(est_tile_loc) / 64.0;
+  receiver->last_measured_px_per_cell = static_cast<double>(est_tile_loc);
+  receiver->ema_pilot_snr_db = receiver->has_snr_ema
+      ? (0.65 * receiver->ema_pilot_snr_db + 0.35 * collar_snr_db)
+      : collar_snr_db;
+  receiver->has_snr_ema = true;
+
+  float qx[4], qy_arr[4];
+  project_disp_mesh(ps.H, ps.hub_res_dx, ps.hub_res_dy, 0.0f,    0.0f,   qx[0], qy_arr[0]);
+  project_disp_mesh(ps.H, ps.hub_res_dx, ps.hub_res_dy, 1664.0f, 0.0f,   qx[1], qy_arr[1]);
+  project_disp_mesh(ps.H, ps.hub_res_dx, ps.hub_res_dy, 1664.0f, 960.0f, qx[2], qy_arr[2]);
+  project_disp_mesh(ps.H, ps.hub_res_dx, ps.hub_res_dy, 0.0f,    960.0f, qx[3], qy_arr[3]);
+
+  stats.anchors_detected = num_idx;
+  stats.saddles_tracked = vis_tiles;
+  stats.strips_decoded_this_frame = total_dec_frame;
+  stats.strips_mrc_combined_this_frame = mrc_combines;
+  stats.strips_dfgc_applied = sic_cancels;
+  stats.strips_vtc_rejected = crc_rej;
+  stats.unique_blocks_collected = receiver->unique_blocks;
+  stats.blocks_needed = receiver->total_blocks;
+  stats.transfer_complete = receiver->transfer_complete ? 1u : 0u;
+  stats.detected_preset = AIRGAP_PRESET_CONTINUOUS;
+  stats.detected_grid = mapped_grid;
+  stats.recommended_grid = mapped_grid;
+  stats.estimated_blend_alpha = static_cast<double>(mean_alpha);
+  stats.estimated_ghost_beta  = static_cast<double>(mean_beta);
+  stats.measured_px_per_cell  = static_cast<double>(est_tile_loc);
+  stats.mean_pilot_snr_db     = collar_snr_db;
+  stats.estimated_radial_k1   = 0.0;
+  for (int c = 0; c < 4; ++c) {
+    stats.corners_xy[c * 2 + 0] = static_cast<double>(qx[c]);
+    stats.corners_xy[c * 2 + 1] = static_cast<double>(qy_arr[c]);
+  }
+
+  airgap_receiver_diagnostics_t &dg = receiver->diag;
+  dg.corner_mask   = region_mask;
+  dg.lock_mode     = (num_idx >= 4u) ? AIRGAP_LOCK_MULTI_ANC : AIRGAP_LOCK_2_ANCHOR;
+  dg.reproj_rms_px = reproj_rms;
+  dg.tiles_total   = kNumTiles;
+  dg.tiles_visible = vis_tiles;
+  dg.tiles_cropped = crop_tiles;
+  dg.tiles_glared  = glared_tiles;
+  dg.hdr_band_mask = 0u;
+  dg.hdr_top_ok    = (min_det_v == 0) ? 1u : 0u;
+  dg.hdr_mid_ok    = has_mid_v ? 1u : 0u;
+  dg.hdr_bot_ok    = (max_det_v == 6) ? 1u : 0u;
+  dg.hdr_phases_valid = (mean_alpha > 0.16f) ? 0x3u : (phase_mask != 0u ? phase_mask : ((dom_fseq & 1u) ? 0x2u : 0x1u));
+  dg.hdr_phase0_fseq  = seen_even_q;
+  dg.hdr_phase1_fseq  = seen_odd_q;
+  dg.fseq_delta       = receiver->has_last_diag_fseq
+      ? static_cast<int32_t>(dom_fseq) - static_cast<int32_t>(receiver->last_diag_fseq)
+      : 0;
+  receiver->last_diag_fseq = dom_fseq;
+  receiver->has_last_diag_fseq = true;
+  dg.active_resample_grid = (est_tile_loc >= 42.5f) ? 64u : ((est_tile_loc >= 21.0f) ? 32u : 16u);
+  dg.stair_min_dn = static_cast<double>(kTpc16Tables.q12_to_gamma22[std::clamp(static_cast<int>(min_lb * 4096.0f), 0, 4096)]);
+  dg.stair_max_dn = static_cast<double>(kTpc16Tables.q12_to_gamma22[std::clamp(static_cast<int>(max_lw * 4096.0f), 0, 4096)]);
+  dg.glare_pct    = (vis_tiles + glared_tiles > 0u)
+      ? (100.0 * static_cast<double>(glared_tiles) / static_cast<double>(vis_tiles + glared_tiles))
+      : 0.0;
+  for (int b = 0; b < 4; ++b) dg.band_snr_db[b] = collar_snr_db;
+  for (int lv = 0; lv < 5; ++lv) {
+    dg.level_snr_db[lv]         = collar_snr_db;
+    dg.level_decoded_frame[lv]  = dec_per_shell[lv];
+    dg.level_decoded_total[lv] += dec_per_shell[lv];
+  }
+  dg.level_snr_db[5] = 0.0;
+  dg.level_decoded_frame[5] = 0u;
+  dg.level_rejected_total[0] += crc_rej;
+#if !defined(__wasm__)
+  dg.caracal_us      = grid_us;
+  dg.resample_dpw_us = res_us;
+  dg.fec_decode_us   = fec_us;
+#endif
+  dg.frames_locked++;
 
   if (out_stats != nullptr) *out_stats = stats;
   if (receiver->corrupt_payload) return AIRGAP_ERR_CORRUPT_PAYLOAD;

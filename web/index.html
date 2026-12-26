@@ -8,7 +8,7 @@
 </head>
 <body>
   <header>
-    <h1>purrfec-airgap <span class="subtitle">v2.2.0 Close-Up, Native-ROI &amp; 2D Rolling-Shutter Optical Bridge</span></h1>
+    <h1>purrfec-airgap <span class="subtitle">v3.0.0 Self-Synchronizing Any-Crop Optical Fountain Bridge</span></h1>
     <div>
       <span id="wasmBadge" class="badge">Loading Freestanding WASM…</span>
     </div>
@@ -28,7 +28,7 @@
         </label>
         <button id="demoFileBtn" type="button">Load Secret Photo</button>
         <select id="presetSelect" aria-label="Modulation preset">
-          <option value="4" selected>Continuous (60 Hz DPW-Tree · 16× Cliff-Free)</option>
+          <option value="4" selected>Continuous (91-Hub Any-Crop · 5-Shell Wavelet)</option>
           <option value="0">Safe (K=3 Mono + LDPC 1/2)</option>
           <option value="1">Balanced (K=2 YCoCg-R + TPC)</option>
           <option value="2">Turbo (K=2 YCoCg-R + Soft RS1B)</option>
@@ -97,11 +97,11 @@
       <div class="hud-grid">
         <div class="metric"><div class="k">Camera Stream</div><div id="rxCamHud" class="v">Idle</div></div>
         <div class="metric"><div class="k">Fountain Progress</div><div id="rxBlocks" class="v">0 / ? blocks</div></div>
-        <div class="metric"><div class="k">Anchors &amp; Saddles</div><div id="rxGeom" class="v">0 / 4 · 0 saddles</div></div>
-        <div class="metric"><div class="k">Auto-Grid &amp; Preset</div><div id="rxPresetK1" class="v">—</div></div>
-        <div class="metric"><div class="k">Scale &amp; Recommended</div><div id="rxScaleHud" class="v">—</div></div>
-        <div class="metric"><div class="k">Strips / MRC / DFGC</div><div id="rxStripsHud" class="v">0 / 0 / 0</div></div>
-        <div class="metric"><div class="k">Pilot SNR / Blend α</div><div id="rxChannelHud" class="v">—</div></div>
+        <div class="metric"><div class="k">Bullseyes &amp; Crop</div><div id="rxGeom" class="v">0 / 91 · 0% vis</div></div>
+        <div class="metric"><div class="k">Active Engine &amp; Mode</div><div id="rxPresetK1" class="v">—</div></div>
+        <div class="metric"><div class="k">Scale &amp; Visible Patch</div><div id="rxScaleHud" class="v">—</div></div>
+        <div class="metric"><div class="k">Blocks / MRC / SIC</div><div id="rxStripsHud" class="v">0 / 0 / 0</div></div>
+        <div class="metric"><div class="k">Collar SNR / Blend α</div><div id="rxChannelHud" class="v">—</div></div>
       </div>
 
       <div id="rxDownloadBox" class="download-box hidden">
@@ -111,31 +111,30 @@
 
       <details id="rxDiagDetails" class="diag-panel" open>
         <summary class="diag-summary">
-          <span>Live Field Diagnostics (10-Anchor Close-Up · 2D Rolling-Shutter · Octaves)</span>
+          <span>Live Field Diagnostics (91 Bullseyes · Any-Crop · 5 Wavelet Shells)</span>
           <button id="copyDiagBtn" type="button" class="diag-copy-btn">Copy Diagnostics</button>
         </summary>
         <div class="diag-rows">
-          <div class="diag-line"><span class="dk">Anchors &amp; Tiles</span><span id="diagAnchors" class="dv">Waiting for camera…</span></div>
-          <div class="diag-line"><span class="dk">Headers &amp; Timing</span><span id="diagHeaders" class="dv">—</span></div>
-          <div class="diag-line"><span class="dk">Exposure &amp; Row Bands</span><span id="diagBands" class="dv">—</span></div>
+          <div class="diag-line"><span class="dk">Bullseyes &amp; Crop</span><span id="diagAnchors" class="dv">Waiting for camera…</span></div>
+          <div class="diag-line"><span class="dk">Sync &amp; Frame Time</span><span id="diagHeaders" class="dv">—</span></div>
+          <div class="diag-line"><span class="dk">Radiance &amp; Glare</span><span id="diagBands" class="dv">—</span></div>
         </div>
         <div class="diag-table-wrap">
-          <table class="diag-table" aria-label="Per-octave DPW-Tree telemetry">
+          <table class="diag-table" aria-label="Per-shell wavelet telemetry">
             <thead>
               <tr>
-                <th>Octave</th>
-                <th>L0 (32px)</th>
-                <th>L1 (16px)</th>
-                <th>L2 (8px)</th>
-                <th>L3 (4px)</th>
-                <th>L4 (2px)</th>
-                <th>L5 (1px)</th>
+                <th>Shell</th>
+                <th>S-1 (32×64)</th>
+                <th>Sfar (16×16)</th>
+                <th>S0 (8×8)</th>
+                <th>S1 (4×4)</th>
+                <th>S2 (2×4)</th>
               </tr>
             </thead>
             <tbody>
-              <tr><th>SNR (dB)</th><td id="dSnr0">—</td><td id="dSnr1">—</td><td id="dSnr2">—</td><td id="dSnr3">—</td><td id="dSnr4">—</td><td id="dSnr5">—</td></tr>
-              <tr><th>Dec (frm/tot)</th><td id="dDec0">0/0</td><td id="dDec1">0/0</td><td id="dDec2">0/0</td><td id="dDec3">0/0</td><td id="dDec4">0/0</td><td id="dDec5">0/0</td></tr>
-              <tr><th>VTC/CRC Rej</th><td id="dRej0">0</td><td id="dRej1">0</td><td id="dRej2">0</td><td id="dRej3">0</td><td id="dRej4">0</td><td id="dRej5">0</td></tr>
+              <tr><th>SNR (dB)</th><td id="dSnr0">—</td><td id="dSnr1">—</td><td id="dSnr2">—</td><td id="dSnr3">—</td><td id="dSnr4">—</td></tr>
+              <tr><th>Dec (frm/tot)</th><td id="dDec0">0/0</td><td id="dDec1">0/0</td><td id="dDec2">0/0</td><td id="dDec3">0/0</td><td id="dDec4">0/0</td></tr>
+              <tr><th>CRC Rej</th><td id="dRej0">0</td><td id="dRej1">0</td><td id="dRej2">0</td><td id="dRej3">0</td><td id="dRej4">0</td></tr>
             </tbody>
           </table>
         </div>

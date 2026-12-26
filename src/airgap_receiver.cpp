@@ -73,18 +73,14 @@ static bool query_max_receiver_bobcat_ws(size_t *out_ws) noexcept {
   return true;
 }
 
-static bool query_max_receiver_wh_arena(uint64_t max_transfer_bytes, size_t *out_wh_bytes) noexcept {
-  // Wirehair V3 solver parameters (h, s, p, default_ucap, pool_cap) can step down across K-regime
-  // boundaries (e.g. K=512->513, K=4096->4097, K=58368->58369). Evaluate max_K AND every regime
-  // peak < max_K so receiver wh_arena_bytes is strictly non-decreasing in max_transfer_bytes!
+static bool query_max_receiver_wh_arena(
+    uint64_t max_transfer_bytes, bool continuous_only, size_t *out_wh_bytes) noexcept {
   static constexpr uint32_t kWhRegimePeaks[] = {
       2u, 3u, 8u, 16u, 32u, 48u, 57u, 63u, 68u, 96u, 128u, 192u, 256u,
       512u, 1024u, 2048u, 3840u, 4096u, 4352u, 6144u, 8192u, 16384u,
       32768u, 58368u, 65536u, 131072u, 262144u,
   };
   size_t max_arena = 0u;
-  const uint32_t block_sizes[4] = {
-      kContinuousFineBlockBytes, kSafePayloadBytes, kBalancedPayloadBytes, kTurboPayloadBytes};
   WirehairV3DecoderOptions dopt{};
   dopt.isa_override = WirehairV3Isa_Auto;
   dopt.max_extra_repairs = 64u;
@@ -105,11 +101,9 @@ static bool query_max_receiver_wh_arena(uint64_t max_transfer_bytes, size_t *out
     return true;
   };
 
-  for (uint32_t bsz : block_sizes) {
-    const uint64_t cap_xfer = (bsz == kContinuousFineBlockBytes)
-        ? std::min<uint64_t>(max_transfer_bytes, airgap::internal::kContinuousFineCutoffBytes - AIRGAP_MANIFEST_WIRE_BYTES)
-        : max_transfer_bytes;
-    const uint64_t raw_fb = static_cast<uint64_t>(AIRGAP_MANIFEST_WIRE_BYTES) + cap_xfer;
+  auto eval_band = [&](uint32_t bsz, uint64_t band_max_raw_fb) noexcept -> bool {
+    const uint64_t max_raw_fb = static_cast<uint64_t>(AIRGAP_MANIFEST_WIRE_BYTES) + max_transfer_bytes;
+    const uint64_t raw_fb = std::min<uint64_t>(max_raw_fb, band_max_raw_fb);
     const uint64_t min_fb = static_cast<uint64_t>(bsz) * 2ULL;
     const uint64_t padded_fb = (raw_fb < min_fb) ? min_fb : raw_fb;
     if (!eval_fb(padded_fb, bsz)) return false;
@@ -118,7 +112,30 @@ static bool query_max_receiver_wh_arena(uint64_t max_transfer_bytes, size_t *out
       if (static_cast<uint64_t>(kp) >= max_k) break;
       if (!eval_fb(static_cast<uint64_t>(kp) * static_cast<uint64_t>(bsz), bsz)) return false;
     }
+    return true;
+  };
+
+  // Continuous v3.0.0 power-of-two block sizes (8 B up to 64 KiB, stepping to 1024 B up to 32 MiB)
+  static constexpr uint32_t kContBsz[8] = {8u, 16u, 32u, 64u, 128u, 256u, 512u, 1024u};
+  const uint64_t max_raw_fb = static_cast<uint64_t>(AIRGAP_MANIFEST_WIRE_BYTES) + max_transfer_bytes;
+  for (uint32_t i = 0u; i < 8u; ++i) {
+    const uint32_t bsz = kContBsz[i];
+    const uint64_t band_lo = (i == 0u) ? 0ULL : (static_cast<uint64_t>(kContBsz[i - 1u]) * 32776ULL + 1ULL);
+    if (i > 0u && max_raw_fb < band_lo) break;
+    const uint64_t band_hi = (bsz < 1024u)
+        ? (static_cast<uint64_t>(bsz) * 32776ULL)
+        : (static_cast<uint64_t>(AIRGAP_MAX_TRANSFER_BYTES) + AIRGAP_MANIFEST_WIRE_BYTES);
+    if (!eval_band(bsz, band_hi)) return false;
   }
+
+  if (!continuous_only) {
+    const uint32_t disc_bsz[3] = {kSafePayloadBytes, kBalancedPayloadBytes, kTurboPayloadBytes};
+    const uint64_t full_hi = static_cast<uint64_t>(AIRGAP_MAX_TRANSFER_BYTES) + AIRGAP_MANIFEST_WIRE_BYTES;
+    for (uint32_t bsz : disc_bsz) {
+      if (!eval_band(bsz, full_hi)) return false;
+    }
+  }
+
   *out_wh_bytes = align_up_64(max_arena);
   return true;
 }
@@ -149,6 +166,55 @@ static bool compute_receiver_layout(const airgap_config_t *cfg, ReceiverLayout *
   L->off_hdr = 0u;
   size_t cur = align_up_64(sizeof(airgap_receiver_t));
 
+  const bool cont_only = (cfg->preset == AIRGAP_PRESET_CONTINUOUS);
+  const bool large_cont = (static_cast<uint64_t>(AIRGAP_MANIFEST_WIRE_BYTES) + cfg->max_transfer_bytes) > 262208ULL;
+  const size_t lin_plane_bytes =
+      static_cast<size_t>(cfg->max_camera_width) *
+      static_cast<size_t>(cfg->max_camera_height) * sizeof(uint16_t);
+
+  if (cont_only) {
+    // Validate camera bounds identically to caracal_workspace_size
+    if (cfg->max_camera_width < 160u || cfg->max_camera_height < 120u ||
+        cfg->max_camera_width > 8192u || cfg->max_camera_height > 8192u) {
+      return false;
+    }
+    L->off_luma = cur;
+    L->luma_bytes = 0u;
+
+    L->off_caracal = cur;
+    L->caracal_bytes = align_up_64(lin_plane_bytes);
+    cur += L->caracal_bytes;
+
+    L->off_dets = cur;
+    L->dets_bytes = 0u;
+
+    L->off_bobcat = cur;
+    L->bobcat_bytes = 64u;
+    cur += L->bobcat_bytes;
+
+    if (!query_max_receiver_wh_arena(cfg->max_transfer_bytes, /*continuous_only=*/true, &L->wh_bytes)) {
+      return false;
+    }
+    L->off_wh = cur;
+    cur += L->wh_bytes;
+
+    L->off_payload = cur;
+    L->payload_bytes = align_up_64(static_cast<size_t>(cfg->max_transfer_bytes));
+    cur += L->payload_bytes;
+
+    L->off_scratch = cur;
+    L->scratch_bytes = align_up_64(continuous_rx_transient_bytes(
+        cfg->max_camera_width, cfg->max_camera_height));
+    cur += L->scratch_bytes;
+
+    L->off_ring = cur;
+    L->ring_bytes = align_up_64(continuous_rx_persistent_bytes(large_cont));
+    cur += L->ring_bytes;
+
+    L->total_bytes = cur;
+    return true;
+  }
+
   L->off_luma = cur;
   L->luma_bytes = align_up_64(static_cast<size_t>(cfg->max_camera_width) *
                               static_cast<size_t>(cfg->max_camera_height));
@@ -157,9 +223,6 @@ static bool compute_receiver_layout(const airgap_config_t *cfg, ReceiverLayout *
   const size_t cws = caracal_workspace_size(
       static_cast<int>(cfg->max_camera_width), static_cast<int>(cfg->max_camera_height));
   if (cws == 0u) return false;
-  const size_t lin_plane_bytes =
-      static_cast<size_t>(cfg->max_camera_width) *
-      static_cast<size_t>(cfg->max_camera_height) * sizeof(uint16_t);
   L->off_caracal = cur;
   L->caracal_bytes = align_up_64(std::max(cws, lin_plane_bytes));
   cur += L->caracal_bytes;
@@ -172,7 +235,9 @@ static bool compute_receiver_layout(const airgap_config_t *cfg, ReceiverLayout *
   L->off_bobcat = cur;
   cur += L->bobcat_bytes;
 
-  if (!query_max_receiver_wh_arena(cfg->max_transfer_bytes, &L->wh_bytes)) return false;
+  if (!query_max_receiver_wh_arena(cfg->max_transfer_bytes, /*continuous_only=*/false, &L->wh_bytes)) {
+    return false;
+  }
   L->off_wh = cur;
   cur += L->wh_bytes;
 
@@ -181,13 +246,16 @@ static bool compute_receiver_layout(const airgap_config_t *cfg, ReceiverLayout *
   cur += L->payload_bytes;
 
   L->off_scratch = cur;
-  L->scratch_bytes = align_up_64(sizeof(StripScratch));
+  const size_t disc_scratch = align_up_64(sizeof(StripScratch));
+  const size_t cont_scratch = align_up_64(continuous_rx_transient_bytes(
+      cfg->max_camera_width, cfg->max_camera_height));
+  L->scratch_bytes = (cont_scratch > disc_scratch) ? cont_scratch : disc_scratch;
   cur += L->scratch_bytes;
 
   L->off_ring = cur;
   const size_t disc_ring = align_up_64(
       static_cast<size_t>(AIRGAP_MRC_RING_SLOTS) * AIRGAP_MAX_STRIPS * sizeof(MrcRingSlot));
-  const size_t cont_ring = align_up_64(continuous_rx_state_bytes());
+  const size_t cont_ring = align_up_64(continuous_rx_persistent_bytes(large_cont));
   L->ring_bytes = (cont_ring > disc_ring) ? cont_ring : disc_ring;
   cur += L->ring_bytes;
 
@@ -1071,8 +1139,10 @@ airgap_status_t airgap_receiver_init(
     return AIRGAP_ERR_INTERNAL;
   }
 
-  r->scratch->cached_map_grid = 0u;
-  airgap::internal::ensure_active_to_mod_map(*r->scratch, r->active_grid);
+  if (cfg_snap.preset != AIRGAP_PRESET_CONTINUOUS) {
+    r->scratch->cached_map_grid = 0u;
+    airgap::internal::ensure_active_to_mod_map(*r->scratch, r->active_grid);
+  }
 
   std::memset(r->mrc_ring, 0, L.ring_bytes);
   std::memset(r->recent_hi_pids, 0xFF, sizeof(r->recent_hi_pids));
@@ -1173,6 +1243,18 @@ airgap_status_t airgap_receiver_ingest_frame(
   receiver->diag.hdr_bot_ok = 0u;
   receiver->diag.hdr_phases_valid = 0u;
   for (uint32_t lv = 0u; lv < 6u; ++lv) receiver->diag.level_decoded_frame[lv] = 0u;
+
+  const bool force_cont =
+      (receiver->cfg.preset == AIRGAP_PRESET_CONTINUOUS) ||
+      (receiver->fountain_initialized && receiver->active_preset == AIRGAP_PRESET_CONTINUOUS);
+  if (force_cont || !receiver->fountain_initialized) {
+    bool matched_cont = false;
+    const airgap_status_t cst = airgap::internal::try_ingest_continuous_frame(
+        receiver, force_cont, pixfmt, pixels, width, height, stride_bytes, out_stats, &matched_cont);
+    if (force_cont || matched_cont) {
+      return cst;
+    }
+  }
 
 #if !defined(__wasm__)
   const auto t_reg0 = std::chrono::steady_clock::now();
@@ -1319,23 +1401,6 @@ airgap_status_t airgap_receiver_ingest_frame(
       if (out_stats != nullptr) *out_stats = stats;
       return AIRGAP_NEED_MORE;
     }
-  }
-
-  const bool run_continuous = receiver->fountain_initialized
-      ? (receiver->active_preset == AIRGAP_PRESET_CONTINUOUS)
-      : (reg.detected_preset == AIRGAP_PRESET_CONTINUOUS);
-  if (run_continuous) {
-    if (reg.mode_from_anchor) {
-      receiver->active_preset = AIRGAP_PRESET_CONTINUOUS;
-      receiver->active_grid = reg.detected_grid;
-    }
-    const airgap_status_t cst = airgap::internal::ingest_continuous_frame(
-        receiver, reg, pixfmt, pixels, width, height, stride_bytes, out_stats);
-    if (reg.epoch_from_anchor && receiver->fountain_initialized && !receiver->has_latched_epoch) {
-      receiver->has_latched_epoch = true;
-      receiver->latched_epoch = reg.detected_epoch;
-    }
-    return cst;
   }
 
   if (!receiver->fountain_initialized && receiver->continuous_initialized) {

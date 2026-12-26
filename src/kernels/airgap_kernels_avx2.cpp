@@ -325,6 +325,88 @@ static void dpw_tree64_batch_avx2(
   }
 }
 
+[[maybe_unused]] static inline int16_t hmax16_avx2(__m256i v) noexcept {
+  __m128i m = _mm_max_epi16(_mm256_castsi256_si128(v), _mm256_extracti128_si256(v, 1));
+  m = _mm_max_epi16(m, _mm_srli_si128(m, 8));
+  m = _mm_max_epi16(m, _mm_srli_si128(m, 4));
+  m = _mm_max_epi16(m, _mm_srli_si128(m, 2));
+  return static_cast<int16_t>(_mm_extract_epi16(m, 0));
+}
+
+static void pyr_down2x_q12_avx2(
+    const uint16_t *src, uint32_t src_w, uint16_t *dst, uint32_t dst_w, uint32_t dst_h) noexcept {
+  const __m256i v_two = _mm256_set1_epi16(2);
+  for (uint32_t y = 0u; y < dst_h; ++y) {
+    const uint16_t *r0 = src + static_cast<size_t>(2u * y) * src_w;
+    const uint16_t *r1 = r0 + src_w;
+    uint16_t *d = dst + static_cast<size_t>(y) * dst_w;
+    uint32_t x = 0u;
+    for (; x + 16u <= dst_w; x += 16u) {
+      const __m256i a0 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(r0 + 2u * x));
+      const __m256i a1 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(r0 + 2u * x + 16u));
+      const __m256i b0 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(r1 + 2u * x));
+      const __m256i b1 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(r1 + 2u * x + 16u));
+      const __m256i h0 = _mm256_permute4x64_epi64(_mm256_hadd_epi16(a0, a1), 0xD8);
+      const __m256i h1 = _mm256_permute4x64_epi64(_mm256_hadd_epi16(b0, b1), 0xD8);
+      const __m256i sum = _mm256_add_epi16(_mm256_add_epi16(h0, h1), v_two);
+      _mm256_storeu_si256(reinterpret_cast<__m256i *>(d + x), _mm256_srli_epi16(sum, 2));
+    }
+    for (; x < dst_w; ++x) {
+      const uint32_t s = static_cast<uint32_t>(r0[2u * x]) + static_cast<uint32_t>(r0[2u * x + 1u]) +
+                         static_cast<uint32_t>(r1[2u * x]) + static_cast<uint32_t>(r1[2u * x + 1u]) + 2u;
+      d[x] = static_cast<uint16_t>(s >> 2u);
+    }
+  }
+}
+
+static void eham16_siso_q5_avx2(
+    const int16_t r_q5[16], int16_t ext_out_q5[16], int32_t alpha_q8) noexcept {
+  int16_t r_clamped[16];
+  alignas(32) uint16_t cands[16];
+  alignas(32) int16_t metrics[16];
+  int16_t best_m = kEhamNegInfQ5;
+  uint16_t best_cw = 0u;
+  eham16_build_candidates_q5(r_q5, r_clamped, cands, metrics, best_m, best_cw);
+
+  const __m256i vbits = _mm256_set_epi16(
+      -32768, 16384, 8192, 4096, 2048, 1024, 512, 256,
+      128, 64, 32, 16, 8, 4, 2, 1);
+  const __m256i vneg = _mm256_set1_epi16(kEhamNegInfQ5);
+  __m256i vcomp = vneg;
+  const int32_t fallback_mag = (static_cast<int32_t>(best_m) * 56 + 128) >> 8;
+
+  for (int c = 0; c < 16; ++c) {
+    const uint16_t diff = static_cast<uint16_t>(cands[c] ^ best_cw);
+    if (diff == 0u) continue;
+    const __m256i vm = _mm256_set1_epi16(metrics[c]);
+    const __m256i vd = _mm256_set1_epi16(static_cast<int16_t>(diff));
+    const __m256i eq = _mm256_cmpeq_epi16(_mm256_and_si256(vd, vbits), vbits);
+    vcomp = _mm256_max_epi16(vcomp, _mm256_blendv_epi8(vneg, vm, eq));
+  }
+  alignas(32) int16_t comp[16];
+  _mm256_store_si256(reinterpret_cast<__m256i *>(comp), vcomp);
+  for (int i = 0; i < 16; ++i) {
+    const uint16_t b_win = static_cast<uint16_t>((best_cw >> i) & 1u);
+    ext_out_q5[i] = eham16_finalize_extrinsic_q5(
+        best_m, comp[i], b_win, r_clamped[i], fallback_mag, alpha_q8);
+  }
+}
+
+static bool tpc16_siso_grid256_q5_avx2(
+    int16_t llr_q5[256], uint8_t out_msg15[15]) noexcept {
+  return tpc16_siso_grid256_q5_common(eham16_siso_q5_avx2, llr_q5, out_msg15);
+}
+
+static uint32_t resample_tile56_q12_avx2(
+    const uint16_t *lin_q12, uint32_t w, uint32_t h, const int32_t uv_corners_q8[8],
+    int32_t mid_q12, int32_t inv_amp_q10, int32_t glare_q12,
+    const uint8_t cell_cx[56], const uint8_t cell_cy[56],
+    int8_t out_q4_q5[224], int16_t *out_dpw4096) noexcept {
+  return resample_tile56_q12_common(
+      lin_q12, w, h, uv_corners_q8, mid_q12, inv_amp_q10, glare_q12,
+      cell_cx, cell_cy, out_q4_q5, out_dpw4096);
+}
+
 static const KernelTable kAvx2Table = {
     AIRGAP_BACKEND_AVX2,
     &fwht8x8_avx2,
@@ -332,6 +414,9 @@ static const KernelTable kAvx2Table = {
     &mrc_accum_avx2,
     &dpw_tree64_avx2,
     &dpw_tree64_batch_avx2,
+    &pyr_down2x_q12_avx2,
+    &tpc16_siso_grid256_q5_avx2,
+    &resample_tile56_q12_avx2,
 };
 
 } // namespace

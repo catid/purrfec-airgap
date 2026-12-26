@@ -195,7 +195,11 @@ static constexpr int32_t kPreEmphTurbo6Q10[6] = {560, 820, 820, 1080, 1080, 1320
 // bit  4    = adaptive_subblocks (0=native 1-block/strip, 1=canonical 496B sub-blocks)
 // bits 5..6 = session_epoch (0..3, carried in BL anchor ID 64..191; low 5 bits carried in strip Golay hdr24)
 [[maybe_unused]] static inline uint32_t continuous_fountain_block_bytes(uint64_t raw_fbytes) noexcept {
-  return (raw_fbytes <= kContinuousFineCutoffBytes) ? kContinuousFineBlockBytes : kSafePayloadBytes;
+  uint32_t bsz = 8u;
+  while (bsz < 1024u && ((raw_fbytes + static_cast<uint64_t>(bsz) - 1ULL) / static_cast<uint64_t>(bsz)) > 32776ULL) {
+    bsz <<= 1u;
+  }
+  return bsz;
 }
 
 [[maybe_unused]] static inline uint32_t pack_continuous_word6(
@@ -566,7 +570,8 @@ void map_display_to_camera(
     double *out_u, double *out_v) noexcept;
 
 size_t continuous_tx_scratch_bytes() noexcept;
-size_t continuous_rx_state_bytes() noexcept;
+size_t continuous_rx_transient_bytes(uint32_t max_cam_w, uint32_t max_cam_h) noexcept;
+size_t continuous_rx_persistent_bytes(bool support_large_blocks) noexcept;
 
 airgap_status_t render_continuous_frame(
     airgap_sender_t *sender,
@@ -575,15 +580,16 @@ airgap_status_t render_continuous_frame(
     void *pixels_out,
     size_t stride_bytes) noexcept;
 
-airgap_status_t ingest_continuous_frame(
+airgap_status_t try_ingest_continuous_frame(
     airgap_receiver_t *receiver,
-    const ScreenRegistration &reg,
+    bool force_continuous,
     uint32_t pixfmt,
     const void *pixels,
     uint32_t width,
     uint32_t height,
     size_t stride_bytes,
-    airgap_frame_stats_t *out_stats) noexcept;
+    airgap_frame_stats_t *out_stats,
+    bool *out_matched) noexcept;
 
 } // namespace airgap::internal
 

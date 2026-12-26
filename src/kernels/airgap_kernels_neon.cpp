@@ -199,6 +199,80 @@ static void dpw_tree64_batch_neon(
   }
 }
 
+static inline int16_t hmax8_neon(int16x8_t v) noexcept {
+  int16x4_t m = vmax_s16(vget_low_s16(v), vget_high_s16(v));
+  m = vpmax_s16(m, m);
+  m = vpmax_s16(m, m);
+  return vget_lane_s16(m, 0);
+}
+
+static void pyr_down2x_q12_neon(
+    const uint16_t *src, uint32_t src_w, uint16_t *dst, uint32_t dst_w, uint32_t dst_h) noexcept {
+  const uint16x8_t v_two = vdupq_n_u16(2u);
+  for (uint32_t y = 0u; y < dst_h; ++y) {
+    const uint16_t *r0 = src + static_cast<size_t>(2u * y) * src_w;
+    const uint16_t *r1 = r0 + src_w;
+    uint16_t *d = dst + static_cast<size_t>(y) * dst_w;
+    uint32_t x = 0u;
+    for (; x + 8u <= dst_w; x += 8u) {
+      const uint16x8x2_t uz0 = vuzpq_u16(vld1q_u16(r0 + 2u * x), vld1q_u16(r0 + 2u * x + 8u));
+      const uint16x8x2_t uz1 = vuzpq_u16(vld1q_u16(r1 + 2u * x), vld1q_u16(r1 + 2u * x + 8u));
+      const uint16x8_t sum = vaddq_u16(vaddq_u16(uz0.val[0], uz0.val[1]),
+                                       vaddq_u16(vaddq_u16(uz1.val[0], uz1.val[1]), v_two));
+      vst1q_u16(d + x, vshrq_n_u16(sum, 2));
+    }
+    for (; x < dst_w; ++x) {
+      const uint32_t s = static_cast<uint32_t>(r0[2u * x]) + static_cast<uint32_t>(r0[2u * x + 1u]) +
+                         static_cast<uint32_t>(r1[2u * x]) + static_cast<uint32_t>(r1[2u * x + 1u]) + 2u;
+      d[x] = static_cast<uint16_t>(s >> 2u);
+    }
+  }
+}
+
+static void eham16_siso_q5_neon(
+    const int16_t r_q5[16], int16_t ext_out_q5[16], int32_t alpha_q8) noexcept {
+  int16_t r_clamped[16];
+  uint16_t cands[16];
+  int16_t metrics[16];
+  int16_t best_m = kEhamNegInfQ5;
+  uint16_t best_cw = 0u;
+  eham16_build_candidates_q5(r_q5, r_clamped, cands, metrics, best_m, best_cw);
+
+  const uint16x8_t vc0 = vld1q_u16(cands);
+  const uint16x8_t vc1 = vld1q_u16(cands + 8);
+  const int16x8_t vm0 = vld1q_s16(metrics);
+  const int16x8_t vm1 = vld1q_s16(metrics + 8);
+  const int16x8_t vneg = vdupq_n_s16(kEhamNegInfQ5);
+  const uint16x8_t vzero = vdupq_n_u16(0u);
+  const int32_t fallback_mag = (static_cast<int32_t>(best_m) * 56 + 128) >> 8;
+
+  for (int i = 0; i < 16; ++i) {
+    const uint16_t b_win = static_cast<uint16_t>((best_cw >> i) & 1u);
+    const uint16x8_t bmask = vdupq_n_u16(static_cast<uint16_t>(1u << i));
+    const uint16x8_t want = (b_win != 0u) ? vzero : bmask;
+    const int16x8_t s0 = vbslq_s16(vceqq_u16(vandq_u16(vc0, bmask), want), vm0, vneg);
+    const int16x8_t s1 = vbslq_s16(vceqq_u16(vandq_u16(vc1, bmask), want), vm1, vneg);
+    const int16_t comp_m = hmax8_neon(vmaxq_s16(s0, s1));
+    ext_out_q5[i] = eham16_finalize_extrinsic_q5(
+        best_m, comp_m, b_win, r_clamped[i], fallback_mag, alpha_q8);
+  }
+}
+
+static bool tpc16_siso_grid256_q5_neon(
+    int16_t llr_q5[256], uint8_t out_msg15[15]) noexcept {
+  return tpc16_siso_grid256_q5_common(eham16_siso_q5_neon, llr_q5, out_msg15);
+}
+
+static uint32_t resample_tile56_q12_neon(
+    const uint16_t *lin_q12, uint32_t w, uint32_t h, const int32_t uv_corners_q8[8],
+    int32_t mid_q12, int32_t inv_amp_q10, int32_t glare_q12,
+    const uint8_t cell_cx[56], const uint8_t cell_cy[56],
+    int8_t out_q4_q5[224], int16_t *out_dpw4096) noexcept {
+  return resample_tile56_q12_common(
+      lin_q12, w, h, uv_corners_q8, mid_q12, inv_amp_q10, glare_q12,
+      cell_cx, cell_cy, out_q4_q5, out_dpw4096);
+}
+
 static const KernelTable kNeonTable = {
     AIRGAP_BACKEND_NEON,
     &fwht8x8_neon,
@@ -206,6 +280,9 @@ static const KernelTable kNeonTable = {
     &mrc_accum_neon,
     &dpw_tree64_neon,
     &dpw_tree64_batch_neon,
+    &pyr_down2x_q12_neon,
+    &tpc16_siso_grid256_q5_neon,
+    &resample_tile56_q12_neon,
 };
 
 } // namespace

@@ -10,7 +10,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define AIRGAP_VERSION_MAJOR        2
+#define AIRGAP_VERSION_MAJOR        3
 #define AIRGAP_VERSION_MINOR        0
 #define AIRGAP_VERSION_PATCH        0
 #define AIRGAP_ABI_VERSION          1u
@@ -66,7 +66,7 @@ typedef enum airgap_preset_t {
   AIRGAP_PRESET_BALANCED      = 1,
   AIRGAP_PRESET_TURBO         = 2,
   AIRGAP_PRESET_NAIVE_CONTROL = 3,
-  AIRGAP_PRESET_CONTINUOUS    = 4  /* 60 Hz 4,095-DoF Klein-parity DPW-Tree (16:1 cliff-free 1-way fade) */
+  AIRGAP_PRESET_CONTINUOUS    = 4  /* 91-Bullseye 5-Shell Linear-Radiance Haar Wavelet + TPC(16,11,4)^2 */
 } airgap_preset_t;
 
 typedef enum airgap_grid_t {
