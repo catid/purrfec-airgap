@@ -1,102 +1,375 @@
-# `purrfec-airgap` — Benchmark & Optical Channel Report (`v4.0.0`)
+# How fast can AirGap transfer a file?
 
-All measurements below come from verified runs of [`tools/airgap_cli.cpp`](../tools/airgap_cli.cpp) (`airgap_cli bench`), [`tests/airgap_channel_sim.cpp`](../tests/airgap_channel_sim.cpp), [`tests/airgap_tests.cpp`](../tests/airgap_tests.cpp), [`bindings/wasm/test_node.mjs`](../bindings/wasm/test_node.mjs), and [`tests/audit_airgap.py`](../tests/audit_airgap.py) with **`0` hot-path heap allocations** (`-Wl,--wrap=malloc`), **`0 B` `.bss` mutable globals**, **`0` host imports** in WebAssembly, and **`-fno-exceptions -fno-rtti -fno-lto`**.
+The [sample photo](../web/secret-photo.jpg) is 59,437 bytes. In one simulated run a 60 FPS camera needed 21 captures of a 60 Hz display to recover it. Work out the rate by hand.
 
----
+```text
+21 captures ÷ 60 captures/s = 0.35 s
+59,437 bytes ÷ 0.35 s       = 169,820 bytes/s = 169.82 KB/s
+```
 
-## 1. `5`-Shell Linear-Radiance Wavelet Schedule & Display Profiles (`1664 x 960` Canvas)
+That rate counts the file **once**, after the receiver verifies its SHA-256 digest. Display refreshes can repeat information, a capture can mix refreshes and a crop can hide most of the transmitted bits.
 
-Each `1664 x 960` frame embeds a periodic $`13 \times 7 = 91`$ circular bullseye + $`16`$-cell spatial/$`H_8`$ Hadamard collar lattice across $`26 \times 15 = 390`$ tiles ($`64 \times 64\text{ px}`$ each) with five mutually orthogonal linear-radiance 2D Haar wavelet shells ($`S_{-1}, S_{\mathrm{far}}, S_0, S_1, S_2`$). Every `224`-bit inner unit is protected by a tail-shortened hybrid Reed-Muller / Polar code ($`B_8\,(224, 104)`$ with $`d_{\min} = 16`$, $`\mathrm{Boot}_{142}\,(224, 142)`$, or $`H_{16}\,(224, 168)`$ with $`d_{\min} = 8`$) and a keyed `40`-bit `SipHash-2-4` integrity tag ($`P_{\mathrm{FA}} \le 2^{-40}`$):
+[Camera results](#1-what-does-the-camera-see) · [Raw capacity](#2-how-many-bytes-fit-in-a-refresh) · [Channel tests](#3-what-does-the-channel-test-reproduce) · [Tilt and frame jumps](#4-can-the-camera-recover-after-a-pause) · [Latency](#5-what-does-one-frame-cost) · [Memory](#6-how-much-space-does-it-take) · [Run the tests](#7-how-can-i-check-my-build)
 
-| Wavelet Shell | Physical Geometry | Modulation Amplitude $`A`$ | Inner `RM-Polar` Allocation | Active Camera Scale |
-| :--- | :--- | :---: | :--- | :--- |
-| **`Sm1`** ($`S_{-1}`$) | `3` half-tile DC bands (`4`-frame hold) | `0.115` | `1` `BootFar-A/B` + `2` `B8` (`8 B`, $`d_{\min}=16`$) | Far-field $`\ge 12\text{ px/tile}`$ |
-| **`Sfar`** ($`S_{\mathrm{far}}`$) | `18` $`4 \times 4`$-tile quads on $`q_{12} \equiv 0 \pmod 3`$ | `0.400` | `1` `BootFar-A` + `1` `BootFar-B` + `16` `B8` (`8 B`) | Far-field `1`-frame cold-join |
-| **`S0`** | `91` $`2 \times 2`$-tile hubs on $`q_{12} \not\equiv 0 \pmod 3`$ | `0.400` | `7` `Boot142` + Period-2 `42` `H16` (`16 B`) + `42` `B8` (`8 B`) (`126` slices) | Mid/far + heavy defocus |
-| **`S1`** | `195` `2`-tile dominos | `0.330` | `11` `Boot142` + `184` `H16` (`16 B`) (`368` slices) | Phone range ($`\ge 21\text{ px/tile}`$) |
-| **`S2`** | `390` `1`-tile Haar modes (`Sub-0` $`W_{01}/W_{10}`$, `Sub-1` $`W_{11}`$) | `0.155` | `17` Boot tiles (`Boot142` + `B8`) + `373` Data tiles (`28` or `32 B/tile`) | Close / partial crop ($`\ge 42.5\text{ px/tile}`$) |
+## 1. What does the camera see?
 
-| Sender Display Profile | `S2` Data-Tile Allocation | Slices / Frame (`8 B`) | Raw Payload / Frame | Raw Display Rate (`60 / 120 Hz`) |
-| :--- | :--- | ---: | ---: | ---: |
-| **`AIRGAP_DISPLAY_UNIVERSAL`** *(Default)* | `Sub-0` `H16` (`16 B`) + Period-2 `H16 / B8` `Sub-1` (`28 B/tile`) | `1,821` | **`14,568 B`** | **`0.87 / 1.75 MB/s`** |
-| **`AIRGAP_DISPLAY_FAST_IPS_OLED`** | `Dual-H16` on `Sub-0` & `Sub-1` (`32 B/tile`) | `2,007` | **`16,056 B`** | **`0.96 / 1.93 MB/s`** |
+A tile spans 64 × 64 pixels on the display, and **px/tile** measures its width in camera pixels. Step closer and the camera resolves finer [layers of the signal](../codec_details.md#4-what-survives-as-you-step-back). Keep going and you trade away visible tiles.
 
----
+![Goodput peaks around 65 camera pixels per tile in the distance sweep. A centered 15% view transfers the photo in 1.80 seconds on Universal.](charts/airgap_graceful_fade.png)
 
-## 2. Physical Phone, Partial-Crop (`15%..50%`) & Impairment Sweep (`38` Scenarios)
+Read the two leftmost points with care. At **12 px/tile** the graph shows a completed **4 KiB** file, and at **16 px/tile** it shows the rate of **partial** JPEG recovery. Only a completed file can pass the final hash check.
 
-Evaluated across `38` physical display-to-camera scenarios (`59,437 B` JPEG payload except where noted) plus `1,500` frames of structured room, desktop-UI, text, and checkerboard $`H_0`$ clutter (**`0 / 1,500` false locks, `0` false `SipHash-2-4` block accepts, `13 / 13` zero-corner partial-crop completions**):
+The reference simulation tried 38 conditions with both sender profiles. Both completed 35, including all 13 views with no outer corner in sight.
 
-| Scenario ID & Optical Condition | Scale (`px/tile`) | Visible Screen | `Universal` (`28 B/tile`) Goodput (`caps` / `fec_ms`) | `Fast IPS / OLED` (`32 B/tile`) Goodput (`caps` / `fec_ms`) | Verification |
-| :--- | :---: | :---: | ---: | ---: | :---: |
-| `S6_FullHD_64.5px_59KB` (`1080p` desktop) | `64.5` | `100%` | **`277.13 KB/s`** (`8` / `14.2 ms`) | **`316.71 KB/s`** (`7` / `15.7 ms`) | `SHA-256 PASS` |
-| `L7_iPhone_IPS_60Hz_Cam60` (`60 FPS` phone) | `30.6` | `100%` | **`169.82 KB/s`** (`21` / `3.96 ms`) | **`162.10 KB/s`** (`22` / `3.68 ms`) | `SHA-256 PASS` |
-| `S5_Desktop_45px_59KB` (`1280 x 800` `30 Hz`) | `45.0` | `100%` | **`138.56 KB/s`** (`16` / `17.5 ms`) | `110.85 KB/s` (`20` / `16.0 ms`) | `SHA-256 PASS` |
-| `P01_Crop50_Center_0Corners` (`50%` crop) | `58.3` | `50%` (`0` corners) | **`110.85 KB/s`** (`20` / `12.6 ms`) | **`116.68 KB/s`** (`19` / `15.4 ms`) | `SHA-256 PASS` |
-| `L8_iPhone_IPS_30Hz_256KiB` (`256 KiB` file) | `30.6` | `100%` | **`109.87 KB/s`** (`89` / `1.73 ms`) | **`109.87 KB/s`** (`89` / `1.75 ms`) | `SHA-256 PASS` |
-| `L1_iPhone_Retina_30Hz` | `30.6` | `100%` | **`105.57 KB/s`** (`21` / `1.40 ms`) | **`105.57 KB/s`** (`21` / `1.29 ms`) | `SHA-256 PASS` |
-| `L2_iPhone_IPS_30Hz` *(Mobile baseline)* | `30.6` | `100%` | **`105.57 KB/s`** (`21` / `2.30 ms`) | **`105.57 KB/s`** (`21` / `1.64 ms`) | `SHA-256 PASS` |
-| `L3_iPhone_OLED_PenTile_30Hz` | `30.6` | `100%` | **`105.57 KB/s`** (`21` / `1.50 ms`) | **`105.57 KB/s`** (`21` / `1.48 ms`) | `SHA-256 PASS` |
-| `P02_Crop50_PanZoomTilt` | `62.5` | `50%` (`0` corners) | **`105.57 KB/s`** (`21` / `9.51 ms`) | **`105.57 KB/s`** (`21` / `11.2 ms`) | `SHA-256 PASS` |
-| `L4_iPhone_VALCD_18ms_30Hz` (`18 ms` smear) | `30.6` | `100%` | **`100.77 KB/s`** (`22` / `3.19 ms`) | **`100.77 KB/s`** (`22` / `3.16 ms`) | `SHA-256 PASS` |
-| `L5_iPhone_IPS_Async60Hz_Cam37` | `30.6` | `100%` | **`92.38 KB/s`** (`24` / `4.90 ms`) | `79.18 KB/s` (`28` / `4.55 ms`) | `SHA-256 PASS` |
-| `P03_Crop35_OffCenter` (`35%` crop) | `66.2` | `35%` (`0` corners) | **`92.38 KB/s`** (`24` / `9.24 ms`) | **`105.57 KB/s`** (`21` / `10.7 ms`) | `SHA-256 PASS` |
-| `S4_Mid_22px_59KB` | `22.0` | `100%` | **`88.68 KB/s`** (`25` / `3.56 ms`) | **`88.68 KB/s`** (`25` / `3.70 ms`) | `SHA-256 PASS` |
-| `E8_LowSensorSNR_10dB` | `30.5` | `100%` | **`88.68 KB/s`** (`25` / `3.51 ms`) | **`88.68 KB/s`** (`25` / `3.86 ms`) | `SHA-256 PASS` |
-| `E3_Oblique45deg_BarrelK1` (`45 deg` + $`k_1`$) | `27.8` | `100%` | **`82.11 KB/s`** (`27` / `4.36 ms`) | **`82.11 KB/s`** (`27` / `3.65 ms`) | `SHA-256 PASS` |
-| `E6_FingerOcclusion_30pct` (`30%` hand) | `30.5` | `70%` | **`82.11 KB/s`** (`27` / `1.86 ms`) | **`82.11 KB/s`** (`27` / `1.61 ms`) | `SHA-256 PASS` |
-| `P05_Crop25_Center` (`25%` crop) | `74.3` | `25%` (`0` corners) | **`73.90 KB/s`** (`30` / `9.06 ms`) | **`85.27 KB/s`** (`26` / `7.41 ms`) | `SHA-256 PASS` |
-| `P04_Crop35_PanZoomTilt` | `71.9` | `35%` (`0` corners) | **`71.52 KB/s`** (`31` / `7.48 ms`) | **`79.18 KB/s`** (`28` / `8.82 ms`) | `SHA-256 PASS` |
-| `E4_SpecularGlare_15pct` (`15%` `254 DN` glare) | `30.6` | `85%` | **`71.52 KB/s`** (`31` / `3.11 ms`) | **`71.52 KB/s`** (`31` / `3.27 ms`) | `SHA-256 PASS` |
-| `P06_Crop25_UpperLeft` (`25%` crop) | `75.2` | `25%` (`0` corners) | **`69.28 KB/s`** (`32` / `7.63 ms`) | **`79.18 KB/s`** (`28` / `8.51 ms`) | `SHA-256 PASS` |
-| `P07_Crop25_Right` (`25%` crop) | `72.9` | `25%` (`0` corners) | **`69.28 KB/s`** (`32` / `5.89 ms`) | **`79.18 KB/s`** (`28` / `6.76 ms`) | `SHA-256 PASS` |
-| `L0_LiveCal_iPhone_1080x952_18FPS` | `30.6` | `100%` | **`63.28 KB/s`** (`17` / `1.02 ms`) | **`63.28 KB/s`** (`17` / `0.92 ms`) | `SHA-256 PASS` |
-| `P08_Crop25_PanZoomTilt` | `81.1` | `25%` (`0` corners) | **`55.43 KB/s`** (`40` / `5.49 ms`) | **`63.34 KB/s`** (`35` / `6.35 ms`) | `SHA-256 PASS` |
-| `E7_OLED_PWM240Hz_30pctDuty` | `30.6` | `100%` | **`52.79 KB/s`** (`42` / `4.35 ms`) | **`51.56 KB/s`** (`43` / `4.64 ms`) | `SHA-256 PASS` |
-| `L6_iPhone_VALCD_Async60Hz_Cam37` | `30.7` | `100%` | **`43.47 KB/s`** (`51` / `4.71 ms`) | `37.58 KB/s` (`59` / `6.42 ms`) | `SHA-256 PASS` |
-| `P12_Crop15_Portrait378x634` (`15%` crop) | `128.2` | `15%` (`0` corners) | **`41.83 KB/s`** (`53` / `1.15 ms`) | **`44.34 KB/s`** (`50` / `1.29 ms`) | `SHA-256 PASS` |
-| `S7_Macro_102px_59KB` | `102.1` | `38%` | **`39.59 KB/s`** (`56` / `3.90 ms`) | **`43.47 KB/s`** (`51` / `4.44 ms`) | `SHA-256 PASS` |
-| `E5_SpecularGlare_25pct` (`25%` `254 DN` glare) | `30.9` | `75%` | **`39.59 KB/s`** (`56` / `3.02 ms`) | **`51.56 KB/s`** (`43` / `2.65 ms`) | `SHA-256 PASS` |
-| `P09_Crop15_Box490x489_Center` (`15%` crop) | `98.5` | `15%` (`0` corners) | **`33.09 KB/s`** (`67` / `1.72 ms`) | **`36.34 KB/s`** (`61` / `2.02 ms`) | `SHA-256 PASS` |
-| `P10_Crop15_Box_Interior` (`15%` crop) | `98.3` | `15%` (`0` corners) | **`31.67 KB/s`** (`70` / `1.69 ms`) | **`35.19 KB/s`** (`63` / `1.97 ms`) | `SHA-256 PASS` |
-| `P13_Crop15_Box_PanZoomTilt` (`15%` crop) | `99.8` | `15%` (`0` corners) | **`25.78 KB/s`** (`86` / `3.00 ms`) | **`28.42 KB/s`** (`78` / `2.85 ms`) | `SHA-256 PASS` |
-| `P11_Crop15_Box_Oblique25deg` (`15%` crop) | `98.9` | `15%` (`0` corners) | **`22.62 KB/s`** (`98` / `3.48 ms`) | **`20.92 KB/s`** (`106` / `3.93 ms`) | `SHA-256 PASS` |
-| `S8_Macro_120px_59KB` | `120.2` | `27%` | **`22.39 KB/s`** (`99` / `2.08 ms`) | **`26.39 KB/s`** (`84` / `2.31 ms`) | `SHA-256 PASS` |
-| `E1_Defocus_Sigma1.5px` | `30.6` | `100%` | **`17.19 KB/s`** (`129` / `4.62 ms`) | **`17.46 KB/s`** (`127` / `4.55 ms`) | `SHA-256 PASS` |
-| `S3_MidFar_16px_59KB` (`~3.8x` distance) | `16.0` | `100%` | **`6.77 KB/s`** (`7,269` blks / `2.48 ms`) | **`6.81 KB/s`** (`7,315` blks / `2.50 ms`) | `0 FPs` |
-| `E2_Defocus_Sigma2.0px` (Extreme defocus) | `30.6` | `100%` | **`5.46 KB/s`** (`5,496` blks / `4.13 ms`) | **`5.22 KB/s`** (`5,254` blks / `4.65 ms`) | `0 FPs` |
-| `S2_Far_12px_59KB` (`~5x` distance) | `12.0` | `100%` | **`0.46 KB/s`** (`399` blks / `2.38 ms`) | **`0.42 KB/s`** (`370` blks / `3.12 ms`) | `0 FPs` |
-| `S1_Far_12px_4KiB` (`~5x` distance, `4 KiB` key) | `12.0` | `100%` | **`0.42 KB/s`** (`520 / 520` blks) | **`0.43 KB/s`** (`520 / 520` blks) | `SHA-256 PASS` |
+The right panel shows selected Universal results for the photo. The [in-tree channel test](#3-what-does-the-channel-test-reproduce) exercises a different set of conditions.
 
----
+### Does the visible percentage predict the rate?
 
-## 3. `12`-Scenario Ray-Traced Optical Torture Suite & `64 / 64` Blind Matrix (`tests/airgap_channel_sim.cpp`)
+Five views each showed 15% of the screen. Goodput ranged from **20.92 to 44.34 KB/s**. Even at nearly identical scale, Universal needed 67 captures in the centered view and 98 at an angle.
 
-| Suite / Scenario | Physical Impairment Model | Captures Used | Decoded Units / Blocks | Status |
-| :--- | :--- | ---: | ---: | :---: |
-| `Scenario-1` | `50 / 50` uniform 2-frame exposure blend (`straddle = 1`, `48 KiB`) | `30` | `4,736` units (`1,849` SIC) | **`PASS`** |
-| `Scenario-2` | `33 / 33 / 33` 3-frame dim-room blend (`Sm1 + Sfar` coherent, `4 KiB`) | `41` | `583` units (`89` SIC) | **`PASS`** |
-| `Scenario-3` | `22 ms` CMOS rolling-shutter scanline tear + `24 px` pan shear (`48 KiB`) | `4` | `4,092` units (`499` SIC) | **`PASS`** |
-| `Scenario-4` | `15 ms` exponential LCD ghost ($`\beta = 0.16`$) + async `0.65` step (`48 KiB`) | `6` | `3,856` units (`1,387` SIC) | **`PASS`** |
-| `Scenario-5` | Heavy optical defocus blur ($`\mathrm{FWHM} = 2.7\text{ disp px}`$, `24 KiB`) | `4` | `1,958` units (`182` SIC) | **`PASS`** |
-| `Scenario-6` | Uncalibrated display $`\gamma = 2.4`$ vs ISP $`\gamma = 1.9`$ + `50 / 50` blend (`48 KiB`) | `7` | `3,791` units (`561` SIC) | **`PASS`** |
-| `Scenario-7` | `45 deg` 3D perspective tilt + $`k_1 = -0.26`$ barrel + `254 DN` glare (`32 KiB`) | `28` | `2,544` units (`339` SIC) | **`PASS`** |
-| `Scenario-8` | `1.5 s` (`90`-frame) complete hand blackout + $`H_0`$ clutter (`Fast IPS`, `96 KiB`) | `97` (`7` active) | `7,287` units (`0` FPs) | **`PASS`** |
-| `Scenario-9` | `720p` webcam @ `2.78x` long-range + `35%` exposure blend (`12 KiB`) | `4` | `900` units | **`PASS`** |
-| `Scenario-10` | `2`-laptop duplex `SipHash-2-4` return ACK (`55%` scale + $`\sigma = 1.15`$ blur) | `16` / `11` | `Universal` & `Fast IPS` auto-stop | **`PASS`** |
-| `Scenario-11A` | Asymmetric `18 ms` `VA-LCD` smear ($`\tau_r = 4\text{ ms}, \tau_f = 18\text{ ms}`$, `straddle = 0, 1`) | **`29` / `29`** ($`\le 30`$) | `4,288` / `4,190` units | **`PASS`** |
-| `Scenario-11B` | Continuous `4.3x` $`\to`$ `30`-frame $`H_0`$ $`\to`$ `2.1x` $`\to`$ `1.0x` fade (`64 KiB`) | `45` | `314` far $`\to`$ `587` mid blks | **`PASS`** |
-| `Scenario-11C` | `1,500`-frame structured $`H_0`$ clutter false-positive gate | `1,500` | **`0 / 1,500` false accepts** | **`PASS`** |
-| `Scenario-12` | **`64`-condition blind matrix** (`16` log scales $`[0.19\times, 2.0\times]`$ $`\times`$ `4` stress modes) | `64 / 64` | **`0.0003 .. 0.369 MB/s` (`100%`)** | **`64 / 64 PASS`** |
+Moving back can help if you are already close enough to resolve the fine detail. If a full screen looks small or soft, try moving closer. Watch how fast the count of accepted blocks grows.
 
----
+<details>
+<summary>All 13 crops, from half the display down to 15%</summary>
 
-## 4. Workspace RAM, Stack Discipline, Adversarial Fuzzing & Freestanding WebAssembly
+Each result gives **KB/s · captures to completion · FEC time in ms**. The visible column gives the fraction left in view. All rows use the 59,437-byte JPEG and passed SHA-256.
 
-| Target / Artifact | `1080 x 768` Mobile RX Arena | Max `.su` Stack Frame | `.bss` Globals | Host Imports | Exports | Binary Size / Latency |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `libairgap.so.4` (`x86-64` GCC-13.3 / Clang-20.1) | **`4.61 MiB`** ($`\le 4.80\text{ MiB}`$) | **`3,952 B`** ($`\le 12,288\text{ B}`$) | `0 B` | libc / libm only | `22` (`AIRGAP_4.0`) | `0` baseline SIMD leaks |
-| `purrfec_airgap_simd128.wasm` (`wasm32` + `SIMD128`) | **`4.61 MiB`** (**`2.52 ms/frm`** V8) | $`\le 12,288\text{ B}`$ | `0 B` | **`0` imports** | `24` (`22` ABI + `malloc`/`free`) | `587.3 KiB` raw / **`143.3 KiB` Brotli** |
-| `purrfec_airgap_scalar.wasm` (`wasm32` portable scalar) | **`4.61 MiB`** (`SIMD128 == Scalar`) | $`\le 12,288\text{ B}`$ | `0 B` | **`0` imports** | `24` (`22` ABI + `malloc`/`free`) | `552.4 KiB` raw / **`137.1 KiB` Brotli** |
+| Condition | px/tile | Visible | Universal | Fast IPS / OLED |
+| --- | ---: | ---: | ---: | ---: |
+| Center | 58.3 | 50% | 110.85 · 20 · 12.6 | 116.68 · 19 · 15.4 |
+| Pan, zoom and tilt | 62.5 | 50% | 105.57 · 21 · 9.51 | 105.57 · 21 · 11.2 |
+| Off-center | 66.2 | 35% | 92.38 · 24 · 9.24 | 105.57 · 21 · 10.7 |
+| Pan, zoom and tilt | 71.9 | 35% | 71.52 · 31 · 7.48 | 79.18 · 28 · 8.82 |
+| Center | 74.3 | 25% | 73.90 · 30 · 9.06 | 85.27 · 26 · 7.41 |
+| Upper left | 75.2 | 25% | 69.28 · 32 · 7.63 | 79.18 · 28 · 8.51 |
+| Right | 72.9 | 25% | 69.28 · 32 · 5.89 | 79.18 · 28 · 6.76 |
+| Pan, zoom and tilt | 81.1 | 25% | 55.43 · 40 · 5.49 | 63.34 · 35 · 6.35 |
+| Center, 490 × 489 | 98.5 | 15% | 33.09 · 67 · 1.72 | 36.34 · 61 · 2.02 |
+| Interior | 98.3 | 15% | 31.67 · 70 · 1.69 | 35.19 · 63 · 1.97 |
+| Oblique, 25° | 98.9 | 15% | 22.62 · 98 · 3.48 | 20.92 · 106 · 3.93 |
+| Portrait, 378 × 634 | 128.2 | 15% | 41.83 · 53 · 1.15 | 44.34 · 50 · 1.29 |
+| Pan, zoom and tilt | 99.8 | 15% | 25.78 · 86 · 3.00 | 28.42 · 78 · 2.85 |
 
-- **Adversarial Input & Sanitizer Gate (`tests/airgap_tests.cpp` under Clang `ASan+UBSan -fno-sanitize-recover=all`):** `104,000` hostile/noise/glare/collinear/singular-homography camera & return-beacon frames across `8` concurrent threads + `1,000,000` hostile `38`-byte `SipHash-2-4` inner candidate trials: **`0` crashes, `0` OOB, `0` UB, `0` memory leaks, `0` false manifest latches, `0 / 1,000,000` false block accepts**.
+</details>
+
+### What if we hold scale constant?
+
+The [CLI crop experiment](USAGE.md#can-i-recover-the-photo-from-a-crop) discards the first four Universal frames, so the receiver has to recover the photo entirely from repairs. Each test uses the same unscaled images, with 64 pixels per tile. Only the size of the visible rectangle changes.
+
+| Centered view | Area | Anchors on frame 4 | Blocks on frame 4 | Captures to completion |
+| --- | ---: | ---: | ---: | ---: |
+| 1664 × 960 | 100% | 91 | 1,420 | 6 |
+| 832 × 480 | 25% | 23 | 259 | 21 |
+| 624 × 384 | 15% | 15 | 176 | 44 |
+
+The native scalar, AVX2 and AVX-512BW receivers and both WebAssembly modules agreed on every count shown and recovered identical bytes. Feeding PPM pixels directly to the decoder isolates the effect of cropping. A real camera also changes the focus, exposure and sampling grid.
+
+### Does Fast IPS / OLED always help?
+
+At 64.5 px/tile, Fast IPS / OLED needed seven captures to Universal's eight. On the 60 Hz display with a 60 FPS phone it needed 22 to Universal's 21. The extra bits on a sharp tile come with less error correction on some transitions.
+
+<details>
+<summary>Distance, close views and the small file at long range</summary>
+
+Each result gives **KB/s · captures to completion · FEC time in ms**. These JPEG transfers passed SHA-256.
+
+| Condition | px/tile | Visible | Universal | Fast IPS / OLED |
+| --- | ---: | ---: | ---: | ---: |
+| Medium distance | 22.0 | 100% | 88.68 · 25 · 3.56 | 88.68 · 25 · 3.70 |
+| 1280 × 800, 30 Hz | 45.0 | 100% | 138.56 · 16 · 17.5 | 110.85 · 20 · 16.0 |
+| 1080p desktop | 64.5 | 100% | 277.13 · 8 · 14.2 | 316.71 · 7 · 15.7 |
+| Close crop | 102.1 | 38% | 39.59 · 56 · 3.90 | 43.47 · 51 · 4.44 |
+| Tighter crop | 120.2 | 27% | 22.39 · 99 · 2.08 | 26.39 · 84 · 2.31 |
+
+At 12 px/tile with the whole display visible, a 4 KiB file plus its 64-byte manifest took `(4,096 + 64) / 8 = 520` source blocks. Both profiles recovered all 520 and passed SHA-256. Universal delivered 0.42 KB/s and Fast IPS / OLED delivered 0.43 KB/s.
+
+</details>
+
+<details>
+<summary>Phone timing, panel response and a larger file</summary>
+
+Each result gives **KB/s · captures to completion · FEC time in ms**. Hz refers to the display and FPS to the camera. All transfers passed SHA-256, and only the last row changes the file size.
+
+| Condition | px/tile | Visible | Universal | Fast IPS / OLED |
+| --- | ---: | ---: | ---: | ---: |
+| 1080 × 952, 18 FPS | 30.6 | 100% | 63.28 · 17 · 1.02 | 63.28 · 17 · 0.92 |
+| Retina, 30 Hz | 30.6 | 100% | 105.57 · 21 · 1.40 | 105.57 · 21 · 1.29 |
+| IPS, 30 Hz | 30.6 | 100% | 105.57 · 21 · 2.30 | 105.57 · 21 · 1.64 |
+| PenTile OLED, 30 Hz | 30.6 | 100% | 105.57 · 21 · 1.50 | 105.57 · 21 · 1.48 |
+| VA LCD, 18 ms, 30 Hz | 30.6 | 100% | 100.77 · 22 · 3.19 | 100.77 · 22 · 3.16 |
+| IPS, 60 Hz, 37.3 FPS | 30.6 | 100% | 92.38 · 24 · 4.90 | 79.18 · 28 · 4.55 |
+| VA LCD, 60 Hz, asynchronous | 30.7 | 100% | 43.47 · 51 · 4.71 | 37.58 · 59 · 6.42 |
+| IPS, 60 Hz, 60 FPS | 30.6 | 100% | 169.82 · 21 · 3.96 | 162.10 · 22 · 3.68 |
+| IPS, 30 Hz, 256 KiB | 30.6 | 100% | 109.87 · 89 · 1.73 | 109.87 · 89 · 1.75 |
+
+</details>
+
+<details>
+<summary>Blur, glare, tilt, occlusion, dimming and noise</summary>
+
+Each result gives **KB/s · captures to completion · FEC time in ms**. All these JPEG transfers passed SHA-256. PWM means the screen varies its brightness by switching on and off.
+
+| Condition | px/tile | Visible | Universal | Fast IPS / OLED |
+| --- | ---: | ---: | ---: | ---: |
+| Defocus, σ = 1.5 px | 30.6 | 100% | 17.19 · 129 · 4.62 | 17.46 · 127 · 4.55 |
+| 45° with barrel distortion | 27.8 | 100% | 82.11 · 27 · 4.36 | 82.11 · 27 · 3.65 |
+| 15% glare at level 254 | 30.6 | 85% | 71.52 · 31 · 3.11 | 71.52 · 31 · 3.27 |
+| 25% glare at level 254 | 30.9 | 75% | 39.59 · 56 · 3.02 | 51.56 · 43 · 2.65 |
+| Hand covers 30% | 30.5 | 70% | 82.11 · 27 · 1.86 | 82.11 · 27 · 1.61 |
+| OLED PWM, 240 Hz, 30% duty | 30.6 | 100% | 52.79 · 42 · 4.35 | 51.56 · 43 · 4.64 |
+| Sensor SNR 10 dB | 30.5 | 100% | 88.68 · 25 · 3.51 | 88.68 · 25 · 3.86 |
+
+</details>
+
+### What if the transfer hasn't finished?
+
+At 16 px/tile Universal collected 7,269 blocks. The photo and manifest require at least `ceil((59,437 + 64) / 8) = 7,438`. Another 169 would reach the source count, and the fountain may still need more independent repairs.
+
+For these **three incomplete transfers**, read each cell as **KB/s of progress · blocks collected · FEC time in ms**. No false accepts were reported. No final digest was available.
+
+| Condition | px/tile | Visible | Universal | Fast IPS / OLED |
+| --- | ---: | ---: | ---: | ---: |
+| Far, JPEG | 12.0 | 100% | 0.46 · 399 · 2.38 | 0.42 · 370 · 3.12 |
+| Distant, JPEG | 16.0 | 100% | 6.77 · 7,269 · 2.48 | 6.81 · 7,315 · 2.50 |
+| Defocus, σ = 2.0 px | 30.6 | 100% | 5.46 · 5,496 · 4.13 | 5.22 · 5,254 · 4.65 |
+
+Rates here use decimal KB and MB, while file and memory sizes marked KiB or MiB use powers of two. A capture is one camera image. FEC time covers error correction, only part of the work needed to ingest that image.
+
+## 2. How many bytes fit in a refresh?
+
+Look at three different counters. They answer three different questions.
+
+| Where | What is counted? |
+| --- | --- |
+| Sender `emitted_payload_bytes` | Nominal bytes for the selected profile and the active coarse layer |
+| Browser **Raw Goodput** | A fixed estimate per rendered frame times the measured render rate |
+| Completed file | Verified payload bytes divided by elapsed transfer time |
+
+The [renderer](../src/airgap_continuous.cpp) uses `q = frame_seq mod 4096`. Multiples of three, including zero, use `Sfar` and all other refreshes use `S0`. Both carry `S1` and `S2`, and `S-1` holds one pattern for four refreshes.
+
+| Profile | Nominal `Sfar` frame | Nominal `S0` frame | Browser estimate per frame |
+| --- | ---: | ---: | ---: |
+| Universal | 13,688 B | 14,568 B | 14,274 B |
+| Fast IPS / OLED | 15,176 B | 16,056 B | 15,762 B |
+
+For example, at 60 rendered frames per second the [browser](../web/app.mjs) estimates `14,274 × 60 = 856,440 B/s` for Universal. It updates the reading every eight rendered frames. Only the receiver can measure how much gets through.
+
+<details>
+<summary>Count the fresh eight-byte slices instead</summary>
+
+Count each data unit according to its [assignment](../codec_details.md#which-blocks-lit-the-four-patches). Omit descriptors, include the data part of a mixed `S2` tile, and count the two held `S-1` slices once at the start of each group of four.
+
+| Layer | What contributes slices? |
+| --- | --- |
+| `S-1` | Two `B8` data units per four refreshes |
+| `Sfar` | 16 `B8` data units alongside two descriptor fragments |
+| `S0` | Seven descriptors and 84 data units. Between 41 and 43 of the data units use `H16`, the rest `B8` |
+| `S1` | 10 or 11 descriptors. The remaining 185 or 184 units use `H16` |
+| `S2` | 17 descriptor tiles with eight data bytes each. The 373 ordinary tiles carry either 24 or 32 bytes on Universal and 32 on Fast IPS / OLED |
+
+Count one slice for `B8` and two for `H16` across all 4,096 values of `q`. The totals count scheduled positions, including repairs. Repeats, losses and dependent repairs can all reduce receiver progress.
+
+| Profile | `Sfar` refresh | `S0` refresh |
+| --- | ---: | ---: |
+| Universal | 1,707–1,710 slices | 1,816–1,821 slices |
+| Fast IPS / OLED | 1,893–1,897 slices | 2,002–2,008 slices |
+
+See the [bootstrap layout](../codec_details.md#7-how-can-you-start-in-the-middle) for the information that occupies the descriptor positions.
+
+</details>
+
+## 3. What does the channel test reproduce?
+
+[`airgap_channel_sim.cpp`](../tests/airgap_channel_sim.cpp) draws real sender frames, models the light reaching a camera and gives the resulting pixels to the receiver. It can mix three refreshes, change the exposure down the image, distort the geometry and add blur, glare or noise.
+
+A Release run on x86-64 with GCC 13.3.0 passed **all 12 scenarios**. The following counts describe that run. The assertions in the test define success.
+
+<details>
+<summary>Scenarios 1–9. Which exposures made it through?</summary>
+
+The first eight use 1920 × 1080 RGB captures. Only case 8 uses Fast IPS / OLED. All nine compare recovered bytes, the manifest digest and the display profile against the sender.
+
+| Case | File | Main impairment | Captures | Decoded units |
+| --- | ---: | --- | ---: | ---: |
+| 1 | 48 KiB | Two refreshes mixed equally, starting at frame 1 | 30 | 4,736 |
+| 2 | 4 KiB | Three refreshes mixed equally | 41 | 583 |
+| 3 | 48 KiB | Rolling transition over rows 28% to 72%, 24 px shear | 4 | 4,092 |
+| 4 | 48 KiB | 16% previous image, 0.65 refresh per capture | 6 | 3,856 |
+| 5 | 24 KiB | Gaussian blur σ = 0.78 camera px, 5% previous image | 4 | 1,958 |
+| 6 | 48 KiB | Display gamma 2.4, camera gamma 1.9, equal blend | 7 | 3,793 |
+| 7 | 32 KiB | 45° tilt, barrel coefficient −0.26, moving glare | 18 | 2,533 |
+| 8 | 96 KiB | Glare and 90 intervening noise images | 97 | 7,274 |
+| 9 | 12 KiB | 1280 × 720, `distance_scale = 1.85`, 35% next image | 4 | 894 |
+
+Case 8 begins with two views of the display. The next 45 images contain dark noise and 45 contain full-range noise. All 90 returned `AIRGAP_NEED_MORE` with zero decoded units, then five more views of the display finished the file.
+
+A decoded unit is one checked inner codeword, which in these tests can supply one or two data blocks. Descriptor units and repeated blocks also affect the count. In case 1 the receiver credited 1,849 of the 4,736 units to [interference cancellation](../codec_details.md#which-interference-can-we-subtract).
+
+</details>
+
+<details>
+<summary>Scenarios 10 and 11. Can the sender stop, and what survives an interruption?</summary>
+
+| Case | Experiment | Result |
+| --- | --- | --- |
+| 10 | 48 KiB with a return camera, 640 × 360 return image, 55% scale and σ = 1.15 px blur | 12 forward frames and 12 return images for each profile. Both senders stopped |
+| 11A | 48 KiB, 60 Hz VA LCD with exponential 4 ms rise and 18 ms fall, both starting parities | 29 captures each, within the limit of 30 |
+| 11B | 64 KiB, six distant views, 30 noise images, four medium views, then close views | 315 blocks after the distant views, 593 after the medium views. Complete at capture 46 |
+| 11C | 1,500 grayscale images at 320 × 240, equally split among noise, checkerboards and noisy patterns | All returned `AIRGAP_NEED_MORE`. Zero units accepted |
+
+Case 11C measures whether data got through. The test makes no assertion about how many potential landmarks the detector found.
+
+</details>
+
+### Can the receiver follow an unknown scale?
+
+Each run of case 12 starts a fresh Universal receiver. It knows the camera dimensions and sees pairs of equally weighted refreshes, but has to infer the display scale. All **64 of 64** files matched byte for byte.
+
+| Camera model | Completed | Simulated MB/s |
+| --- | ---: | ---: |
+| 4° tilt, σ = 0.35 px, 4% ambient light | 16/16 | 0.0019–0.369 |
+| Gamma 2.6 and 1.8, 12% ambient light | 16/16 | 0.0013–0.369 |
+| Blur σ = 1.15 px, 25% ambient light | 16/16 | 0.0004–0.184 |
+| 45° tilt, 4% ambient light | 16/16 | 0.0010–0.197 |
+
+#### What are the 16 scales, and how is the rate computed?
+
+The requested scales are equally spaced on a logarithmic axis from 0.19 to 2.0, a ratio of about 10.53. The simulator pads for geometry, rounds dimensions to even numbers and limits each axis to 4,096 pixels.
+
+```math
+s_j = 0.19\left(\frac{2.0}{0.19}\right)^{j/15},
+\qquad j = 0,\ldots,15.
+```
+
+The file size varies from 384 bytes to 48 KiB with scale and impairment. The capture budget is 64, 120 or 220 pairs. At an assumed 30 captures per second, $`B`$ file bytes recovered in $`n`$ captures give
+
+```math
+R = \frac{30 B}{10^6 n}\quad\text{MB/s}.
+```
+
+This measures progress in simulated camera time. The CPU time spent drawing and processing the images is a separate measurement.
+
+## 4. Can the camera recover after a pause?
+
+A jump of 202 display frames lasts about 3.37 seconds at 60 Hz. The receiver must find the right [frame number](../codec_details.md#3-which-frames-did-the-camera-see) before it can tell which data each tile carries. A precise fit to the bullseyes alone is insufficient.
+
+In the **portrait reference run**, the camera saw about 32.5 px/tile at 1080 × 1920, with display levels of 81–246 on an eight-bit scale. All captures locked at 25°, 35°, 45° and 50° pitch. At 50° that included the first image, with **10/10** locks, **0.120–0.157 px** root-mean-square reprojection error and **12** rejected units in total.
+
+On a jump to an `S0` refresh, the reference decoder reported 3, 0, 91 and 195 units on `S-1`, `Sfar`, `S0` and `S1` respectively. The tilted 50° view yielded 84 on `S0` and 181 on `S1`. The jump measurements recorded zero or one rejection and a representative 1.31 ms of FEC work.
+
+<details>
+<summary>Repeat the offset portrait test and read the acceptance criteria</summary>
+
+The [native test](../tests/airgap_tests.cpp#L693) projects a 28 KiB transfer with 3° yaw, a 118 px horizontal offset and a 98.9% / 1.1% exposure blend. It starts the counter at 4,201 and adds 5, 5, 5 and 202. The fourth capture therefore uses frame 4,418, whose low 12 bits give `q = 322`.
+
+Here are the diagnostics from the GCC run of that test. These counts depend on the crop.
+
+| Pitch | Captures with ≥70 anchors | `S0` units at jump | `S1` units at jump |
+| --- | ---: | ---: | ---: |
+| 25° | 9/9 | 84 | 180 |
+| 35° | 9/9 | 82 | 176 |
+| 45° | 9/9 | 79 | 170 |
+| 50° | 10/10 | 78 | 167 |
+
+The test requires at least 95% lock, at most 0.60 px RMS error per capture and evidence of at least one cropped tile during the run. At the jump it requires `fseq_delta == 202`, at least 40 `S0` units and at least 80 `S1` units. It allows at most 35 cumulative rejections and 16 captures to recover the exact bytes.
+
+At 45° it also compares status, anchor count and decoded unit count with the scalar receiver. The [JavaScript test](../bindings/wasm/test_node.mjs#L733) exercises the two WebAssembly modules at 42°.
+
+</details>
+
+## 5. What does one frame cost?
+
+[`test_node.mjs`](../bindings/wasm/test_node.mjs#L482) times `ingestFrame` on precomputed RGBA images. The interval includes copying into WebAssembly and reading frame statistics. It excludes the camera, canvas readback, worker messaging and rendering the source image.
+
+These are **reference means** on x86-64, Node.js 24.8.0 with V8 and WASM SIMD128, pinned to one logical CPU with `taskset -c 48`. Machine load, CPU placement and the JavaScript engine affect the result.
+
+| Receiver state | Mean per capture | Three search means | Test limit |
+| --- | ---: | --- | ---: |
+| Locked, 1080 × 768 | **2.50 ms** | — | 2.60 ms |
+| Unlocked, 1080 × 1920 random noise | **4.23 ms** | 5.07, 3.22, 4.40 ms | 6.00 ms |
+| Unlocked, 1080 × 1920 dense clutter | **3.92 ms** | 5.17, 2.72, 3.89 ms | 6.00 ms |
+
+During a [cold search](../simd_details.md#why-does-the-cost-vary-every-three-captures) the receiver rotates some work over three captures. Each of the three means and the overall mean must meet the limit. A single slow call can exceed it.
+
+<details>
+<summary>How does the test warm up and time the receiver?</summary>
+
+- **Locked.** Two warm-up receivers each take eight images of a 796 × 460 display centered in a 1080 × 768 image. A fresh receiver reads a 40 KiB file from up to 16 captures starting at display frame 65,530.
+- **Unlocked.** The test resets the receiver for each of two images, one with random noise and one with a repeating 24 × 24 pattern. It makes six warm-up calls and times 18 calls on that image.
+
+The locked mean excludes the first call and includes the call that completes the file. For the unlocked means, grouping every third call gives six samples per search mean. Every timed unlocked result must have zero anchors and zero decoded units.
+
+Check the Node process exit status. The script prints its rollover result before [testing the 2.60 ms limit](../bindings/wasm/test_node.mjs#L500), so the same run can pass byte recovery and fail the timing check.
+
+The [native CLI](../tools/airgap_cli.cpp#L74) answers another question. `airgap_cli bench` times **both** rendering and ingesting 1664 × 960 RGBA frames in memory. It reports average time per frame after initialization for a 128 KiB file on each profile, with a 64-frame limit.
+
+</details>
+
+On your phone, use **Copy Diagnostics** to compare `cam.grabMs` with `cam.lockedWasmMs` and `cam.unlockedWasmMs`. The app splits these averages at four detected anchors. The 70-anchor criterion above belongs to the tilted portrait test.
+
+## 6. How much space does it take?
+
+For a receiver configured for **1080 × 768 and a 65,472-byte file limit**, the [workspace query](USAGE.md#run-a-c99-round-trip) returns **4,832,000 bytes** (4.61 MiB). The test budget is 4.80 MiB. Allocate on a 64-byte boundary and query again when changing the limits.
+
+This arena excludes the application's input pixels, output copy and runtime overhead. A single tightly packed RGBA frame at that size costs another `1080 × 768 × 4 = 3,317,760` bytes.
+
+### Native library
+
+Both x86-64 shared builds export 22 of 22 `AIRGAP_4.0` C functions. The audited AirGap objects have zero bytes of mutable `.bss`. The native tests check for zero heap allocations on the hot path.
+
+| Release compiler | Largest reported stack frame | Function |
+| --- | ---: | --- |
+| GCC 13.3.0, `-O3` | 3,952 B | `ingest_continuous_frame` |
+| Clang 20.1.8, `-O3` | 4,248 B | `ingest_continuous_frame` |
+
+The audit limits each reported function to 12,288 bytes. Nested calls can use more stack in total.
+
+### WebAssembly
+
+Both freestanding modules have **zero imports**. Each exports 24 functions (the 22 C functions, `malloc` and `free`) plus linear memory. The [loader](../bindings/wasm/airgap.mjs) needs just one of the two.
+
+| Module | Raw size | Brotli quality 11 |
+| --- | ---: | ---: |
+| `purrfec_airgap_simd128.wasm` | 608,372 B (594.1 KiB) | 148,883 B (145.4 KiB) |
+| `purrfec_airgap_scalar.wasm` | 572,638 B (559.2 KiB) | 142,478 B (139.1 KiB) |
+
+These are reference artifacts. The compiler, optional `WASM_OPT` step and compressor can change the exact sizes. Download size says little about how much memory a running receiver needs.
+
+## 7. How can I check my build?
+
+From the repository root, follow the [build prerequisites](USAGE.md#build-and-link-the-library). On Linux, build a shared library so the binary audit can inspect the exported symbols.
+
+```bash
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON
+cmake --build build --parallel
+./build/airgap_cli info
+./build/airgap_cli bench
+ctest --test-dir build --output-on-failure -V
+python3 -B tests/audit_airgap.py --build-dir build --require-shared
+python3 -B scripts/verify_perf_gates.py --self-test --check-source .
+```
+
+[`airgap_tests.cpp`](../tests/airgap_tests.cpp#L895) also exercises eight threads with 100,000 camera inputs and 4,000 return-beacon inputs. None produced a data unit, block, completed file or detected return beacon. A separate check passes each of a million pseudorandom 38-byte arrays to both the data and `Boot142` validators, with zero accepts.
+
+These counts describe the tested inputs. See the [mathematical model](../math.md) for the assumptions behind a 40-bit tag and the effect of testing several candidates.
+
+<details>
+<summary>Build and audit both WebAssembly modules</summary>
+
+Set up the [WASI toolchain and Wirehair checkout](USAGE.md#build-the-browser-app). The binary checks need LLVM tools capable of disassembling WebAssembly. The last two commands use Node.js and the TypeScript compiler.
+
+```bash
+bash scripts/build_wasm.sh build/wasm
+python3 -B tests/audit_airgap.py \
+  --wasm-module build/wasm/purrfec_airgap_simd128.wasm \
+  --wasm-obj-dir build/wasm/_obj_simd128 --expect-simd128
+python3 -B tests/audit_airgap.py \
+  --wasm-module build/wasm/purrfec_airgap_scalar.wasm \
+  --wasm-obj-dir build/wasm/_obj_scalar --forbid-simd128
+node bindings/wasm/test_node.mjs build/wasm
+tsc --noEmit --strict bindings/wasm/airgap.d.ts
+```
+
+The Node test checks both profiles, scalar and SIMD128 agreement, a return beacon, joining mid-transfer, frame-number rollover, camera geometry and timing. For a browser check, run the [loopback](USAGE.md) and inspect the diagnostics on the device you intend to use.
+
+</details>

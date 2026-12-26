@@ -1,0 +1,489 @@
+# How AirGap reads a moving display
+
+Suppose the shutter opens halfway through one image and closes halfway through the next. Can you recover anything from that blend?
+
+**Yes.** One image can put its message in a top-to-bottom difference and the other in a left-to-right difference. AirGap also sends bigger patterns that a camera can read when the fine detail blurs away.
+
+[Work a blend by hand](#1-read-two-signs-by-hand) · [Find the screen](#2-where-on-the-screen-am-i) · [Tell time](#3-which-frames-did-the-camera-see) · [Read the layers](#4-what-survives-as-you-step-back) · [Combine evidence](#5-how-much-should-we-trust-a-sign) · [Correct errors](#6-how-do-224-signs-become-bytes) · [Join late](#7-how-can-you-start-in-the-middle) · [Recover the file](#8-how-does-a-crop-yield-the-whole-file)
+
+## 1. Read two signs by hand
+
+Take a 4 × 4 pixel square from the [sample photo transfer](README.md#quick-start). It contains four 2 × 2 patches. Call their brightnesses `a`, `b`, `c` and `d` in reading order.
+
+```text
+a b     a + b − c − d     top minus bottom
+c d     a − b + c − d     left minus right
+        a − b − c + d     checkerboard
+```
+
+Each difference ignores a common background. Adding ten to all four values adds ten twice and subtracts it twice. That lets us look at a tiny detail even though several coarser patterns are underneath it.
+
+Here are the changes in **linear light** for that square, in units of the finest layer's amplitude. We leave out rounding for now.
+
+| Display image | a | b | c | d |
+| --- | ---: | ---: | ---: | ---: |
+| Frame 0 | +1 | 0 | −1 | 0 |
+| Frame 1 | −1 | +1 | 0 | 0 |
+| Equal exposure to both | 0 | ½ | −½ | 0 |
+
+AirGap sends the first sign as a top–bottom difference on even frames and a left–right difference on odd frames. Each full-strength difference is twice the sign, so divide by two.
+
+```text
+Even sign    (0 + ½ − (−½) − 0) / 2 = +½
+Odd sign     (0 − ½ + (−½) − 0) / 2 = −½
+Checker      (0 − ½ − (−½) + 0) / 2 =  0
+```
+
+Both first signs are readable at half strength. **The checkerboard disappeared.** Both frames use it for a second sign, and here the two signs disagree.
+
+Suppose error correction elsewhere in frame 0 recovers its checker sign as `+1`. Subtracting its contribution from the blend leaves `0 − ½ × (+1) = −½` for frame 1. This is successive interference cancellation, or **SIC**.
+
+<details>
+<summary>Where are those four numbers in the Quick Start images?</summary>
+
+With Universal and the supplied JPEG, start at pixel `(76, 16)`, counting from zero at the top left. Read one color channel at that point, two pixels to the right, two down and two along both axes. Each patch is a solid gray.
+
+| PPM | a | b | c | d |
+| --- | ---: | ---: | ---: | ---: |
+| `frame_00000.ppm` | 179 | 165 | 150 | 165 |
+| `frame_00001.ppm` | 150 | 179 | 165 | 165 |
+
+Convert each value `g` to `round(4096 × (g / 255)^2.2)`. The levels 150, 165 and 179 become 1275, 1572 and 1880. Average the two rows in that space to get `(1577.5, 1726, 1423.5, 1572)`.
+
+Divide the three differences by `2 × 1946 × 0.155`, including the default display swing and the fine-layer amplitude. You get roughly `+0.511`, `−0.492` and `0`. Averaging the original bytes would model the wrong part of the camera pipeline.
+
+Tile 1 starts at `(64, 0)`. Within it, `(12, 16)` is in cell column 1, row 2. The [cell order](#how-do-the-layers-fit-in-one-brightness-value) puts that cell at index 17, just after the 16 cells in the first two rows.
+
+Our square is its upper-right quadrant, number 1. That gives position `4 × 17 + 1 = 69` in both of the tile's finest codewords. We'll [follow those bytes](#which-blocks-lit-the-four-patches) back to the JPEG.
+
+</details>
+
+A single sign tells us almost nothing about the file. AirGap sends **224 signs together** as a codeword, also called a unit. The receiver needs to find the unit on the screen, work out when it appeared and estimate how much to trust each sign.
+
+## 2. Where on the screen am I?
+
+Divide the 1664 × 960 display into 26 columns and 15 rows of 64 × 64 **tiles**. In the first 14 rows, every group of two by two tiles meets at a bullseye. That gives 13 × 7 = 91 landmarks, called **hubs**.
+
+| Part | What to look for | What the receiver learns |
+| --- | --- | --- |
+| Bullseye | Dark center, bright ring and dark rim in a 32 × 32 square | A center and a local scale, even when rotated |
+| Static collar | Eight fixed light or dark cells | Where this group of hubs lies, plus local black and white references |
+| Dynamic collar | Eight more cells alternating with the fixed cells | Which frames contributed light here |
+| Tile | 56 usable 8 × 8 cells out of 64 | Data and repeated descriptions of the transfer |
+
+Here is the center of one group of four tiles. Each character represents an 8 × 8 cell. The lines mark the tile boundaries.
+
+```text
+· S T │ S T ·       S   static reference
+T B B │ B B S       T   timing signal
+S B B │ B B T       B   part of the circular bullseye
+──────┼──────       ·   data
+T B B │ B B S
+S B B │ B B T
+· T S │ T S ·
+```
+
+Read the collar clockwise from the first `S` on the top edge. Each tile gives up four bullseye cells and four collar cells, leaving `64 − 8 = 56` for data. The bottom row of the display has no hubs, but it keeps the same 56-cell layout.
+
+### Can one bullseye give you an address?
+
+Try hubs 0 and 63, numbered left to right, then top to bottom. Both have the same eight static signs, `− + − + + + + −`. To tell them apart, look at their neighbors.
+
+The receiver first finds nearby centers whose spacing fits a grid. It grows a patch by following local one-hub steps, then scores possible placements and quarter turns against the **whole patch** of static collars. A repeated pattern of circles in the background has to pass this test too.
+
+An ordinary fit needs at least four usable centers with spread in two dimensions. The receiver estimates a projective map from display to camera, rejects poor matches and refines positions at the predicted hubs. It interpolates the remaining offsets on the 13 × 7 grid to follow smooth lens distortion.
+
+<details>
+<summary>What changes with tilt, distance or a moving camera?</summary>
+
+At an angle the circles look like ellipses. The center search checks radial transitions in eight directions and allows weak responses on the short axis when the other directions support the shape. Building the patch locally helps when hubs near the top look much closer together than those near the bottom.
+
+For very small inputs, up to 600 × 360, a separate search can match the light and dark collar pattern across as many as `91 × 8 = 728` static cells. This can work after individual rings have blurred together.
+
+Once a map is available, the next capture can refine predicted positions first. Tracking can survive a change of capture size at nearly the same aspect ratio. A failed fit sends the receiver back to searching.
+
+</details>
+
+All four outside corners can be missing. A small sharp crop with several rows of landmarks can work better than a larger strip showing just one row. See the [crop measurements](docs/BENCHMARKS.md) for examples and limits.
+
+## 3. Which frames did the camera see?
+
+The sender numbers its images with a 32-bit counter `t`. The collar repeats every 4096 images. Write `q = t mod 4096 = 8e + r`, where `r` selects one of eight patterns and `e` selects one of 512 groups.
+
+At a hub, subtract the midpoint of the two static reference levels. For this example, divide by their half-difference so a full-strength cell reads ±1. Undo a fixed pattern of sign flips on the eight dynamic cells.
+
+Here are the first two rows of the Hadamard matrix `H8` and what happens if the exposure spans them in group zero.
+
+```text
+Row 0       +1  +1  +1  +1  +1  +1  +1  +1
+Row 1       +1  −1  +1  −1  +1  −1  +1  −1
+75% / 25%   +1  +½  +1  +½  +1  +½  +1  +½
+```
+
+Multiply the blend by row 0 and average to get `6/8 = 0.75`. Multiply by row 1 and average to get `2/8 = 0.25`. The other six rows give zero in this ideal example.
+
+In the [receiver's light units](math.md#2-how-do-the-collars-tell-time), a full-strength collar cell has magnitude about 0.96. That scales both row scores by the same factor. Their ratio still gives three parts of frame 0 to one of frame 1.
+
+A group adds a further sign flip that depends on the hub and `e`. The receiver tries group numbers and looks for row scores that agree across hubs. It can distinguish frame 1 from frame 9 even though both use row 1.
+
+### What if the exposure changes halfway down the screen?
+
+A rolling shutter exposes different rows at different times. The receiver smooths the row scores over neighboring hubs and allows the local strongest frame to differ by one from the overall peak. It estimates three weights for the main frame, the stronger adjacent frame and the remaining neighbor.
+
+For each tile, the receiver takes timing from a nearby reliable hub and estimates local reference levels and noise from surrounding collars. A tile too far from good timing, badly saturated or outside the image can be skipped. The camera never needs a shared clock with the display.
+
+<details>
+<summary>Why might a 75% / 25% exposure read as 76% / 24%?</summary>
+
+The [local timing estimator](src/airgap_continuous.cpp#L2295) gives the hub itself twice the weight of each of its eight immediate neighbors. Imagine all nine see the same noiseless blend. The signed scores in receiver units are `0.96 × 0.75 = 0.72` and `0.96 × 0.25 = 0.24`.
+
+The receiver estimates noise from the five rows outside the main frame and its two neighbors. It uses a minimum noise estimate of 0.035 and subtracts 45% of that estimate from each neighboring frame's score, stopping at zero. This discourages a small fluctuation from looking like a second exposure.
+
+```text
+Main frame          0.72
+Stronger neighbor   0.24 − 0.45 × 0.035 = 0.22425
+Other neighbor      0
+Main fraction       0.72 / (0.72 + 0.22425) ≈ 0.763
+```
+
+The reported `estimated_blend_alpha` averages the stronger neighbor's fraction over usable hubs and `estimated_ghost_beta` averages the weaker one's. Either adjacent frame can be the stronger one.
+
+</details>
+
+<details>
+<summary>How does tracking recover after a long pause?</summary>
+
+With confirmed timing and at least 16 usable collars, the receiver first tries groups from two behind to twelve ahead. A peak must stand out from unused rows **and** have support across the visible hubs. A few bright outliers can give a large sum with poor agreement.
+
+If the short search fails, the receiver scores all 512 groups. It unwraps the winning 12-bit value against a recent reference and can accept a forward jump of up to 1500 images, or 25 seconds at 60 Hz. A repeated transfer descriptor supplies the full counter.
+
+A jump of 202 images is about 25 groups, outside the short search but comfortably inside the counter check. See the [tracking measurements](docs/BENCHMARKS.md) and [coherence test](math.md).
+
+</details>
+
+## 4. What survives as you step back?
+
+Squint at the four patches in the example and the differences become hard to see, but their **mean** survives. AirGap builds up the picture by adding detail whose mean is zero over its parent region. Reading the picture in reverse gives a sequence of averages and differences, much like a Haar wavelet transform.
+
+The codec calls each scale a **shell**. The sender draws the same schedule at every distance.
+
+Two shells take turns in the coarse cells. If `q` is divisible by three the sender draws `Sfar`, otherwise it draws `S0`. Both `q = 4095` and `q = 0` are far frames at the wrap.
+
+| Shell | How one codeword fits | Units when present | What the camera reads |
+| --- | --- | ---: | --- |
+| `S-1` | 8 × 14 tiles × 2 signs | 3 | Two broad means per tile, held for four frames |
+| `Sfar` | 4 × 4 tiles × 14 signs | 18 | Groups of four usable cells carrying the same sign |
+| `S0` | 2 × 2 tiles × 56 signs | 91 | One sign per 8 × 8 cell |
+| `S1` | 2 tiles × 56 cells × 2 signs | 195 | Two diagonal differences between 4 × 4 quadrants |
+| `S2` | 1 tile × 56 cells × 4 signs per word | 780 | Two separate words per tile from the 2 × 2 patches |
+
+For `S-1` the receiver waits for at least 168 nonzero observations out of 224 before attempting a decode. For `Sfar` the cutoff is 140. Missing signs contribute zero evidence.
+
+Closer in, `S0` needs all four tiles around a hub and `S1` needs both tiles of a pair. The receiver starts trying `S1` at an estimated 21 camera pixels per tile and `S2` at 42.5. These thresholds limit work, while focus, motion and reflections determine how many units pass.
+
+A close crop can lose an entire band of `S-1` yet keep many independent `S2` words. Step back and the opposite can happen. Either way, each accepted data word contributes to the same file.
+
+### How do the layers fit in one brightness value?
+
+Number the usable cells of a tile in the order the encoder visits them, then split them into two groups of 28. Call the broad sign for one group `h`, the coarse sign in one of its cells `s` and the mean of all 28 coarse signs `m`.
+
+```text
+Cell level          0.115 × h + 0.400 × (s − m)
+Quadrant changes    0.330 × (u, v, −v, −u)
+Patch changes       0.155 × (x × direction + y × checker) / 2
+```
+
+Here `u` and `v` are two `S1` signs. Subtracting opposite quadrants gives `0.660 × u` or `0.660 × v`.
+
+Averaging all four quadrants recovers the cell level because their changes sum to zero. Averaging all 28 cell levels recovers `0.115 × h`.
+
+The two `S2` signs `x` and `y` come from the first and second words, called `Sub0` and `Sub1`. The direction is `(+,+,−,−)` on even frames and `(+,−,+,−)` on odd frames. The checker is always `(+,−,−,+)`.
+
+With `x = y = +1` on frame 0 you get exactly the first row of our [opening example](#1-read-two-signs-by-hand).
+
+<details>
+<summary>How does the sender turn this sum into pixels?</summary>
+
+Clip the signed sum to [−1, 1], scale by 4096 and round to an integer `p`. Use the configured modulation depth to set the swing. With the default depth of 0.40 the swing is 1946.
+
+```text
+swing = round(1946 × clamp(depth / 0.40, 0.25, 1))
+light = clamp(2048 + floor(p × swing / 4096), 48, 3994)
+gray  ≈ round(255 × (light / 4096)^(1 / 2.2))
+```
+
+The receiver applies a 2.2 power law to each channel and combines the linear values with weights 1, 2 and 1 for red, green and blue. Alpha is ignored.
+
+Clipping, a panel with a different response curve, a blurred edge or a sampling error can all disturb the cancellation. The receiver estimates reliability before deciding which signs to use.
+
+</details>
+
+<details>
+<summary>Which tiles belong to each word?</summary>
+
+Number rows, columns and words from zero. Within a tile, visit 2 × 2 groups of cells in reading order, then cells within each group in reading order. Skipping the eight reserved cells means four successive usable cells near a hub can straddle two groups.
+
+- `S-1` covers rows 0–13 in bands starting at columns 1, 9 and 17. The sender uses the first frame number in the four-frame group throughout.
+- `Sfar` uses blocks starting at columns 1, 5, 9, 13, 17, 21 and rows 0, 5, 10. Gaps carry no `Sfar` data.
+- `S0` visits the four tiles around a hub in reading order.
+- `S1` pairs tiles horizontally on even frames. For eight-byte fountain blocks, odd frames pair vertically through row 13 and horizontally across row 14. Larger blocks use horizontal pairs on every frame.
+- `S2` words `2i` and `2i + 1` belong to tile `i = 26 × row + column`. Both use the same quadrant order.
+
+</details>
+
+### Why are there two display settings?
+
+On a slow panel the checker pattern can persist into the next frame, where another sign uses that same pattern. Universal gives that word extra redundancy on alternating data positions. Fast IPS / OLED spends those bits on payload.
+
+| Tile | `Sub0` | `Sub1` | Data in both words |
+| --- | --- | --- | ---: |
+| Universal, even `i + r` | `H16` | `H16` | 32 B |
+| Universal, odd `i + r` | `H16` | `B8` | 24 B |
+| Fast IPS / OLED | `H16` | `H16` | 32 B |
+| Bootstrap tile, either setting | `Boot142` | `B8` | 8 B |
+
+The last row takes precedence. Universal averages 28 bytes over its two ordinary assignments. A real frame includes bootstrap tiles, so multiplying 28 by 390 will overstate the file data.
+
+## 5. How much should we trust a sign?
+
+A faint positive reading and a clear positive reading both suggest bit zero. A decoder can use the difference in confidence. A **log-likelihood ratio** (LLR) is positive for a likely zero, negative for a likely one and zero when the decoder has no preference.
+
+For a measured difference `y`, the receiver uses a Wiener weight. Let `A` be the amplitude of this measurement, `w` the target exposure fraction, `i` the remaining interfering fraction and `σ` the noise estimate for this shell.
+
+```text
+weight = 2 × A × w / max(0.0001, σ² + (A × i)²)
+score  = weight × y
+```
+
+Try `A = 0.4`, `w = 0.75`, `i = 0.25` and `σ = 0.1`. A reading of 0.2 gives `0.6 / (0.01 + 0.01) × 0.2 = 6`.
+
+If we recover the interfering sign as −1, it contributed −0.1. Removing it leaves 0.3 and the revised score is `0.6 / 0.01 × 0.3 = 18`.
+
+After quantizing these scores, AirGap adds weighted readings for the **same** position in the same word across captures, with saturation. This is maximum-ratio combining (MRC). Two weak views can support each other, or opposing evidence can cancel.
+
+### Which interference can we subtract?
+
+The receiver re-encodes accepted units to recover the signs the sender drew. It can then subtract an estimated contribution where the units overlap in the image or in time.
+
+- A decoded `Sfar` word can help recover `S0` when the shutter spans the change of schedule. The receiver also keeps coarse samples from an earlier view for a second attempt.
+- When `S1` keeps the same horizontal pairing for large blocks, a decoded main word can help recover the alternate exposure.
+- On `S2`, the two directions separate adjacent `Sub0` signs. A verified checker word can help recover the other frame's `Sub1`, just as in our example.
+
+Unknown terms stay in the noise model where possible. The three-weight model is an approximation. It cannot undo arbitrary motion or a long, nonlinear display response.
+
+### Why doesn't one bright reflection set the scale?
+
+Suppose eight nonzero accumulated scores are `−4, 4, 4, 4, 4, 4, 4, 100`. Dividing everything by the largest magnitude would give a single outlier most of the available range.
+
+AirGap estimates a typical magnitude with a **Winsorized L1 mean**. Winsorizing means limiting extreme values while computing the mean.
+
+1. Average the absolute values, ignoring zeros. Here `128 / 8 = 16`.
+2. Cap each magnitude at three times that mean and average again, rounding down. Here `floor((28 + 48) / 8) = 9`.
+3. Scale the **original** magnitudes by approximately `128 / 9`, truncate, cap at 448 and restore each sign.
+
+The ordinary readings become ±56 and the outlier becomes 448. Zeros stay zero. The result still distinguishes strong from weak readings without making all the ordinary signs nearly indistinguishable from erasures.
+
+## 6. How do 224 signs become bytes?
+
+AirGap uses a hybrid Reed–Muller and polar code, `RM-Polar`. Of its 256 input positions, some hold information and the rest are **frozen** at zero. Each profile chooses a fixed set of positions and transmits 224 coded signs.
+
+| Profile | Information before the check | With the 40-bit check | What fits |
+| --- | ---: | ---: | --- |
+| `B8` | 64 bits | 104 bits | One eight-byte slice or half of a split descriptor with its label |
+| `Boot142` | 102 bits | 142 bits | One transfer descriptor |
+| `H16` | 128 bits | 168 bits | Two consecutive eight-byte slices |
+
+The sender appends the low 40 bits of a keyed `SipHash-2-4` result. It then whitens the information and check bits by XORing them with a reproducible bit stream. Whitening helps keep a file full of identical bytes from producing the same visual pattern everywhere.
+
+### What does the polar transform do?
+
+Start with four bits `(a, b, c, d)`. For each pair, XOR the right bit into the left. Repeat with pairs two positions apart.
+
+```text
+Input             a              b       c       d
+Distance 1        a⊕b            b       c⊕d     d
+Distance 2        a⊕b⊕c⊕d        b⊕d     c⊕d     d
+```
+
+With `(0, 1, 1, 0)` this gives `(0, 1, 1, 0)`. Change just `d` to 1 and the result becomes `(1, 0, 0, 1)`. That one input bit affects every output.
+
+The choice of information positions determines how far a change spreads. AirGap fills them in increasing order, least significant bit first within each whitened byte. It then applies the transform at distances 1, 2, 4, …, 128.
+
+The last 32 inputs are frozen. Since the transform only adds from right to left, the last 32 outputs are zero too. Leaving them off is **tail shortening**.
+
+Displayed position `p` reads output `(93p + 17) mod 224`. A zero becomes +1 and a one becomes −1.
+
+The receiver undoes this permutation and inserts strong positive scores of 4096 for the known tail. A missed sign elsewhere gets a score of zero.
+
+### How does the decoder choose among plausible answers?
+
+First it tries a single path through the code tree, using each decision to combine the remaining scores. A run of frozen bits, a run of information bits, a repetition code or a single parity check can be solved as a group. This is fast simplified successive cancellation (**Fast-SSC**).
+
+If the first candidate fails its check, the receiver can retry with up to eight paths (**Fast-SSCL**) when enough reliable signs and retry budget remain. It favors paths that disagree least with reliable observations. A wrong decision early in one path may still be corrected on another.
+
+Suppose a check requires an even number of ones but the hard decisions are `1 0 1 1`. If the magnitudes are `80 70 3 45`, the cheapest way to fix the parity is to flip the third bit. A list can also keep alternatives in case that locally cheap choice is wrong.
+
+<details>
+<summary>What exactly does a successful check establish?</summary>
+
+The receiver reverses whitening and recomputes the tag. For data, the tag input includes the payload, its bit length, a domain label, the eight-bit session epoch, the canonical 12-bit frame number, the shell, the word index and the inner profile. The canonical frame for `S-1` is the start of its four-frame group.
+
+The sender uses separate keys for data checks, bootstrap checks and their whitening streams. The keys are built in, so **anyone with the codec can generate valid units**. Use separate encryption for privacy and a trusted signature when the sender's identity matters.
+
+In a random-error model, a wrong candidate matches a uniform 40-bit check with probability `2^-40`. For eight candidate checks the union bound gives at most `8 × 2^-40 = 2^-37`. Count additional attempts, timing hypotheses and later captures separately under the same [mathematical assumptions](math.md#6-what-is-the-false-accept-bound).
+
+</details>
+
+[Information masks and checks](src/kernels/airgap_v4_polar.hpp) · [Encoding and decoding the display](src/airgap_continuous.cpp)
+
+## 7. How can you start in the middle?
+
+The receiver needs the length and seed to interpret a fountain packet and the full frame number to give it the right address. The sender repeats a small **bootstrap descriptor** at locations that depend only on the last three frame bits. Both display settings put it in the same places.
+
+| Descriptor bits | Width | Meaning |
+| --- | ---: | --- |
+| 0–25 | 26 | File length plus 64 bytes |
+| 26–57 | 32 | Effective fountain seed |
+| 58–89 | 32 | Display frame number |
+| 90–97 | 8 | Session epoch |
+| 98–101 | 4 | `0x5` for Universal or `0x6` for Fast IPS / OLED |
+
+A `Boot142` word carries all 102 bits and their check. Its whitening and tag context use the three known timing bits. The receiver can therefore validate the descriptor before it knows the session epoch or the high bits of the frame number.
+
+For the two coarsest shells the sender splits the descriptor in two. Each half fits a `B8` word with 51 descriptor bits, a 12-bit group label, one bit identifying A or B and the usual 40-bit check. The frame field is rounded down to a multiple of eight so the two halves remain compatible within that group.
+
+`Sfar` sends both halves in one image. `S-1` holds A for four frames, then B for four. The receiver can assemble independently verified halves with matching group labels.
+
+<details>
+<summary>Where does the receiver look for a descriptor?</summary>
+
+Use `r = t mod 8` and number units from zero within each shell. For `S2`, use tile number `i`. The following rules also explain why payload capacity varies a little from frame to frame.
+
+| Shell | Bootstrap placement | Remaining positions |
+| --- | --- | --- |
+| `S-1` | Unit 0 holds A when `r < 4`, otherwise unit 1 holds B | Two `B8` units |
+| `Sfar` | `(unit + 5r) mod 18` is 0 for A or 9 for B | Sixteen `B8` units |
+| `S0` | `(unit + 3r) mod 13 = 0` | `H16` if `unit + r` is even, else `B8` |
+| `S1` | `(unit + 5r) mod 19 = 0` | `H16` |
+| `S2` | `(i + 7r) mod 23 = 0` selects `Sub0` | [Display setting and tile parity](#why-are-there-two-display-settings) |
+
+If timing is uncertain, data candidates can also help. The receiver can try the 512 frame groups against one candidate and require a second unit to agree on the shift. It can hold up to 512 early data units while waiting for the descriptor to initialize the fountain.
+
+</details>
+
+The collar's nine-bit group changes every eight images, while the eight-bit session epoch stays fixed for the transfer. A jump between groups can keep the current fountain intact. To start receiving a different file, [reset the receiver](docs/USAGE.md#what-lives-in-each-buffer).
+
+## 8. How does a crop yield the whole file?
+
+Imagine the only tile you could read always held bytes 0–15. You could wait forever for byte 16.
+
+AirGap assigns fresh packet addresses on every new frame. Eventually the same tile carries **repairs** that combine information from across the file.
+
+### What goes into the fountain?
+
+The sender starts with a 64-byte manifest followed by the exact file bytes. All multibyte integers in this manifest are little-endian.
+
+| Byte offsets | Contents |
+| --- | --- |
+| 0–3 | ASCII `AGP4` |
+| 4–7 | Format byte `4`, display profile, session epoch, zero |
+| 8–15 | File length, excluding the manifest |
+| 16–47 | SHA-256 of the file bytes |
+| 48–63 | Sanitized name, at most 15 bytes plus a terminating zero |
+
+Start with eight-byte blocks. Double the block size until the number of source blocks, rounded up, is at most 32,776. A larger block keeps the outer code manageable but needs more pieces to arrive before the decoder can use it.
+
+| File | With manifest | Block size | Source blocks |
+| --- | ---: | ---: | ---: |
+| Empty | 64 B | 8 B | 8 |
+| [Sample JPEG](web/secret-photo.jpg) | 59,501 B | 8 B | 7,438 |
+| 256 KiB | 262,208 B | 8 B | 32,776 |
+| 256 KiB + 1 B | 262,209 B | 16 B | 16,389 |
+| 32 MiB | 33,554,496 B | 1024 B | 32,769 |
+
+[Wirehair](https://github.com/catid/wirehair) is a systematic rateless fountain code. For `K` source blocks, packet numbers 0 through `K − 1` name the originals and higher numbers select repairs. The sender can generate another repair without asking which packets arrived.
+
+<details>
+<summary>How can a repair tell us anything about a missing block?</summary>
+
+Suppose two blocks start with bytes `d1` and `52` in hexadecimal. In a toy fountain, one repair might start with their XOR, `d1 ⊕ 52 = 83`.
+
+If you have the first block, you can recover the missing byte with `83 ⊕ d1 = 52`. Repeat at the next byte position.
+
+If both blocks are missing, `83` alone leaves many possibilities. You need another equation that tells you something new. Sending the same equation again adds no information.
+
+Wirehair builds intermediate blocks and combines them into repairs. The seed, message size, block size and packet number let the decoder reproduce the rule for each combination. AirGap can therefore send the contents of the packet without spelling out the equation on the screen.
+
+</details>
+
+### Which blocks lit the four patches?
+
+Every eight-byte **slice** has a number that stays fixed when `S-1` repeats. Each frame reserves 2048 numbers starting at `2048 × (t mod 2²¹)`. The sender fills a consecutive prefix with fresh slices and leaves the rest unused.
+
+In Universal frame 0, two slices go to `S-1` and sixteen go to `Sfar`. Of the 195 pairs in `S1`, eleven carry descriptors and the other 184 take two slices each. That puts the first `S2` data word at `2 + 16 + 184 × 2 = 386`.
+
+Tile 0 has a descriptor in `Sub0`, so tile 1 gets that first data word. Here are the actual slices for the [four patches](#1-read-two-signs-by-hand). Each row produces a whole codeword, and the example reads sign 69 of each.
+
+| Frame | Tile 1 word | Slice numbers | First eight bytes, hex |
+| --- | --- | --- | --- |
+| 0 | `Sub0` | 386–387 | `d1 d4 cb 6e b2 68 19 23` |
+| 0 | `Sub1` | 1505 | `52 a1 4d 56 06 6b f0 09` |
+| 1 | `Sub0` | 2546–2547 | `c9 64 c1 8c 39 cd ed 60` |
+| 1 | `Sub1` | 3290–3291 | `76 5e 0d 60 75 d8 77 b0` |
+
+All four rows are still in the systematic part of this transfer. To check the first row, skip the manifest when looking inside the JPEG. Slice 386 starts at file offset `386 × 8 − 64 = 3024`.
+
+```bash
+od -An -tx1 -j 3024 -N 8 web/secret-photo.jpg
+```
+
+By frame 4 the slice range starts at `4 × 2048 = 8192`, beyond the last source block, 7,437. The [15% crop experiment](docs/USAGE.md#can-i-recover-the-photo-from-a-crop) starts there. Even the manifest has to come back through repairs.
+
+<details>
+<summary>Why are the two words of a tile so far apart?</summary>
+
+Within a frame, skip bootstrap words and assign addresses in this order. Within each group, use increasing unit index.
+
+1. New `S-1` data, once every four frames.
+2. `Sfar` data or the `S0` data, with `H16` before `B8`.
+3. `S1` data.
+4. All `S2 Sub0` data, then `Sub1` data with `H16` before `B8`.
+
+For a block of `B` bytes, divide the slice number by `B / 8`. The quotient is the Wirehair packet number and the remainder is the position inside the packet. For example, with 32-byte blocks, slices 12, 13, 14 and 15 make packet 3.
+
+The receiver can stage 32 partial large packets, indexed by the low five packet-number bits. A collision can evict an incomplete packet, so one missing slice can cost a whole packet. Later repairs give the receiver another chance.
+
+</details>
+
+### When is the transfer complete?
+
+The [receiver](src/airgap_receiver.cpp#L187) filters duplicates and hands complete packets to Wirehair. It remembers every packet number below 262,144.
+
+For numbers 262,144 and up, it remembers the last 4,096 that passed the filter. A very late repeat can therefore appear fresh to the counter.
+
+Reaching `K` packets is necessary, but the repairs may still leave an unknown block undetermined. Keep sending new images until the decoder solves the system.
+
+AirGap checks the reconstructed manifest, length, profile and session epoch, then compares SHA-256 over the recovered file with the digest in the manifest. Only then does it expose the file as complete. The optional [return beacon](docs/USAGE.md#how-can-the-sender-stop-automatically) lets a second camera tell the sender to stop.
+
+<details>
+<summary>What does the sender see when the photo arrives?</summary>
+
+The receiver can draw a [return card](src/airgap_common.cpp#L531) with two bullseyes and an 8 × 8 array of bits between them. Each bit is a pair of patches. A brighter left patch means one, a brighter right patch means zero.
+
+Start at the top left and read across each row, least significant bit first. The first four rows form a status word. For the sample JPEG with Universal and the default seed, the word changes from `0x5252a514` while locked and receiving to `0x2daaa534` on completion.
+
+| Bits | Meaning | Completed photo |
+| --- | --- | --- |
+| 0–3 | Format | `4` |
+| 4, 5 | Locked, done | `1, 1` |
+| 6–7 | Display profile | `0` for Universal |
+| 8–15 | Fixed marker | `0xa5` |
+| 16–31 | Short identifier | First two digest bytes `2d aa` |
+
+Before completion the identifier is zero until the fountain starts, then the low 16 bits of the seed. The last four rows hold a 32-bit `SipHash-2-4` check of the status word. The [reader](src/airgap_common.cpp#L386) can try all 16 assignments to the four least certain bits.
+
+The file receiver checks the full digest. The sender sees only the short identifier, so the return card is a stop signal with limited protection against a mistaken match.
+
+</details>
+
+[AirGap](README.md) · [Using the API](docs/USAGE.md) · [SIMD and hardware acceleration](simd_details.md) · [Equations and bounds](math.md) · [Benchmarks](docs/BENCHMARKS.md)

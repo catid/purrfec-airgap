@@ -1,193 +1,410 @@
-# `purrfec-airgap` — Usage & API Guide (`v4.0.0`)
+# Using AirGap
 
-`purrfec-airgap` (`v4.0.0`, `AIRGAP_4.0` ABI) exposes a zero-allocation `22`-symbol C99 ABI ([airgap.h](../include/airgap/airgap.h)), a header-only C++20 `std::span` / `Result<T>` wrapper ([airgap.hpp](../include/airgap/airgap.hpp)), a freestanding zero-import WebAssembly ESM package ([airgap.mjs](../bindings/wasm/airgap.mjs)) with strict TypeScript types ([airgap.d.ts](../bindings/wasm/airgap.d.ts)), an offline browser app ([web/index.html](../web/index.html), live at **[purrfec.com/airgap](https://purrfec.com/airgap/)**), and a command-line tool ([airgap_cli.cpp](../tools/airgap_cli.cpp)).
+Suppose the receiver reports 520 blocks for a 4 KiB file. Is it safe to save the bytes?
 
-Every encoder and decoder runs inside a single caller-allocated, 64-byte-aligned workspace buffer (`0` hot-path `malloc`/`free`, `0` exceptions, `0` RTTI, `0 B` `.bss`, `3,952 B <= 12,288 B` max stack frame, and `4.61 MiB` compact mobile receiver workspace at `1080 x 768`).
+**Wait for `AIRGAP_COMPLETE`.** The 4,096 bytes of payload and 64 bytes of metadata need 520 eight-byte source blocks. Some arrivals may be repairs, and the receiver still has to reconstruct the file and check its SHA-256 digest.
 
----
+[Browser](#send-a-file-between-two-devices) · [CLI](#build-and-link-the-library) · [C99](#run-a-c99-round-trip) · [C++20](#who-owns-the-c-buffers) · [WebAssembly](#build-the-browser-app) · [Diagnostics](#why-isnt-the-block-count-moving) · [Return beacon](#how-can-the-sender-stop-automatically)
 
-## 1. Building & Linking via CMake
+## Send a file between two devices
 
-`CMakeLists.txt` requires only **[Wirehair V3](https://github.com/catid/wirehair)** (resolved automatically from `AIRGAP_WIREHAIR_DIR`, `../wirehair`, or GitHub `FetchContent`):
+Open the [sender page](https://purrfec.com/airgap/) and select **Choose File…**, drop a file on the canvas or try **Load Secret Photo**. The app normally loads the sample automatically and shows a still preview. Click **Start Optical Fountain** to advance the pattern.
+
+On the other device, scan the QR code or open [Camera Receiver](https://purrfec.com/airgap/?mode=rx). Press **Start Camera**, grant access and point the camera at the pattern. The QR code contains only the receiver URL, so you can start either device first.
+
+| Sender control | Start with | When to change it |
+| --- | --- | --- |
+| Display | **Universal** | Try **Fast IPS / OLED** when the picture is sharp and the panel has little persistence |
+| Target rate | **30 FPS** | Try 20 for slower capture, or 60 or 120 if the display and camera keep up |
+| View | Most of the pattern in focus | Use **Fullscreen Canvas** to increase the number of camera pixels per tile |
+
+Keep the sender tab visible because the app pauses rendering in a hidden tab. A brief obstruction costs captures, but the receiver keeps its progress while the camera runs. Starting the camera again resets reception.
+
+After verification the camera stops and **Download Verified File** appears. Recognized images open in a preview. Stop the sender with **Pause Fountain**, or use a [return beacon](#how-can-the-sender-stop-automatically).
+
+<details>
+<summary>Can I try the app with no camera?</summary>
+
+Choose **Camera Receiver (Scanner)** and **Run In-Browser WASM Loopback Self-Test**. This sends rendered pixels straight to the decoder and tests the return card in memory. It uses the selected file if it contains 1–262,144 bytes and otherwise generates 24 KiB of random data.
+
+The test runs on the main thread. It checks the app and codec without measuring lens blur, exposure, camera access or worker performance.
+
+</details>
+
+## Build and link the library
+
+Use CMake 3.22 or newer with C99 and C++20 compilers. These commands run from the repository root. The top-level build enables the CLI and tests by default.
 
 ```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON
-cmake --build build -j
+cmake --build build --parallel
+./build/airgap_cli info
+./build/airgap_cli bench
 ctest --test-dir build --output-on-failure
 ```
 
-In downstream CMake projects:
+[CMake](../CMakeLists.txt) fetches [Wirehair](https://github.com/catid/wirehair/tree/7ab139673286f90a646cd171a4025dcf769aa59d) at the pinned revision using Git. To build offline, add `-DAIRGAP_WIREHAIR_DIR=/path/to/wirehair` to the configure command. Use a source tree containing `CMakeLists.txt`.
+
+### What does the CLI read and write?
+
+```bash
+./build/airgap_cli send web/secret-photo.jpg build/photo-frames --display fast --extra-frames 2
+./build/airgap_cli recv build/photo-frames build/photo.jpg
+cmp web/secret-photo.jpg build/photo.jpg
+```
+
+The [CLI](../tools/airgap_cli.cpp) writes numbered binary PPM images (`P6`, maximum sample 255). Each 1664 × 960 RGB image takes about 4.57 MiB.
+
+The default profile is `universal` and the default extra frame count is four. The count adds to an estimate, so keep disk space in mind for large files.
+
+Use an empty or new directory. `recv` sorts the `.ppm` paths lexically, skips unreadable images and stops on completion or a decoder error. It accepts images up to 4096 × 4096 and writes to the supplied output path, replacing an existing file on success.
+
+The manifest allows 15 name bytes. For the sample, the CLI reports `secret-photo.jp` and writes the requested `build/photo.jpg`. The [browser](../web/app.mjs#L129) shortens the sample name to `secretphoto.jpg` to keep the extension.
+
+AirGap strips directory prefixes, control codes, non-ASCII bytes and selected punctuation, and clears all-dot names. Treat the result as a suggested basename that can be empty.
+
+<details>
+<summary>Why does the sample need eight PPMs here and nine in the Quick Start?</summary>
+
+The CLI estimates a frame budget of 14,100 bytes on Universal or 15,600 on Fast IPS / OLED. Divide by the block size, round down to whole blocks, then round the number of frames up. The CLI adds two frames of its own plus `--extra-frames`.
+
+The JPEG uses 7,438 eight-byte source blocks. With two extra frames the totals are `ceil(7438 / 1762) + 2 + 2 = 9` on Universal and `ceil(7438 / 1950) + 2 + 2 = 8` on Fast IPS / OLED. The receiver may finish before reading every file or need more images.
+
+</details>
+
+<details>
+<summary>How do I use an installed CMake package?</summary>
+
+Install the shared build with `cmake --install build --prefix /path/to/prefix`. Configure the consuming project with `-DCMAKE_PREFIX_PATH=/path/to/prefix` and link its target after creating it.
 
 ```cmake
-find_package(airgap 4.0 REQUIRED)
+find_package(airgap CONFIG REQUIRED)
 target_link_libraries(my_app PRIVATE airgap::airgap)
 ```
 
----
+The shared install includes the CMake package. For a static build, set `BUILD_SHARED_LIBS=OFF` and use `add_subdirectory` with the same target name to keep the Wirehair link dependency. The standalone static install supplies an archive without that CMake package.
 
-## 2. Display Profiles (`Universal` vs `Fast IPS / OLED`)
+</details>
 
-`purrfec-airgap` uses a single self-synchronizing `91`-bullseye + `5`-shell linear-radiance wavelet transport across all distances (`12 px/tile` far-field up to `128 px/tile` close-up macro crops). Only one sender knob exists, and receivers detect it automatically over the air:
+### Can I recover the photo from a crop?
 
-| Enum Constant | Value | `S2` Fine-Shell Schedule | When to Use |
-| :--- | :---: | :--- | :--- |
-| `AIRGAP_DISPLAY_UNIVERSAL` | `0` *(Default)* | `Sub-0` `H16` (`16 B`) + Period-2 `H16 / B8` `Sub-1` (`28 B/tile`, `14,568 B/frame`) | Universal default for any monitor, TV, projector, or slow `18 ms` `VA-LCD` panel. Every blended refresh pair carries a `-1.25 dB` `B8` SIC anchor to peel inter-frame persistence. |
-| `AIRGAP_DISPLAY_FAST_IPS_OLED` | `1` | `Dual-H16` on `Sub-0` & `Sub-1` (`32 B/tile`, `16,056 B/frame`) | Optional close-range boost (`316.7 KB/s` at `1080p`) when transmitting from a modern fast `IPS`, `OLED`, `Mini-LED`, or `120 Hz` laptop/phone screen. |
+Try joining on frame 4. Its first slice number is `4 × 2048 = 8192`. The photo has only 7,438 source blocks, so every data block in this experiment is a [repair](../codec_details.md#which-blocks-lit-the-four-patches).
 
-Receivers ignore `cfg.display_profile` and latch the sender's profile automatically from `1` bit inside the `Boot142` inner descriptor (`stats.detected_display_profile` and `manifest.display_profile`).
+Cut a 624 × 384 rectangle from the middle of each image. It covers `624 × 384 / (1664 × 960) = 15%` of the display. All four corners are missing, and the receiver still has enough landmarks to assemble the photo.
 
----
+<details>
+<summary>Run the crop experiment with Python 3 and the CLI</summary>
 
-## 3. Zero-Allocation C99 API (`include/airgap/airgap.h`)
+Run this from the repository root after building. It uses about 300 MiB of temporary disk space. It reads the exact PPM header that the CLI writes and copies the center rows without scaling the pixels.
 
-All `22` exported C99 symbols are versioned under `AIRGAP_4.0`:
+```bash
+python3 - <<'PY'
+from pathlib import Path
+from subprocess import run
+from tempfile import TemporaryDirectory
+
+cli = "./build/airgap_cli"
+photo = Path("web/secret-photo.jpg")
+with TemporaryDirectory() as tmp:
+    full = Path(tmp) / "full"
+    crop = Path(tmp) / "crop"
+    result = Path(tmp) / "received.jpg"
+    crop.mkdir()
+    run([cli, "send", photo, full, "--extra-frames", "49"], check=True)
+
+    for path in sorted(full.glob("frame_*.ppm"))[4:]:
+        with path.open("rb") as src, (crop / path.name).open("wb") as dst:
+            if src.read(16) != b"P6\n1664 960\n255\n":
+                raise ValueError("Unexpected PPM header")
+            dst.write(b"P6\n624 384\n255\n")
+            pixels = src.read()
+            for y in range(288, 672):
+                start = 3 * (1664 * y + 520)
+                dst.write(pixels[start:start + 3 * 624])
+
+    run([cli, "recv", crop, result], check=True)
+    if photo.read_bytes() != result.read_bytes():
+        raise ValueError("Byte mismatch")
+    print("The middle 15% recovered the entire photo.")
+PY
+```
+
+The CLI renders 56 images. The receiver gets up to 52 crops in order, starting with `frame_00004.ppm`. See [how many it used](BENCHMARKS.md#what-if-we-hold-scale-constant) and how the count changes with crop size.
+
+</details>
+
+## Run a C99 round trip
+
+Save this as `roundtrip.c`. It uses POSIX `posix_memalign` to give each handle its own 64-byte-aligned arena. The frame lives in a third buffer, which a real application would present on the sender or fill from the camera on the receiver.
 
 ```c
-#include "airgap/airgap.h"
+#define _POSIX_C_SOURCE 200112L
+#include <airgap/airgap.h>
+#include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
-/* 1. Initialize default configuration */
-airgap_config_t tx_cfg;
-airgap_config_init(&tx_cfg);
-tx_cfg.display_profile = AIRGAP_DISPLAY_UNIVERSAL; /* or AIRGAP_DISPLAY_FAST_IPS_OLED */
+int main(void) {
+    airgap_config_t cfg;
+    airgap_config_init(&cfg);
+    cfg.max_transfer_bytes = 4096;
+    const uint32_t w = AIRGAP_DEFAULT_WIDTH, h = AIRGAP_DEFAULT_HEIGHT;
+    const size_t stride = 4u * w, bytes = stride * h;
+    unsigned char input[4096], output[4096];
+    for (size_t i = 0; i < sizeof input; ++i) input[i] = (unsigned char)i;
 
-/* 2. Query & allocate 64-byte-aligned sender workspace */
-size_t tx_ws_bytes = 0;
-airgap_sender_workspace_size(&tx_cfg, file_len, &tx_ws_bytes);
-void *tx_ws = aligned_alloc(64, (tx_ws_bytes + 63u) & ~(size_t)63u);
+    size_t tx_size, rx_size, written;
+    void *tx_mem = NULL, *rx_mem = NULL, *frame = NULL;
+    airgap_sender_t *tx = NULL;
+    airgap_receiver_t *rx = NULL;
+    int result = EXIT_FAILURE;
+    airgap_status_t st = airgap_sender_workspace_size(&cfg, sizeof input, &tx_size);
+    if (st != AIRGAP_OK) goto finish;
+    st = airgap_receiver_workspace_size(&cfg, &rx_size);
+    if (st != AIRGAP_OK) goto finish;
 
-airgap_sender_t *tx = NULL;
-airgap_sender_init(&tx_cfg, file_ptr, file_len, "report.pdf", tx_ws, tx_ws_bytes, &tx);
+    if (posix_memalign(&tx_mem, AIRGAP_WORKSPACE_ALIGN, tx_size) ||
+        posix_memalign(&rx_mem, AIRGAP_WORKSPACE_ALIGN, rx_size) ||
+        !(frame = malloc(bytes))) {
+        fputs("Allocation failed\n", stderr);
+        goto finish;
+    }
+    st = airgap_sender_init(&cfg, input, sizeof input, "sample.bin",
+                            tx_mem, tx_size, &tx);
+    if (st != AIRGAP_OK) goto finish;
+    st = airgap_receiver_init(&cfg, rx_mem, rx_size, &rx);
+    if (st != AIRGAP_OK) goto finish;
 
-/* 3. Render 1664 x 960 optical frames at 60 Hz (zero heap allocations) */
-for (uint32_t frame_seq = 0; !done; ++frame_seq) {
-  airgap_sender_render_frame(
-      tx, frame_seq, AIRGAP_PIXFMT_RGBA8,
-      rgba_1664x960, 1664u * 4u, 1664u * 960u * 4u);
-  present_to_display(rgba_1664x960);
+    for (uint32_t seq = 0; seq < 32; ++seq) {
+        st = airgap_sender_render_frame(tx, seq, AIRGAP_PIXFMT_RGBA8,
+                                        frame, stride, bytes);
+        if (st != AIRGAP_OK) goto finish;
+        st = airgap_receiver_ingest_frame(rx, AIRGAP_PIXFMT_RGBA8,
+                                          frame, w, h, stride, NULL);
+        if (st == AIRGAP_NEED_MORE) continue;
+        if (st != AIRGAP_COMPLETE) goto finish;
+        st = airgap_receiver_copy_payload(rx, output, sizeof output, &written);
+        if (st != AIRGAP_OK) goto finish;
+        if (written == sizeof input && !memcmp(input, output, written)) {
+            printf("Verified %zu bytes\n", written);
+            result = EXIT_SUCCESS;
+        }
+        break;
+    }
+finish:
+    if (st != AIRGAP_OK) fprintf(stderr, "%s\n", airgap_status_string(st));
+    free(frame);
+    free(rx_mem);
+    free(tx_mem);
+    return result;
 }
 ```
 
-On the receiving device:
+On Linux with the shared build above, run the following commands from the repository root.
 
-```c
-airgap_config_t rx_cfg;
-airgap_config_init(&rx_cfg);
-rx_cfg.max_camera_width  = 1920u;
-rx_cfg.max_camera_height = 1080u;
-rx_cfg.max_transfer_bytes = 1048576u; /* Up to AIRGAP_MAX_TRANSFER_BYTES (32 MiB) */
-
-size_t rx_ws_bytes = 0;
-airgap_receiver_workspace_size(&rx_cfg, &rx_ws_bytes);
-void *rx_ws = aligned_alloc(64, (rx_ws_bytes + 63u) & ~(size_t)63u);
-
-airgap_receiver_t *rx = NULL;
-airgap_receiver_init(&rx_cfg, rx_ws, rx_ws_bytes, &rx);
-
-airgap_frame_stats_t stats;
-airgap_status_t st = airgap_receiver_ingest_frame(
-    rx, AIRGAP_PIXFMT_RGBA8, cam_rgba, cam_w, cam_h, cam_w * 4u, &stats);
-
-if (st == AIRGAP_COMPLETE) {
-  airgap_manifest_t man;
-  airgap_receiver_manifest(rx, &man); /* Sanitized <= 15-char ASCII filename + SHA-256 */
-
-  size_t out_bytes = 0;
-  airgap_receiver_copy_payload(rx, out_buf, out_cap, &out_bytes);
-}
+```bash
+cc -std=c99 -Iinclude roundtrip.c -Lbuild -lairgap -o build/roundtrip
+LD_LIBRARY_PATH=./build ./build/roundtrip
 ```
 
-### Supported Pixel Formats & Input Hygiene
+The loop limit bounds this example. On a display, advance `frame_seq` for each new image and keep sending while the peer needs more data. The camera supplies its own dimensions and cadence without having to report the sender's sequence number.
 
-- `AIRGAP_PIXFMT_RGBA8` (`0`), `AIRGAP_PIXFMT_RGB8` (`1`), `AIRGAP_PIXFMT_BGRA8` (`2`), and `AIRGAP_PIXFMT_GRAY8` (`3`), including odd camera dimensions (`>= 160 x 120`) and arbitrary padded row strides (`stride_bytes >= width * bpp`).
-- All caller and on-wire manifest filenames are automatically sanitized (`/` and `\` directory prefixes, Windows drive letters, `.` / `..` traversal tokens, ANSI CSI/OSC terminal escapes, non-ASCII/control bytes, and shell metacharacters are stripped to `<= 15` safe printable ASCII bytes + trailing NUL).
-- Every entrypoint enforces runtime workspace disjointness (`AIRGAP_ERR_INVALID_ARG` on any buffer overlapping the opaque sender or receiver workspace).
+### What lives in each buffer?
 
----
+Call `airgap_config_init` before setting options. Query both sizes again whenever you change the configuration or sender payload length.
 
-## 4. Header-Only C++20 Wrapper (`include/airgap/airgap.hpp`)
+The encoder copies the file and name on successful initialization. Both handles live inside their arenas, so keep the arenas at fixed addresses until the last call and then free them yourself.
+
+| Configuration field | C default | Accepted values and effects |
+| --- | --- | --- |
+| `canvas_width`, `canvas_height` | 1664, 960 | Fixed sender dimensions |
+| `max_camera_width`, `max_camera_height` | 1920, 1080 | Width 160–8192, height 120–8192. Set both explicitly for portrait input. |
+| `max_transfer_bytes` | 1 MiB | 1–33,554,432. Files can be empty. The limit excludes the 64-byte manifest. |
+| `display_profile` | `AIRGAP_DISPLAY_UNIVERSAL` | The other value is `AIRGAP_DISPLAY_FAST_IPS_OLED`. The receiver validates the field and learns the actual setting from the sender. |
+| `backend` | `AIRGAP_BACKEND_AUTO` | Choose an available [kernel implementation](../simd_details.md) or let the library choose. |
+| `flags` | `AIRGAP_FLAG_NONE` | Enable `AIRGAP_FLAG_ENABLE_BEACON_RX` before sizing a sender that needs a camera. |
+| `modulation_depth` | 0.40 | Finite 0.10–0.46. The renderer caps the swing at the 0.40 setting. |
+
+Each camera frame must be at least 160 × 120 and fit both configured maxima. For a 1080 × 1920 portrait camera, set `max_camera_width = 1080` and `max_camera_height = 1920` before querying the receiver workspace.
+
+The receiver reserves space for the largest allowed camera image and transfer. For example, a 1080 × 768 receiver with a 65,472-byte file limit needs **4,832,000 bytes** in the measured native build. Your camera buffers are separate.
+
+<details>
+<summary>How are sessions distinguished?</summary>
+
+The default `session_seed` is `0x50555252`. If you explicitly set it to zero on the sender, the sender reads the first four SHA-256 bytes as a little-endian integer and sets its low bit. The receiver accepts any advertised seed with zero or the default, and otherwise requires a match.
+
+The sender's `session_epoch` ranges from 0 to 255 and defaults to zero. The receiver learns the epoch from an accepted bootstrap descriptor and rejects later mismatches.
+
+Setting the receiver field alone doesn't pin the first descriptor. Use `airgap_receiver_reset` before receiving a different file, even if the filename and size match.
+
+Leave `abi_version`, `struct_size` and `reserved0` as initialized. The [C header](../include/airgap/airgap.h) fixes the configuration at 64 bytes, the public manifest at 72, frame statistics at 136 and diagnostics at 256. The [64-byte wire manifest](../codec_details.md#what-goes-into-the-fountain) has its own layout.
+
+</details>
+
+For `AIRGAP_PIXFMT_RGBA8` and `AIRGAP_PIXFMT_BGRA8` use four bytes per pixel. `AIRGAP_PIXFMT_RGB8` uses three and `AIRGAP_PIXFMT_GRAY8` uses one. The optical frame is grayscale, and the decoder ignores alpha.
+
+Use a byte stride of at least `width × bytes_per_pixel`. For odd sizes or padded rows, the required span is `(height − 1) × stride + width × bytes_per_pixel`.
+
+The C ingest functions take no buffer length, so the caller must provide that many readable bytes. Keep inputs, outputs, handle pointers and workspaces disjoint.
+
+### When should I retry?
+
+| Result | What to do |
+| --- | --- |
+| `AIRGAP_OK` | The requested operation succeeded. Keep rendering if the peer still needs data. |
+| `AIRGAP_NEED_MORE` | Feed another capture. Before completion, both `airgap_receiver_manifest` and `airgap_receiver_copy_payload` return this status. |
+| `AIRGAP_COMPLETE` | On receive, read the manifest, allocate `file_bytes` and copy the payload. The result stays available until reset. |
+| `AIRGAP_ERR_BUFFER_TOO_SMALL` | Check the workspace query or image span. For a nonempty payload and a short, non-null destination the copy call reports the required size in `out_bytes`. |
+| `AIRGAP_ERR_CORRUPT_PAYLOAD` | Discard the result. Reset the receiver before trying again. |
+| Other negative value | Inspect `airgap_status_string`. Check the configuration, backend, alignment, dimensions, stride and overlaps. |
+
+For an empty file, a null payload pointer and zero bytes are valid on input and output. Always pass a real `out_bytes` pointer. For nonempty files use the manifest to size the output, since a null destination returns `AIRGAP_ERR_INVALID_ARG`.
+
+<details>
+<summary>Where are the 22 C functions declared?</summary>
+
+The [public header](../include/airgap/airgap.h) and [ELF version script](../src/airgap.map) describe the `AIRGAP_4.0` ABI. Both `airgap_abi_version()` and the header's `AIRGAP_ABI_VERSION` give `4u`. The separate diagnostic call `airgap_version_string()` returns the library's semantic version string.
+
+| Purpose | Functions |
+| --- | --- |
+| Identify and configure | `airgap_abi_version`, `airgap_version_string`, `airgap_status_string`, `airgap_config_init` |
+| Choose kernels | `airgap_available_backends`, `airgap_backend_available`, `airgap_active_backend`, `airgap_backend_name` |
+| Send | `airgap_sender_workspace_size`, `airgap_sender_init`, `airgap_sender_manifest`, `airgap_sender_render_frame` |
+| Receive | `airgap_receiver_workspace_size`, `airgap_receiver_init`, `airgap_receiver_ingest_frame`, `airgap_receiver_reset` |
+| Inspect and extract | `airgap_receiver_diagnostics`, `airgap_receiver_manifest`, `airgap_receiver_copy_payload` |
+| Acknowledge | `airgap_receiver_feedback`, `airgap_beacon_render`, `airgap_sender_ingest_beacon` |
+
+</details>
+
+## Who owns the C++ buffers?
+
+The [C++20 header](../include/airgap/airgap.hpp) provides non-owning `SenderView` and `ReceiverView` handles. Check the `Result<size_t>` returned by each workspace query before reading `.value`. A `std::span` describes the storage you pass in and leaves its alignment up to you.
+
+This helper initializes a view and writes the first RGBA frame. The caller keeps the aligned arena alive for subsequent calls to `render_frame`.
 
 ```cpp
-#include "airgap/airgap.hpp"
+#include <airgap/airgap.hpp>
 
-airgap_config_t scfg = airgap::default_config(AIRGAP_DISPLAY_UNIVERSAL);
-auto sws_res = airgap::sender_workspace_bytes(scfg, payload.size());
-
-airgap::SenderView sender;
-sender.init(scfg, payload, "photo.jpg", sender_arena_span);
-sender.render_frame(frame_seq, AIRGAP_PIXFMT_RGBA8, frame_rgba_span, 1664u * 4u);
-
-airgap::ReceiverView receiver;
-receiver.init(rcfg, receiver_arena_span);
-airgap_frame_stats_t stats{};
-if (receiver.ingest_frame(AIRGAP_PIXFMT_RGBA8, cam_ptr, cam_w, cam_h, cam_w * 4u, &stats) == AIRGAP_COMPLETE) {
-  size_t recovered_len = 0;
-  receiver.copy_payload(out_span, recovered_len);
+airgap_status_t start_sender(airgap::SenderView& tx,
+                             std::span<const uint8_t> file,
+                             std::span<uint8_t> arena,
+                             std::span<uint8_t> rgba) {
+    auto cfg = airgap::default_config();
+    auto size = airgap::sender_workspace_bytes(cfg, file.size());
+    if (!size) return size.status;
+    if (arena.size() < size.value) return AIRGAP_ERR_BUFFER_TOO_SMALL;
+    auto st = tx.init(cfg, file, "sample.bin", arena);
+    if (st != AIRGAP_OK) return st;
+    return tx.render_frame(0, AIRGAP_PIXFMT_RGBA8, rgba, AIRGAP_DEFAULT_WIDTH * 4u);
 }
 ```
 
----
+Use `receiver_workspace_bytes(cfg)` and `ReceiverView::init` for the other end. `ingest_frame` accepts a pixel pointer, width, height, byte stride and optional statistics pointer after the format. It returns the same statuses as the C function.
 
-## 5. Two-Laptop Optical Return ACK Beacon (Optional Duplex Stop)
+## Build the browser app
 
-When transmitting between two laptops or phones facing each other, the receiver can display a compact dual-bullseye `64`-bit `SipHash-2-4` Manchester return ACK card (`airgap_beacon_render`) so the sender stops automatically as soon as the receiver verifies the full `SHA-256` file:
+The [build script](../scripts/build_wasm.sh) needs Bash, Clang and Clang++ with a WebAssembly target, a compatible linker, runtime builtins and a WASI sysroot. Set `WASI_SDK_PATH` to your SDK root or `WASI_SYSROOT` to its sysroot. Select the compilers with `CC` and `CXX` if needed.
 
-```c
-/* Receiver renders return status/DONE card (any >= 240 x 120 buffer) */
-airgap_beacon_state_t bstate;
-airgap_receiver_feedback(rx, &bstate);
-airgap_beacon_render(&bstate, AIRGAP_PIXFMT_RGBA8, 640u, 320u, beacon_rgba, 640u * 4u, 640u * 320u * 4u);
-
-/* Sender (initialized with AIRGAP_FLAG_ENABLE_BEACON_RX) checks its front webcam */
-airgap_sender_feedback_result_t fb;
-if (airgap_sender_ingest_beacon(tx, AIRGAP_PIXFMT_RGBA8, webcam_rgba, w, h, w * 4u, &fb) == AIRGAP_COMPLETE) {
-  /* Peer verified DONE with matching 16-bit SHA-256 tag after >= 100% payload emission! */
-}
-```
-
-Premature `DONE` beacons (before the sender has emitted at least `file_bytes` of fountain symbols) and foreign `SHA-256` tags are automatically rejected.
-
----
-
-## 6. Freestanding WebAssembly ESM & Offline Browser App
-
-Build both freestanding zero-import `.wasm` binaries (`purrfec_airgap_simd128.wasm` and `purrfec_airgap_scalar.wasm`):
+The script looks for Wirehair in the `AIRGAP_WIREHAIR_DIR` environment variable, then `../wirehair`, then `build/_deps/wirehair-src`. A CMake cache variable won't set the shell variable. A normal FetchContent configure in `build` supplies the last path.
 
 ```bash
 bash scripts/build_wasm.sh build/wasm
 node bindings/wasm/test_node.mjs build/wasm
+python3 -m http.server 8000 --bind 127.0.0.1
 ```
 
-Use in Node.js, Deno, Bun, or Browser Web Workers (`bindings/wasm/airgap.mjs`):
+Open [the local app](http://localhost:8000/web/) on that computer. The Node suite includes machine-dependent [timing checks](BENCHMARKS.md). The server command serves the repository locally so that `web/`, `bindings/wasm/` and `build/wasm/` share an origin.
+
+For a second device, use an HTTPS address it can reach, or serve a local copy on each device. A phone opening `localhost` connects to itself. To host only the app, preserve the relative paths to the [web assets](../web/), [ES module](../bindings/wasm/airgap.mjs) and both generated modules under `build/wasm/`.
+
+The [page policy](../web/index.html) allows same-origin scripts, workers and fetches and enables `'wasm-unsafe-eval'`. The app loads the modules and sample from the server. File selection, rendering, decoding and download happen locally.
+
+The badge shows `WASM_SIMD128` or `SCALAR`, with a `WORKER` suffix if the background decoder started. During capture the camera readout shows `W` for a worker or `M` for the main thread. [Copy Diagnostics](#why-isnt-the-block-count-moving) reports the current path and any worker error.
+
+### Can I use the JavaScript module directly?
+
+Save this as `roundtrip.mjs` at the repository root and run `node roundtrip.mjs`. In Node, read local files as bytes. The loader uses `fetch` for a string or URL, so in a browser you can pass a same-origin URL instead.
 
 ```js
-import {
-  loadAirgapWasm,
-  AirgapDisplayProfile,
-  AirgapPixelFormat,
-  AirgapStatus,
-  AIRGAP_DEFAULT_WIDTH,
-  AIRGAP_DEFAULT_HEIGHT,
-} from "./bindings/wasm/airgap.mjs";
+import { readFile } from "node:fs/promises";
+import { deepStrictEqual } from "node:assert";
+import { AirgapStatus, loadAirgapWasm } from "./bindings/wasm/airgap.mjs";
 
-const airgap = await loadAirgapWasm("./build/wasm/purrfec_airgap_simd128.wasm");
-
-const tx = airgap.createSender(fileBytes, {
-  displayProfile: AirgapDisplayProfile.UNIVERSAL,
-  filename: "secret.jpg",
-});
-const frameRgba = tx.renderFrame(0, null, AirgapPixelFormat.RGBA8);
-
-const rx = airgap.createReceiver({ maxCameraWidth: 1920, maxCameraHeight: 1080 });
-const st = rx.ingestFrame(frameRgba, AIRGAP_DEFAULT_WIDTH, AIRGAP_DEFAULT_HEIGHT);
-if (st.status === AirgapStatus.COMPLETE) {
-  const verifiedBytes = rx.copyPayload();
-  const manifest = rx.manifest();
+const wasm = await readFile("build/wasm/purrfec_airgap_simd128.wasm");
+const codec = await loadAirgapWasm(wasm);
+const photo = new Uint8Array(await readFile("web/secret-photo.jpg"));
+const tx = codec.createSender(photo, { filename: "photo.jpg" });
+let rx;
+try {
+  rx = codec.createReceiver({ maxTransferBytes: photo.length });
+  const rgba = new Uint8Array(tx.width * tx.height * 4);
+  for (let seq = 0; seq < 32; ++seq) {
+    tx.renderFrame(seq, rgba);
+    const stats = rx.ingestFrame(rgba, tx.width, tx.height);
+    if (stats.status === AirgapStatus.COMPLETE) {
+      deepStrictEqual(rx.copyPayload(), photo);
+      console.log(rx.manifest().sha256Hex);
+      break;
+    }
+    if (seq === 31) throw new Error("Transfer incomplete");
+  }
+} finally {
+  rx?.destroy();
+  tx.destroy();
 }
-tx.destroy();
-rx.destroy();
 ```
 
-### Offline Browser App (`web/`)
+The [TypeScript declarations](../bindings/wasm/airgap.d.ts) describe the options and return types. The wrapper defaults to tightly packed RGBA8 rows and throws on negative C statuses. Use `Uint8Array` views and call `destroy()` or `free()` when finished.
 
-Serve the repository root (with `build/wasm/purrfec_airgap_*.wasm` built) over any static HTTPS or `localhost` server. The web app runs under a strict `Content-Security-Policy` (`script-src 'self'; wasm-unsafe-eval`, `connect-src 'self'`), decodes camera frames off the UI thread inside `web/rx_worker.mjs`, renders an instant offline `?mode=rx` QR onboarding code (`web/qr.mjs`), and provides a single plain-English display toggle (**`Universal (Default — All Monitors & TVs)`** vs **`Fast IPS / OLED (Close-Range Boost)`**).
+The JavaScript sender defaults to at least 1 MiB of transfer capacity and expands to fit the input up to 32 MiB. The JavaScript receiver defaults to **32 MiB**. Lower `maxTransferBytes` when the upper bound is known.
+
+Use `purrfec_airgap_scalar.wasm` on a runtime without SIMD128. The browser app [selects a module and starts a worker](../simd_details.md) for you.
+
+## Why isn't the block count moving?
+
+Pass an `airgap_frame_stats_t` pointer as the last argument to `airgap_receiver_ingest_frame` for the current capture. Call `airgap_receiver_diagnostics` for the detailed snapshot. Some fields, including the grid and decoded counts, can retain the last locked image when a new capture fails to lock.
+
+| Observation | What to check |
+| --- | --- |
+| No anchors | Show a larger patch with several rows and columns of rings. Hold still and check focus. |
+| Anchors but `blocks_needed` is zero | The receiver still needs a usable descriptor. Check the file limit and any seed filter. |
+| `tiles_cropped` rises as you move closer | Back up until more complete tiles fit. `corners_xy` gives projected corners, which may lie outside the camera image. |
+| `tiles_glared` rises or the bright reference clips | Change the viewing angle or reduce reflections. |
+| Only coarse shells are active | Check `measured_px_per_tile`. Moving closer or enlarging the canvas may make finer detail readable. |
+| Count stalls near the target | Keep sending fresh frames. A repeated still image can supply the same packet IDs again. |
+
+<details>
+<summary>Which numbers should I log?</summary>
+
+- `frames_ingested` counts accepted camera calls. `frames_locked` counts captures with both geometry and timing. `corner_mask` marks ten screen regions and `reproj_rms_px` describes the registration fit.
+- `hdr_phases_valid` uses bit 0 for even refreshes and bit 1 for odd. Read only the corresponding `hdr_phase0_fseq` and `hdr_phase1_fseq`. `fseq_delta` subtracts successive dominant 12-bit indices, so it can jump at wraparound.
+- `level_decoded_frame`, `level_decoded_total` and `level_snr_db` use indices 0–4 for `S-1`, `Sfar`, `S0`, `S1` and `S2`. The sixth entry is unused.
+- `level_rejected_total[0]` holds the combined rejection count. The four `band_snr_db` entries all report the collar estimate.
+- `units_decoded_this_frame` counts inner units, including bootstrap information. `unique_blocks_collected` counts fountain packets that pass the [duplicate filter](../codec_details.md#when-is-the-transfer-complete). One unit can carry two slices, and a large packet needs several slices.
+- Native stage times use microseconds and the WASM build leaves them zero. In the app, **Copy Diagnostics** includes `cam.grabMs`, `cam.wasmMs`, `cam.lockedWasmMs`, `cam.unlockedWasmMs`, `cam.roi`, `worker.active` and `worker.droppedBusyFrames`. The separate moving averages split at four detected anchors.
+
+</details>
+
+## How can the sender stop automatically?
+
+To add a return signal to the default one-way transfer, face two laptops toward each other. On the sender choose **Enable 2-Laptop Beacon Cam** before starting. On the receiver choose **Show 2-Laptop Return Beacon** and keep both round markers visible to the sender's camera.
+
+| Step | C API | JavaScript |
+| --- | --- | --- |
+| Reserve sender camera space before initialization | Set `AIRGAP_FLAG_ENABLE_BEACON_RX` in `flags` | `flags: AirgapFlags.ENABLE_BEACON_RX` |
+| Get the receiver's current state | `airgap_receiver_feedback` | `rx.feedback()` |
+| Draw the card, for example at 640 × 320 | `airgap_beacon_render` | `codec.renderBeacon(state)` |
+| Check the sender's camera image | `airgap_sender_ingest_beacon` | `tx.ingestBeacon(pixels, w, h)` |
+
+The card needs an output buffer of at least 180 × 96 pixels. The camera input to the beacon decoder must be at least 160 × 96 and fit the configured maxima. The [64-bit card](../codec_details.md#when-is-the-transfer-complete) carries a 32-bit status word and a 32-bit `SipHash-2-4` check.
+
+Only interpret `sha256_tag` as the first two digest bytes when `ack_done` is set. Before then, [receiver feedback](../src/airgap_receiver.cpp#L498) reports zero until the fountain starts and the low 16 seed bits afterward.
+
+**Stop on `AIRGAP_COMPLETE` or `transferComplete`.** A valid card can report `DONE` while the sender keeps going. The [sender](../src/airgap_sender.cpp#L328) checks the first two digest bytes, requires at least one rendered frame and waits for its [nominal emitted byte count](BENCHMARKS.md#2-how-many-bytes-fit-in-a-refresh) to reach the file length.
+
+While waiting, a missing card returns `AIRGAP_NEED_MORE` and a valid card that doesn't finish the transfer returns `AIRGAP_OK`. Once complete, the sender keeps reporting completion on subsequent valid calls.
+
+The short acknowledgment is a convenience for stopping transmission. Anyone who can see the display can read the optical stream. Use an independent trusted channel or a signed file if you need to establish the sender's identity.
+
+[AirGap overview](../README.md) · [Codec details](../codec_details.md) · [SIMD details](../simd_details.md) · [Benchmarks](BENCHMARKS.md)
