@@ -15,9 +15,9 @@
   </header>
 
   <main>
-    <div class="tabs">
-      <button id="tabSendBtn" class="tab-btn active" type="button">Optical Sender (Display)</button>
-      <button id="tabRecvBtn" class="tab-btn" type="button">Camera Receiver (Scanner)</button>
+    <div class="tabs" role="tablist" aria-label="Optical Air-Gap Mode">
+      <button id="tabSendBtn" class="tab-btn active" role="tab" aria-selected="true" aria-controls="sendSection" type="button">Optical Sender (Display)</button>
+      <button id="tabRecvBtn" class="tab-btn" role="tab" aria-selected="false" aria-controls="recvSection" type="button">Camera Receiver (Scanner)</button>
     </div>
 
     <section id="sendSection" class="panel">
@@ -49,6 +49,15 @@
         <button id="txToggleBtn" class="primary" type="button" disabled>Start Optical Fountain</button>
         <button id="txBeaconCamBtn" type="button" disabled>Enable 2-Laptop Beacon Cam</button>
         <button id="fullscreenBtn" type="button">Fullscreen Canvas</button>
+      </div>
+
+      <div id="rxQrCard" class="rx-qr-card">
+        <div id="rxQrBox" class="rx-qr-box" role="img" aria-label="QR code to open AirGap Receive mode"></div>
+        <div class="rx-qr-copy">
+          <div class="rx-qr-title">Scan on phone to open Receive mode</div>
+          <p class="rx-qr-sub">Opens the camera receiver directly on your phone — then tap <strong>Start Optical Fountain</strong> and point your camera anywhere at the pattern below.</p>
+          <a id="rxQrLink" class="rx-qr-url" href="?mode=rx">?mode=rx</a>
+        </div>
       </div>
 
       <div id="dropZone" class="canvas-wrap">

@@ -15,6 +15,9 @@ import {
   AirgapStatus,
   loadAirgapWasm,
 } from "../bindings/wasm/airgap.mjs";
+import { createQrSvgElement } from "./qr.mjs";
+
+const SECRET_PHOTO_REL = "./secret-photo.jpg";
 
 const PRESET_NAMES = ["Safe (K=3)", "Balanced (K=2)", "Turbo (K=2)", "Naive", "Continuous (91-Hub 5-Shell)"];
 const GRID_NAMES = {
@@ -52,6 +55,8 @@ let rxCapW = 0;
 let rxCapH = 0;
 let currentPayload = null;
 let currentFilename = "payload.bin";
+let activeMode = "send";
+let secretPhotoAutoLoaded = false;
 
 let rxWorker = null;
 let rxWorkerReady = false;
@@ -400,6 +405,11 @@ async function initWasm() {
   el("rxResetBtn").disabled = false;
   el("txBeaconCamBtn").disabled = false;
   syncGridSelectState();
+  if (currentPayload) {
+    loadPayloadBytes(currentPayload, currentFilename);
+  } else if (activeMode === "send" && fileLoadGen === 0) {
+    await loadSecretPhoto({ auto: true });
+  }
 }
 
 function ensureReceiver(maxW = MAX_CAMERA_AXIS, maxH = MAX_CAMERA_AXIS) {
@@ -440,6 +450,10 @@ function updateTxModeHud() {
 }
 
 function loadPayloadBytes(bytes, filename) {
+  if (bytes.byteLength <= MAX_TRANSFER_BYTES) {
+    currentPayload = bytes;
+    currentFilename = filename;
+  }
   if (!airgapMod) return;
   if (bytes.byteLength > MAX_TRANSFER_BYTES) {
     el("txFileInfo").textContent = `File exceeds 32 MiB limit (${(bytes.byteLength / 1048576).toFixed(1)} MiB)`;
@@ -915,19 +929,104 @@ function rxCameraLoop(nowMs) {
   if (rxRunning) requestAnimationFrame(rxCameraLoop);
 }
 
+function detectInitialReceiveMode() {
+  try {
+    const params = new URLSearchParams(window.location.search);
+    const mode = (params.get("mode") || "").trim().toLowerCase();
+    const rx = (params.get("rx") || "").trim().toLowerCase();
+    const hash = (window.location.hash || "").trim().toLowerCase();
+    return (
+      mode === "rx" ||
+      mode === "receive" ||
+      rx === "1" ||
+      rx === "true" ||
+      hash === "#receive" ||
+      hash === "#rx"
+    );
+  } catch {
+    return false;
+  }
+}
+
+function buildReceiveModeUrl() {
+  const u = new URL(window.location.href);
+  u.hash = "";
+  u.searchParams.delete("rx");
+  u.searchParams.set("mode", "rx");
+  return u.toString();
+}
+
+function renderReceiveQrCard() {
+  const box = el("rxQrBox");
+  const link = el("rxQrLink");
+  if (!box) return;
+  const rxUrl = buildReceiveModeUrl();
+  const svg = createQrSvgElement(rxUrl, { quietModules: 4, targetPx: 111 });
+  box.replaceChildren(svg);
+  if (link) {
+    link.href = rxUrl;
+    link.textContent = rxUrl;
+  }
+}
+
+async function loadSecretPhoto({ auto = false } = {}) {
+  if (auto) {
+    if (secretPhotoAutoLoaded || currentPayload || fileLoadGen !== 0) {
+      return;
+    }
+    secretPhotoAutoLoaded = true;
+  }
+  const myGen = ++fileLoadGen;
+  try {
+    const resp = await fetch(new URL(SECRET_PHOTO_REL, import.meta.url));
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    const buf = new Uint8Array(await resp.arrayBuffer());
+    if (myGen !== fileLoadGen) return;
+    if (auto && currentPayload) return;
+    loadPayloadBytes(buf, fitManifestFilename("secret-photo.jpg"));
+  } catch {
+    if (myGen !== fileLoadGen) return;
+    if (auto && currentPayload) return;
+    const demo = new Uint8Array(65536);
+    for (let i = 0; i < demo.length; i++) demo[i] = (i * 131 + 17) & 0xff;
+    loadPayloadBytes(demo, "selftest.bin");
+  }
+}
+
+function activateTab(mode, { primed = false } = {}) {
+  const isSend = mode !== "recv";
+  activeMode = isSend ? "send" : "recv";
+  const sendBtn = el("tabSendBtn");
+  const recvBtn = el("tabRecvBtn");
+  sendBtn.classList.toggle("active", isSend);
+  recvBtn.classList.toggle("active", !isSend);
+  sendBtn.setAttribute("aria-selected", isSend ? "true" : "false");
+  recvBtn.setAttribute("aria-selected", isSend ? "false" : "true");
+  el("sendSection").classList.toggle("hidden", !isSend);
+  el("recvSection").classList.toggle("hidden", isSend);
+
+  if (!isSend && primed && !rxRunning) {
+    setCamHud("Primed for Receive — tap Start Camera and point at the sender display");
+  }
+  if (isSend && airgapMod && !currentPayload && !secretPhotoAutoLoaded && fileLoadGen === 0) {
+    void loadSecretPhoto({ auto: true });
+  }
+}
+
 // UI event wiring
 el("tabSendBtn").addEventListener("click", () => {
-  el("tabSendBtn").classList.add("active");
-  el("tabRecvBtn").classList.remove("active");
-  el("sendSection").classList.remove("hidden");
-  el("recvSection").classList.add("hidden");
+  activateTab("send");
 });
 
 el("tabRecvBtn").addEventListener("click", () => {
-  el("tabRecvBtn").classList.add("active");
-  el("tabSendBtn").classList.remove("active");
-  el("recvSection").classList.remove("hidden");
-  el("sendSection").classList.add("hidden");
+  activateTab("recv");
+});
+
+window.addEventListener("hashchange", () => {
+  const h = (window.location.hash || "").trim().toLowerCase();
+  if (h === "#receive" || h === "#rx") {
+    activateTab("recv", { primed: true });
+  }
 });
 
 el("fileInput").addEventListener("change", async (ev) => {
@@ -940,19 +1039,7 @@ el("fileInput").addEventListener("change", async (ev) => {
 });
 
 el("demoFileBtn").addEventListener("click", async () => {
-  const myGen = ++fileLoadGen;
-  try {
-    const resp = await fetch(new URL("./secret-photo.jpg", import.meta.url));
-    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-    const buf = new Uint8Array(await resp.arrayBuffer());
-    if (myGen !== fileLoadGen) return;
-    loadPayloadBytes(buf, fitManifestFilename("secret-photo.jpg"));
-  } catch {
-    if (myGen !== fileLoadGen) return;
-    const demo = new Uint8Array(65536);
-    for (let i = 0; i < demo.length; i++) demo[i] = (i * 131 + 17) & 0xff;
-    loadPayloadBytes(demo, "selftest.bin");
-  }
+  await loadSecretPhoto({ auto: false });
 });
 
 el("presetSelect").addEventListener("change", () => {
@@ -1214,4 +1301,10 @@ el("loopbackBtn").addEventListener("click", () => {
   }
 });
 
+renderReceiveQrCard();
+if (detectInitialReceiveMode()) {
+  activateTab("recv", { primed: true });
+} else {
+  activateTab("send");
+}
 initWasm();

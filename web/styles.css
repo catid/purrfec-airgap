@@ -117,6 +117,70 @@ button.primary, .tab-btn.active {
   margin-bottom: 14px;
 }
 
+.rx-qr-card {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 14px;
+  padding: 10px 14px;
+  margin-bottom: 14px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: rgba(15, 23, 42, 0.65);
+  max-width: 100%;
+}
+
+.rx-qr-box {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 4px;
+  border-radius: 6px;
+  background: #ffffff;
+  border: 1px solid rgba(148, 163, 184, 0.45);
+  line-height: 0;
+}
+
+.rx-qr-box svg {
+  display: block;
+  max-width: 100%;
+  height: auto;
+}
+
+.rx-qr-copy {
+  flex: 1 1 200px;
+  min-width: 0;
+}
+
+.rx-qr-title {
+  font-weight: 700;
+  font-size: 0.94rem;
+  color: var(--text);
+  margin-bottom: 2px;
+}
+
+.rx-qr-sub {
+  margin: 0 0 4px;
+  font-size: 0.83rem;
+  color: var(--muted);
+  line-height: 1.4;
+}
+
+.rx-qr-url {
+  display: inline-block;
+  max-width: 100%;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.77rem;
+  color: var(--accent);
+  text-decoration: none;
+  overflow-wrap: anywhere;
+}
+
+.rx-qr-url:hover {
+  text-decoration: underline;
+}
+
 .canvas-wrap {
   position: relative;
   width: 100%;
