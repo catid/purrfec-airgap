@@ -31,13 +31,13 @@ Evaluated across `37` physical display-to-camera scenarios (`59,437 B` JPEG payl
 | Scenario ID & Condition | Camera / Scale (`px/tile`) | Visible Screen | Verified Goodput | Completion Time | Native / V8 WASM Ingest | Status |
 | :--- | :---: | :---: | ---: | ---: | ---: | :---: |
 | `S6_FullHD_64.5px` (`1080p` `60 Hz`) | `1920 x 1080` (`64.6`) | `100%` (`91/91`) | **`184.75 KB/s`** | **`0.32 s`** (`12` caps) | `4.2 ms` native | **`SHA-256 PASS`** |
-| `L7_iPhone_IPS_60Hz_Cam60` | `1080 x 768` (`30.6`) | `100%` (`91/91`) | **`99.06 KB/s`** | **`0.60 s`** (`36` caps) | `2.6 ms` / `7.1 ms` WASM | **`SHA-256 PASS`** |
+| `L7_iPhone_IPS_60Hz_Cam60` | `1080 x 768` (`30.6`) | `100%` (`91/91`) | **`99.06 KB/s`** | **`0.60 s`** (`36` caps) | `2.6 ms` / `3.1 ms` WASM | **`SHA-256 PASS`** |
 | `S5_Desktop_45px` (`30 Hz` webcam) | `1280 x 800` (`45.0`) | `100%` (`91/91`) | **`79.25 KB/s`** | **`0.75 s`** (`23` caps) | `3.4 ms` native | **`SHA-256 PASS`** |
 | `P01_Crop50_Center` (`0` corners) | `1080 x 768` (`43.2`) | `50%` (`0` corners) | **`73.90 KB/s`** | **`0.80 s`** (`24` caps) | `2.9 ms` native | **`SHA-256 PASS`** |
 | `P03_Crop35_OffCenter` (`0` corners) | `1080 x 768` (`51.7`) | `35%` (`0` corners) | **`61.60 KB/s`** | **`0.96 s`** (`29` caps) | `3.0 ms` native | **`SHA-256 PASS`** |
-| `L1_iPhone_OLED_30Hz` | `1080 x 768` (`30.6`) | `100%` (`91/91`) | **`59.92 KB/s`** | **`0.99 s`** (`30` caps) | `2.6 ms` / `7.1 ms` WASM | **`SHA-256 PASS`** |
+| `L1_iPhone_OLED_30Hz` | `1080 x 768` (`30.6`) | `100%` (`91/91`) | **`59.92 KB/s`** | **`0.99 s`** (`30` caps) | `2.6 ms` / `3.1 ms` WASM | **`SHA-256 PASS`** |
 | `L8_iPhone_Large256KiB` (`256 KiB`) | `1080 x 768` (`30.6`) | `100%` (`91/91`) | **`59.26 KB/s`** | **`4.42 s`** (`133` caps) | `2.7 ms` native | **`SHA-256 PASS`** |
-| `L2_iPhone_IPS_30Hz` *(Mobile baseline)* | `1080 x 768` (`30.6`) | `100%` (`91/91`) | **`58.34 KB/s`** | **`1.02 s`** (`31` caps) | `2.6 ms` / **`7.11 ms` WASM** | **`SHA-256 PASS`** |
+| `L2_iPhone_IPS_30Hz` *(Mobile baseline)* | `1080 x 768` (`30.6`) | `100%` (`91/91`) | **`58.34 KB/s`** | **`1.02 s`** (`31` caps) | `2.6 ms` / **`3.01 ms` WASM** | **`SHA-256 PASS`** |
 | `L4_iPhone_VALCD_18ms_30Hz` | `1080 x 768` (`30.6`) | `100%` (`91/91`) | **`56.85 KB/s`** | **`1.05 s`** (`32` caps) | `2.7 ms` native | **`SHA-256 PASS`** |
 | `L5_iPhone_IPS_Async60Hz_Cam37` | `1080 x 768` (`30.6`) | `100%` (`91/91`) | **`55.43 KB/s`** | **`1.07 s`** (`40` caps) | `2.7 ms` native | **`SHA-256 PASS`** |
 | `E8_LowSensorSNR_10dB` | `1080 x 768` (`30.6`) | `100%` (`91/91`) | **`54.07 KB/s`** | **`1.10 s`** (`33` caps) | `2.8 ms` native | **`SHA-256 PASS`** |
@@ -85,5 +85,5 @@ Evaluated across `37` physical display-to-camera scenarios (`59,437 B` JPEG payl
 | Target / Artifact | `1080 x 768` RX Arena | Max `.su` Stack Frame | `.bss` Globals | Host Imports | Exports | Binary Size |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
 | `libairgap.so.1` (`x86-64` GCC-13.3 / Clang-20.1) | **`4.59 MiB`** ($`\le 4.80\text{ MiB}`$) | **`7,568 B`** ($`\le 12,288\text{ B}`$) | `0 B` | libc / libm only | `29` (`AIRGAP_1.0`) | `0` baseline SIMD leaks |
-| `purrfec_airgap_simd128.wasm` (`wasm32` + `SIMD128`) | **`4.59 MiB`** (`7.11 ms/frm` V8) | $`\le 12,288\text{ B}`$ | `0 B` | **`0` imports** | `31` (`29` ABI + `malloc`/`free`) | `1,632 KiB` raw / **`573.6 KiB` Brotli** |
-| `purrfec_airgap_scalar.wasm` (`wasm32` portable scalar) | **`4.59 MiB`** (`SIMD128 == Scalar`) | $`\le 12,288\text{ B}`$ | `0 B` | **`0` imports** | `31` (`29` ABI + `malloc`/`free`) | `1,449 KiB` raw / **`535.8 KiB` Brotli** |
+| `purrfec_airgap_simd128.wasm` (`wasm32` + `SIMD128`) | **`4.59 MiB`** (`3.01 ms/frm` V8) | $`\le 12,288\text{ B}`$ | `0 B` | **`0` imports** | `31` (`29` ABI + `malloc`/`free`) | `1,733 KiB` raw / **`597.3 KiB` Brotli** |
+| `purrfec_airgap_scalar.wasm` (`wasm32` portable scalar) | **`4.59 MiB`** (`SIMD128 == Scalar`) | $`\le 12,288\text{ B}`$ | `0 B` | **`0` imports** | `31` (`29` ABI + `malloc`/`free`) | `1,488 KiB` raw / **`547.6 KiB` Brotli** |

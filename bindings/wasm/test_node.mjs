@@ -572,8 +572,110 @@ async function main() {
       ensure(Buffer.compare(rxSimd.copyPayload(), payload) === 0, "1080x768 payload mismatch");
       const steady = times.length > 1 ? times.slice(1) : times;
       const steadyMeanMs = steady.reduce((a, b) => a + b, 0) / steady.length;
-      console.log(`  WASM SIMD128 1080x768 Continuous Latency (${steadyMeanMs.toFixed(2)} ms/frame <= 8.00 ms) & frameSeq=65536 Rollover: PASS`);
-      ensure(steadyMeanMs <= 8.0, `WASM SIMD128 1080x768 steady latency ${steadyMeanMs.toFixed(2)} ms exceeded 8.0 ms budget`);
+      console.log(`  WASM SIMD128 1080x768 Continuous Latency (${steadyMeanMs.toFixed(2)} ms/frame <= 3.50 ms) & frameSeq=65536 Rollover: PASS`);
+      ensure(steadyMeanMs <= 3.5, `WASM SIMD128 1080x768 steady latency ${steadyMeanMs.toFixed(2)} ms exceeded 3.50 ms budget`);
+    } finally {
+      tx.destroy();
+      rxSimd.destroy();
+      rxScal.destroy();
+    }
+  }
+
+  // 7. Upper-Left Close-Up -> Full-Screen Pull-Back + 18 FPS + Live-iPhone 1080x952 (DN 79..247, alpha=0.342) >=95% Lock & Shell SNR Parity
+  {
+    const camW = 1080, camH = 952;
+    const payload = new Uint8Array(crypto.randomBytes(36864));
+    const tx = modSimd.createSender(payload, { preset: AirgapPreset.CONTINUOUS, filename: "iphone.bin" });
+    const rxSimd = modSimd.createReceiver({ preset: AirgapPreset.BALANCED, grid: AirgapGrid.AUTO, maxCameraWidth: 1280, maxCameraHeight: 960, maxTransferBytes: 65536 });
+    const rxScal = modScal.createReceiver({ preset: AirgapPreset.BALANCED, grid: AirgapGrid.AUTO, maxCameraWidth: 1280, maxCameraHeight: 960, maxTransferBytes: 65536 });
+    try {
+      const f0 = new Uint8Array(AIRGAP_DEFAULT_WIDTH * AIRGAP_DEFAULT_HEIGHT * 4);
+      const f1 = new Uint8Array(f0.byteLength);
+      const fb = new Uint8Array(f0.byteLength);
+      const cam = new Uint8Array(camW * camH * 4);
+
+      const renderSubRectToCam = (src, sx0, sy0, sw, sh, dst, dw, dh, ox, oy, rw, rh) => {
+        dst.fill(32);
+        for (let i = 3; i < dw * dh * 4; i += 4) dst[i] = 255;
+        for (let dy = 0; dy < rh; dy++) {
+          const py0 = Math.max(0, Math.floor(sy0 + (dy * sh) / rh));
+          const py1 = Math.max(py0 + 1, Math.min(AIRGAP_DEFAULT_HEIGHT, Math.ceil(sy0 + ((dy + 1) * sh) / rh)));
+          for (let dx = 0; dx < rw; dx++) {
+            const px0 = Math.max(0, Math.floor(sx0 + (dx * sw) / rw));
+            const px1 = Math.max(px0 + 1, Math.min(AIRGAP_DEFAULT_WIDTH, Math.ceil(sx0 + ((dx + 1) * sw) / rw)));
+            let sr = 0, sg = 0, sb = 0, cnt = 0;
+            for (let py = py0; py < py1; py++) {
+              for (let px = px0; px < px1; px++) {
+                const si = (py * AIRGAP_DEFAULT_WIDTH + px) * 4;
+                sr += src[si]; sg += src[si + 1]; sb += src[si + 2];
+                cnt++;
+              }
+            }
+            const di = ((oy + dy) * dw + (ox + dx)) * 4;
+            dst[di] = Math.round(sr / cnt);
+            dst[di + 1] = Math.round(sg / cnt);
+            dst[di + 2] = Math.round(sb / cnt);
+            dst[di + 3] = 255;
+          }
+        }
+      };
+
+      let lockedFull = 0, totalFull = 0, sawCloseup = false;
+      let doneS = false, doneC = false;
+      for (let cap = 0; cap < 48 && (!doneS || !doneC); cap++) {
+        // 18.1 FPS RX against 60 Hz TX starting at 4088 (crosses 4095 -> 4096 mod-3 epoch wrap!)
+        const bf = 4088 + Math.floor(cap * 3.315);
+        tx.renderFrame(bf, f0, AirgapPixelFormat.RGBA8);
+        tx.renderFrame(bf + 1, f1, AirgapPixelFormat.RGBA8);
+        for (let i = 0; i < f0.byteLength; i += 4) {
+          for (let c = 0; c < 3; c++) {
+            const v = (1.0 - 0.342) * f0[i + c] + 0.342 * f1[i + c];
+            fb[i + c] = Math.max(0, Math.min(255, Math.round(79.0 + (v / 255.0) * (247.0 - 79.0))));
+          }
+          fb[i + 3] = 255;
+        }
+
+        if (cap < 3) {
+          // Upper-left close-up filling entire 1080x952 viewport (~120 px/tile)
+          renderSubRectToCam(fb, 0, 0, 560, 490, cam, camW, camH, 0, 0, camW, camH);
+        } else if (cap < 7) {
+          // Smooth pull-back to full-screen
+          const t = (cap - 2) / 4.0;
+          const sw = 560 + t * (1664 - 560);
+          const sh = 490 + t * (960 - 490);
+          if (t < 0.99) {
+            renderSubRectToCam(fb, 0, 0, sw, sh, cam, camW, camH, 0, 0, camW, camH);
+          } else {
+            renderSubRectToCam(fb, 0, 0, 1664, 960, cam, camW, camH, 68, 203, 944, 545);
+          }
+        } else {
+          renderSubRectToCam(fb, 0, 0, 1664, 960, cam, camW, camH, 68, 203, 944, 545);
+        }
+
+        const stS = rxSimd.ingestFrame(cam, camW, camH);
+        const stC = rxScal.ingestFrame(cam, camW, camH);
+        ensure(stS.status === stC.status && stS.anchorsDetected === stC.anchorsDetected &&
+               stS.stripsDecodedThisFrame === stC.stripsDecodedThisFrame,
+               `Zoom-out/18FPS SIMD128 != Scalar mismatch at cap=${cap}`);
+        const dgS = rxSimd.diagnostics();
+        if (cap < 3 && dgS.tilesCropped > 150) sawCloseup = true;
+        if (cap >= 7) {
+          totalFull++;
+          if (stS.anchorsDetected >= 85) lockedFull++;
+        }
+        if (stS.status === AirgapStatus.COMPLETE) doneS = true;
+        if (stC.status === AirgapStatus.COMPLETE) doneC = true;
+      }
+      ensure(doneS && doneC, "Upper-left zoom-out + 18 FPS + live-iPhone 1080x952 failed to complete");
+      ensure(sawCloseup, "Expected upper-left close-up partial crop detection");
+      const lockPct = totalFull > 0 ? (100.0 * lockedFull) / totalFull : 100.0;
+      ensure(lockPct >= 95.0, `Live-iPhone 1080x952 lock rate ${lockPct.toFixed(1)}% < 95.0%`);
+      const dg = rxSimd.diagnostics();
+      ensure(dg.levelSnrDb[0] > dg.levelSnrDb[2] && dg.levelSnrDb[2] > dg.levelSnrDb[3] &&
+             dg.levelSnrDb[3] > 0.5 && dg.levelSnrDb[4] === 0,
+             `Expected distinct per-shell SNRs [Sm1>S0>S1>0, S2==0], got ${JSON.stringify(dg.levelSnrDb)}`);
+      ensure(Buffer.compare(rxSimd.copyPayload(), payload) === 0, "Zoom-out payload SHA-256 mismatch");
+      console.log(`  WASM Upper-Left->Full Zoom-Out, 18 FPS & 1080x952 Live-iPhone Lock (${lockPct.toFixed(1)}% >= 95%): SIMD128 == Scalar BIT-EXACT PASS`);
     } finally {
       tx.destroy();
       rxSimd.destroy();

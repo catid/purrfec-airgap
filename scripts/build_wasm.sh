@@ -262,9 +262,12 @@ EXPORT_FLAGS+=("-Wl,--export=malloc" "-Wl,--export=free")
 
 HOT_FLAGS=(
   --target=wasm32-wasi
-  "--sysroot="
-  
+  "--sysroot=${WASI_SYSROOT}"
+  ${RES_ARGS[@]+"${RES_ARGS[@]}"}
   -O3
+  -mbulk-memory
+  -msign-ext
+  -mnontrapping-fptoint
   -fno-exceptions
   -fno-lto
   -fno-math-errno
@@ -279,6 +282,9 @@ COMMON_FLAGS=(
   "--sysroot=${WASI_SYSROOT}"
   ${RES_ARGS[@]+"${RES_ARGS[@]}"}
   -Oz
+  -mbulk-memory
+  -msign-ext
+  -mnontrapping-fptoint
   -fno-exceptions
   -fno-lto
   -fno-math-errno
@@ -357,7 +363,7 @@ build_variant() {
       -c "${WIREHAIR_DIR}/codec/v3/${wu}.cpp" -o "${objdir}/wh3_${wu//\//_}.o"
   done
   if [[ "${mode}" == "simd128" ]]; then
-    run_bg "${CLANGXX_BIN}" "${COMMON_FLAGS[@]}" -std=c++20 -fno-rtti -msimd128 \
+    run_bg "${CLANGXX_BIN}" "${HOT_FLAGS[@]}" -std=c++20 -fno-rtti -msimd128 \
       "${wirehair_defs[@]}" -I"${WIREHAIR_DIR}/include" -I"${WIREHAIR_DIR}/codec" -I"${WIREHAIR_DIR}/codec/v3" \
       -c "${WIREHAIR_DIR}/codec/v3/kernels/wh3_kernels_wasm_simd128.cpp" -o "${objdir}/wh3_simd128.o"
   fi
@@ -388,16 +394,23 @@ build_variant() {
     done
   fi
 
-  # purrfec-airgap core + SIMD128 TUs
-  for au in airgap_common airgap_geometry airgap_sender airgap_receiver airgap_continuous kernels/airgap_kernels_scalar; do
+  # purrfec-airgap core + hot RX/SIMD128 TUs
+  for au in airgap_common airgap_geometry airgap_sender airgap_receiver; do
     run_bg "${CLANGXX_BIN}" "${COMMON_FLAGS[@]}" -std=c++20 -fno-rtti -mno-simd128 \
       "${airgap_defs[@]}" \
       -I"${REPO_ROOT}/include" -I"${REPO_ROOT}/src" \
       -I"${CARACAL_DIR}/include" -I"${BOBCAT_DIR}/include" -I"${WIREHAIR_DIR}/include" \
       -c "${REPO_ROOT}/src/${au}.cpp" -o "${objdir}/airgap_${au//\//_}.o"
   done
+  for au in airgap_continuous kernels/airgap_kernels_scalar; do
+    run_bg "${CLANGXX_BIN}" "${HOT_FLAGS[@]}" -O2 -std=c++20 -fno-rtti -mno-simd128 \
+      "${airgap_defs[@]}" \
+      -I"${REPO_ROOT}/include" -I"${REPO_ROOT}/src" \
+      -I"${CARACAL_DIR}/include" -I"${BOBCAT_DIR}/include" -I"${WIREHAIR_DIR}/include" \
+      -c "${REPO_ROOT}/src/${au}.cpp" -o "${objdir}/airgap_${au//\//_}.o"
+  done
   if [[ "${mode}" == "simd128" ]]; then
-    run_bg "${CLANGXX_BIN}" "${COMMON_FLAGS[@]}" -std=c++20 -fno-rtti -msimd128 \
+    run_bg "${CLANGXX_BIN}" "${HOT_FLAGS[@]}" -std=c++20 -fno-rtti -msimd128 \
       "${airgap_defs[@]}" -I"${REPO_ROOT}/include" -I"${REPO_ROOT}/src" \
       -c "${REPO_ROOT}/src/kernels/airgap_kernels_wasm_simd128.cpp" -o "${objdir}/airgap_k_wasm_simd128.o"
   fi

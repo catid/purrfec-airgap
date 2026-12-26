@@ -183,7 +183,7 @@ const frameRgba = sender.renderFrame(0, null, AirgapPixelFormat.RGBA8);
 sender.destroy();
 ```
 
-To try the offline browser Send/Receive UI (including the built-in **Load Secret Photo** demo, `30 FPS` default TX pacing with `20 / 30 / 60 / 120 FPS` selector, in-place image preview on completion, JSON-copyable `91`-bullseye & `5`-shell Live Field Diagnostics, and in-browser WASM loopback verification), open **[purrfec.com/airgap](https://purrfec.com/airgap/)** or serve the repository root over a local static HTTP server (`http://localhost:8080/web/`).
+To try the offline browser Send/Receive UI (including the built-in **Load Secret Photo** demo, dedicated zero-copy `Transferable` `ArrayBuffer` Decode Web Worker [`web/rx_worker.mjs`](../web/rx_worker.mjs) with automatic main-thread fallback and adaptive mobile capture resolution, `30 FPS` default TX pacing with `20 / 30 / 60 / 120 FPS` selector, in-place image preview on completion, JSON-copyable `91`-bullseye & per-shell `[S-1, Sfar, S0, S1, S2]` Live Field Diagnostics, and in-browser WASM loopback verification), open **[purrfec.com/airgap](https://purrfec.com/airgap/)** or serve the repository root over a local static HTTP server (`http://localhost:8080/web/`).
 
 ---
 

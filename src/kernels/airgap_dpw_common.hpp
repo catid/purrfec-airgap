@@ -213,10 +213,55 @@ static constexpr uint8_t kTpc16DataPos[11] = {3, 5, 6, 7, 9, 10, 11, 12, 13, 14,
   return true;
 }
 
+[[maybe_unused]] static inline bool tpc16_try_hard_valid_q5_common(
+    const int16_t llr_q5[256], uint8_t out_msg15[15]) noexcept {
+  uint16_t grid[16];
+  for (int r = 0; r < 16; ++r) {
+    uint16_t w = 0u;
+    const int16_t *lr = llr_q5 + r * 16;
+    for (int c = 0; c < 16; ++c) {
+      if (lr[c] < 0) w |= static_cast<uint16_t>(1u << c);
+    }
+    const uint16_t syn = eham16_syndrome(w);
+    if (syn != 0u) {
+      if (syn > 16u) return false;
+      const uint32_t eb = static_cast<uint32_t>(syn - 1u);
+      const int32_t v_eb = static_cast<int32_t>(lr[eb]);
+      const int32_t a_eb = (v_eb < 0) ? -v_eb : v_eb;
+      const int32_t min_ac306 = 256 * a_eb + 256;
+      for (int c = 0; c < 16; ++c) {
+        if (c == static_cast<int>(eb)) continue;
+        const int32_t vc = static_cast<int32_t>(lr[c]);
+        const int32_t ac = (vc < 0) ? -vc : vc;
+        if (306 * ac < min_ac306) return false;
+      }
+      w ^= static_cast<uint16_t>(1u << eb);
+    }
+    grid[r] = w;
+  }
+  if ((grid[15] >> 15u) & 1u) return false;
+  for (int c = 0; c < 16; ++c) {
+    uint16_t w = 0u;
+    for (int r = 0; r < 16; ++r) {
+      if ((grid[r] >> c) & 1u) w |= static_cast<uint16_t>(1u << r);
+    }
+    if (eham16_syndrome(w) != 0u) return false;
+  }
+  for (int i = 0; i < 15; ++i) out_msg15[i] = 0u;
+  for (int b = 0; b < 120; ++b) {
+    const int r = b / 11, c = b % 11;
+    if ((grid[kTpc16DataPos[r]] >> kTpc16DataPos[c]) & 1u) {
+      out_msg15[b >> 3] |= static_cast<uint8_t>(1u << (7 - (b & 7)));
+    }
+  }
+  return true;
+}
+
 template <typename SisoRowFn>
 [[maybe_unused]] static inline bool tpc16_siso_grid256_q5_common(
     SisoRowFn siso_row, int16_t llr_q5[256], uint8_t out_msg15[15]) noexcept {
   llr_q5[255] = 1024;
+  if (tpc16_try_hard_valid_q5_common(llr_q5, out_msg15)) return true;
   int16_t ext_q5[256] = {};
   int16_t r_in[16], e_out[16];
   static constexpr int32_t kAlphaQ8[4] = {102, 141, 179, 218};
@@ -265,6 +310,60 @@ template <typename SisoRowFn>
   const int32_t max_u = static_cast<int32_t>((w - 1u) * 256u - 1u);
   const int32_t max_v = static_cast<int32_t>((h - 1u) * 256u - 1u);
 
+  if (out_dpw4096 == nullptr) {
+    int32_t tu16[16], bu16[16], tv16[16], bv16[16];
+    for (int qx = 0; qx < 16; ++qx) {
+      const int32_t lx = 4 * qx + 2;
+      const int32_t wx0 = 64 - lx;
+      tu16[qx] = (wx0 * u00 + lx * u10 + 32) >> 6;
+      bu16[qx] = (wx0 * u01 + lx * u11 + 32) >> 6;
+      tv16[qx] = (wx0 * v00 + lx * v10 + 32) >> 6;
+      bv16[qx] = (wx0 * v01 + lx * v11 + 32) >> 6;
+    }
+
+    uint32_t sat_quads = 0u;
+    for (uint32_t c = 0u; c < 56u; ++c) {
+      const uint32_t cx_cell = cell_cx[c];
+      const uint32_t cy_cell = cell_cy[c];
+      for (uint32_t qv = 0u; qv < 2u; ++qv) {
+        const int32_t ly = static_cast<int32_t>(4u * (cy_cell * 2u + qv) + 2u);
+        const int32_t wy0 = 64 - ly;
+        for (uint32_t qu = 0u; qu < 2u; ++qu) {
+          const uint32_t qx = cx_cell * 2u + qu;
+          int32_t cu = (wy0 * tu16[qx] + ly * bu16[qx] + 32) >> 6;
+          int32_t cv = (wy0 * tv16[qx] + ly * bv16[qx] + 32) >> 6;
+          if (cu < 0) cu = 0; else if (cu > max_u) cu = max_u;
+          if (cv < 0) cv = 0; else if (cv > max_v) cv = max_v;
+
+          const uint32_t x0 = static_cast<uint32_t>(cu >> 8);
+          const uint32_t y0 = static_cast<uint32_t>(cv >> 8);
+          const int32_t fx = cu & 255;
+          const int32_t fy = cv & 255;
+          const uint16_t *r0 = lin_q12 + static_cast<size_t>(y0) * w + x0;
+          const uint16_t *r1 = r0 + w;
+          const int32_t v0 = (256 - fx) * static_cast<int32_t>(r0[0]) + fx * static_cast<int32_t>(r0[1]);
+          const int32_t v1 = (256 - fx) * static_cast<int32_t>(r1[0]) + fx * static_cast<int32_t>(r1[1]);
+          const int32_t raw_q12 = ((256 - fy) * v0 + fy * v1 + 32768) >> 16;
+
+          const uint32_t q_i = qv * 2u + qu;
+          if (raw_q12 >= glare_q12) {
+            ++sat_quads;
+            out_q4_q5[c * 4u + q_i] = 0;
+          } else {
+            const int32_t diff = raw_q12 - mid_q12;
+            const int32_t prod = diff * inv_amp_q10;
+            const int32_t sgn = prod >> 31;
+            const int32_t abs_p = (prod ^ sgn) - sgn;
+            int32_t abs_q5 = (abs_p + 65536) >> 17;
+            if (abs_q5 > 70) abs_q5 = 70;
+            out_q4_q5[c * 4u + q_i] = static_cast<int8_t>((abs_q5 ^ sgn) - sgn);
+          }
+        }
+      }
+    }
+    return sat_quads * 4u;
+  }
+
   int32_t tu[32], bu[32], tv[32], bv[32];
   for (int k = 0; k < 32; ++k) {
     const int32_t lx = 2 * k + 1;
@@ -308,11 +407,12 @@ template <typename SisoRowFn>
 
             if (raw_q12 >= glare_q12) { ++sat_cnt; q_sat = true; }
             const int32_t diff = raw_q12 - mid_q12;
-            const int64_t prod = static_cast<int64_t>(diff) * static_cast<int64_t>(inv_amp_q10);
-            int32_t mq = static_cast<int32_t>((prod >= 0) ? ((prod + 2048) >> 12) : -((-prod + 2048) >> 12));
-            if (mq > 2253) mq = 2253;
-            if (mq < -2253) mq = -2253;
-            m_q10[mv * 2u + mu] = mq;
+            const int32_t prod = diff * inv_amp_q10;
+            const int32_t sgn = prod >> 31;
+            const int32_t abs_p = (prod ^ sgn) - sgn;
+            int32_t abs_mq = (abs_p + 2048) >> 12;
+            if (abs_mq > 2253) abs_mq = 2253;
+            m_q10[mv * 2u + mu] = (abs_mq ^ sgn) - sgn;
           }
         }
 
@@ -326,23 +426,21 @@ template <typename SisoRowFn>
           if (q5 < -127) q5 = -127;
           out_q4_q5[c * 4u + q_i] = static_cast<int8_t>(q5);
 
-          if (out_dpw4096 != nullptr) {
-            const uint32_t px0 = cx_cell * 8u + qu * 4u;
-            const uint32_t py0 = cy_cell * 8u + qv * 4u;
-            for (uint32_t mv = 0u; mv < 2u; ++mv) {
-              for (uint32_t mu = 0u; mu < 2u; ++mu) {
-                const int32_t m10 = m_q10[mv * 2u + mu];
-                int32_t mq8 = (m10 >= 0) ? ((m10 + 2) >> 2) : -((-m10 + 2) >> 2);
-                if (mq8 > 1000) mq8 = 1000;
-                if (mq8 < -1000) mq8 = -1000;
-                const int16_t v16 = static_cast<int16_t>(mq8);
-                const uint32_t rx0 = px0 + mu * 2u;
-                const uint32_t ry0 = py0 + mv * 2u;
-                out_dpw4096[(ry0 + 0u) * 64u + rx0 + 0u] = v16;
-                out_dpw4096[(ry0 + 0u) * 64u + rx0 + 1u] = v16;
-                out_dpw4096[(ry0 + 1u) * 64u + rx0 + 0u] = v16;
-                out_dpw4096[(ry0 + 1u) * 64u + rx0 + 1u] = v16;
-              }
+          const uint32_t px0 = cx_cell * 8u + qu * 4u;
+          const uint32_t py0 = cy_cell * 8u + qv * 4u;
+          for (uint32_t mv = 0u; mv < 2u; ++mv) {
+            for (uint32_t mu = 0u; mu < 2u; ++mu) {
+              const int32_t m10 = m_q10[mv * 2u + mu];
+              int32_t mq8 = (m10 >= 0) ? ((m10 + 2) >> 2) : -((-m10 + 2) >> 2);
+              if (mq8 > 1000) mq8 = 1000;
+              if (mq8 < -1000) mq8 = -1000;
+              const int16_t v16 = static_cast<int16_t>(mq8);
+              const uint32_t rx0 = px0 + mu * 2u;
+              const uint32_t ry0 = py0 + mv * 2u;
+              out_dpw4096[(ry0 + 0u) * 64u + rx0 + 0u] = v16;
+              out_dpw4096[(ry0 + 0u) * 64u + rx0 + 1u] = v16;
+              out_dpw4096[(ry0 + 1u) * 64u + rx0 + 0u] = v16;
+              out_dpw4096[(ry0 + 1u) * 64u + rx0 + 1u] = v16;
             }
           }
         }

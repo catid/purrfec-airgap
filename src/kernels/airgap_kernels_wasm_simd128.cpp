@@ -255,9 +255,9 @@ static void pyr_down2x_q12_wasm(
   }
 }
 
-static void eham16_siso_q5_wasm(
+[[gnu::always_inline]] static inline void eham16_siso_q5_wasm(
     const int16_t r_q5[16], int16_t ext_out_q5[16], int32_t alpha_q8) noexcept {
-  int16_t r_clamped[16];
+  alignas(16) int16_t r_clamped[16];
   uint16_t cands[16];
   int16_t metrics[16];
   int16_t best_m = kEhamNegInfQ5;
@@ -269,7 +269,7 @@ static void eham16_siso_q5_wasm(
   const v128_t vneg = wasm_i16x8_splat(kEhamNegInfQ5);
   v128_t comp_lo = vneg;
   v128_t comp_hi = vneg;
-  const int32_t fallback_mag = (static_cast<int32_t>(best_m) * 56 + 128) >> 8;
+  const int16_t fallback_mag16 = static_cast<int16_t>((static_cast<int32_t>(best_m) * 56 + 128) >> 8);
 
   for (int c = 0; c < 16; ++c) {
     const uint16_t diff = static_cast<uint16_t>(cands[c] ^ best_cw);
@@ -281,14 +281,30 @@ static void eham16_siso_q5_wasm(
     comp_lo = wasm_i16x8_max(comp_lo, wasm_v128_bitselect(vm, vneg, m_lo));
     comp_hi = wasm_i16x8_max(comp_hi, wasm_v128_bitselect(vm, vneg, m_hi));
   }
-  int16_t comp[16];
-  wasm_v128_store(comp, comp_lo);
-  wasm_v128_store(comp + 8, comp_hi);
-  for (int i = 0; i < 16; ++i) {
-    const uint16_t b_win = static_cast<uint16_t>((best_cw >> i) & 1u);
-    ext_out_q5[i] = eham16_finalize_extrinsic_q5(
-        best_m, comp[i], b_win, r_clamped[i], fallback_mag, alpha_q8);
-  }
+
+  const v128_t vbest  = wasm_i16x8_splat(best_m);
+  const v128_t vfall  = wasm_i16x8_splat(fallback_mag16);
+  const v128_t vcw    = wasm_i16x8_splat(static_cast<int16_t>(best_cw));
+  const v128_t valpha = wasm_i32x4_splat(alpha_q8);
+  const v128_t v128   = wasm_i32x4_splat(128);
+  const v128_t v1024  = wasm_i16x8_splat(1024);
+  const v128_t vm1024 = wasm_i16x8_splat(-1024);
+
+  auto finalize8 = [&](v128_t comp, v128_t vbits, const int16_t *r_ptr) noexcept -> v128_t {
+    const v128_t has_c = wasm_i16x8_gt(comp, vneg);
+    const v128_t half_d = wasm_u16x8_shr(wasm_i16x8_sub(vbest, comp), 1);
+    const v128_t mag = wasm_v128_bitselect(half_d, vfall, has_c);
+    const v128_t win_m = wasm_i16x8_eq(wasm_v128_and(vcw, vbits), vbits);
+    const v128_t l_app = wasm_i16x8_sub(wasm_v128_xor(mag, win_m), win_m);
+    const v128_t diff16 = wasm_i16x8_sub(l_app, wasm_v128_load(r_ptr));
+    const v128_t d_lo = wasm_i32x4_shr(wasm_i32x4_add(wasm_i32x4_mul(wasm_i32x4_extend_low_i16x8(diff16), valpha), v128), 8);
+    const v128_t d_hi = wasm_i32x4_shr(wasm_i32x4_add(wasm_i32x4_mul(wasm_i32x4_extend_high_i16x8(diff16), valpha), v128), 8);
+    const v128_t ext16 = wasm_i16x8_narrow_i32x4(d_lo, d_hi);
+    return wasm_i16x8_max(wasm_i16x8_min(ext16, v1024), vm1024);
+  };
+
+  wasm_v128_store(ext_out_q5 + 0, finalize8(comp_lo, vbits_lo, r_clamped + 0));
+  wasm_v128_store(ext_out_q5 + 8, finalize8(comp_hi, vbits_hi, r_clamped + 8));
 }
 
 static bool tpc16_siso_grid256_q5_wasm(
@@ -301,9 +317,110 @@ static uint32_t resample_tile56_q12_wasm(
     int32_t mid_q12, int32_t inv_amp_q10, int32_t glare_q12,
     const uint8_t cell_cx[56], const uint8_t cell_cy[56],
     int8_t out_q4_q5[224], int16_t *out_dpw4096) noexcept {
-  return resample_tile56_q12_common(
-      lin_q12, w, h, uv_corners_q8, mid_q12, inv_amp_q10, glare_q12,
-      cell_cx, cell_cy, out_q4_q5, out_dpw4096);
+  if (out_dpw4096 != nullptr) {
+    return resample_tile56_q12_common(
+        lin_q12, w, h, uv_corners_q8, mid_q12, inv_amp_q10, glare_q12,
+        cell_cx, cell_cy, out_q4_q5, out_dpw4096);
+  }
+
+  const int32_t u00 = uv_corners_q8[0], v00 = uv_corners_q8[1];
+  const int32_t u10 = uv_corners_q8[2], v10 = uv_corners_q8[3];
+  const int32_t u01 = uv_corners_q8[4], v01 = uv_corners_q8[5];
+  const int32_t u11 = uv_corners_q8[6], v11 = uv_corners_q8[7];
+  const v128_t v_zero  = wasm_i32x4_splat(0);
+  const v128_t v_max_u = wasm_i32x4_splat(static_cast<int32_t>((w - 1u) * 256u - 1u));
+  const v128_t v_max_v = wasm_i32x4_splat(static_cast<int32_t>((h - 1u) * 256u - 1u));
+  const v128_t v_32    = wasm_i32x4_splat(32);
+  const v128_t v_64    = wasm_i32x4_splat(64);
+  const v128_t v_255   = wasm_i32x4_splat(255);
+  const v128_t v_256   = wasm_i32x4_splat(256);
+  const v128_t v_32768 = wasm_i32x4_splat(32768);
+  const v128_t v_65536 = wasm_i32x4_splat(65536);
+  const v128_t v_70    = wasm_i32x4_splat(70);
+  const v128_t v_mid   = wasm_i32x4_splat(mid_q12);
+  const v128_t v_inv   = wasm_i32x4_splat(inv_amp_q10);
+  const v128_t v_glare = wasm_i32x4_splat(glare_q12);
+
+  alignas(16) int32_t tu16[16], bu16[16], tv16[16], bv16[16];
+  for (int qx = 0; qx < 16; ++qx) {
+    const int32_t lx = 4 * qx + 2;
+    const int32_t wx0 = 64 - lx;
+    tu16[qx] = (wx0 * u00 + lx * u10 + 32) >> 6;
+    bu16[qx] = (wx0 * u01 + lx * u11 + 32) >> 6;
+    tv16[qx] = (wx0 * v00 + lx * v10 + 32) >> 6;
+    bv16[qx] = (wx0 * v01 + lx * v11 + 32) >> 6;
+  }
+
+  v128_t sat_acc = v_zero;
+  for (uint32_t c = 0u; c < 56u; ++c) {
+    const uint32_t qx0 = static_cast<uint32_t>(cell_cx[c]) * 2u;
+    const uint32_t cy  = static_cast<uint32_t>(cell_cy[c]);
+    const int32_t ly0 = static_cast<int32_t>(cy * 8u + 2u);
+    const int32_t ly1 = ly0 + 4;
+    const v128_t v_ly  = wasm_i32x4_make(ly0, ly0, ly1, ly1);
+    const v128_t v_wy0 = wasm_i32x4_sub(v_64, v_ly);
+
+    const v128_t p_tu = wasm_v128_load64_splat(tu16 + qx0);
+    const v128_t p_bu = wasm_v128_load64_splat(bu16 + qx0);
+    const v128_t p_tv = wasm_v128_load64_splat(tv16 + qx0);
+    const v128_t p_bv = wasm_v128_load64_splat(bv16 + qx0);
+
+    v128_t cu = wasm_i32x4_shr(
+        wasm_i32x4_add(wasm_i32x4_add(wasm_i32x4_mul(v_wy0, p_tu), wasm_i32x4_mul(v_ly, p_bu)), v_32), 6);
+    v128_t cv = wasm_i32x4_shr(
+        wasm_i32x4_add(wasm_i32x4_add(wasm_i32x4_mul(v_wy0, p_tv), wasm_i32x4_mul(v_ly, p_bv)), v_32), 6);
+    cu = wasm_i32x4_min(wasm_i32x4_max(cu, v_zero), v_max_u);
+    cv = wasm_i32x4_min(wasm_i32x4_max(cv, v_zero), v_max_v);
+
+    const v128_t vx0 = wasm_u32x4_shr(cu, 8);
+    const v128_t vy0 = wasm_u32x4_shr(cv, 8);
+    const v128_t vfx = wasm_v128_and(cu, v_255);
+    const v128_t vfy = wasm_v128_and(cv, v_255);
+
+    const size_t off0 = static_cast<size_t>(wasm_u32x4_extract_lane(vy0, 0)) * w + wasm_u32x4_extract_lane(vx0, 0);
+    const size_t off1 = static_cast<size_t>(wasm_u32x4_extract_lane(vy0, 1)) * w + wasm_u32x4_extract_lane(vx0, 1);
+    const size_t off2 = static_cast<size_t>(wasm_u32x4_extract_lane(vy0, 2)) * w + wasm_u32x4_extract_lane(vx0, 2);
+    const size_t off3 = static_cast<size_t>(wasm_u32x4_extract_lane(vy0, 3)) * w + wasm_u32x4_extract_lane(vx0, 3);
+
+    v128_t vr0 = wasm_v128_load32_zero(lin_q12 + off0);
+    vr0 = wasm_v128_load32_lane(lin_q12 + off1, vr0, 1);
+    vr0 = wasm_v128_load32_lane(lin_q12 + off2, vr0, 2);
+    vr0 = wasm_v128_load32_lane(lin_q12 + off3, vr0, 3);
+
+    v128_t vr1 = wasm_v128_load32_zero(lin_q12 + off0 + w);
+    vr1 = wasm_v128_load32_lane(lin_q12 + off1 + w, vr1, 1);
+    vr1 = wasm_v128_load32_lane(lin_q12 + off2 + w, vr1, 2);
+    vr1 = wasm_v128_load32_lane(lin_q12 + off3 + w, vr1, 3);
+
+    const v128_t vwx = wasm_v128_or(wasm_i32x4_shl(vfx, 16), wasm_i32x4_sub(v_256, vfx));
+    const v128_t vv0 = wasm_i32x4_dot_i16x8(vr0, vwx);
+    const v128_t vv1 = wasm_i32x4_dot_i16x8(vr1, vwx);
+    const v128_t raw_q12 = wasm_i32x4_shr(
+        wasm_i32x4_add(
+            wasm_i32x4_add(wasm_i32x4_mul(wasm_i32x4_sub(v_256, vfy), vv0), wasm_i32x4_mul(vfy, vv1)),
+            v_32768),
+        16);
+
+    const v128_t is_sat = wasm_i32x4_ge(raw_q12, v_glare);
+    sat_acc = wasm_i32x4_sub(sat_acc, is_sat);
+
+    const v128_t diff = wasm_i32x4_sub(raw_q12, v_mid);
+    const v128_t prod = wasm_i32x4_mul(diff, v_inv);
+    const v128_t sgn = wasm_i32x4_shr(prod, 31);
+    const v128_t abs_p = wasm_i32x4_sub(wasm_v128_xor(prod, sgn), sgn);
+    const v128_t abs_q5 = wasm_i32x4_min(wasm_i32x4_shr(wasm_i32x4_add(abs_p, v_65536), 17), v_70);
+    const v128_t q5_raw = wasm_i32x4_sub(wasm_v128_xor(abs_q5, sgn), sgn);
+    const v128_t q5 = wasm_v128_andnot(q5_raw, is_sat);
+
+    const v128_t q16 = wasm_i16x8_narrow_i32x4(q5, q5);
+    const v128_t q8  = wasm_i8x16_narrow_i16x8(q16, q16);
+    wasm_v128_store32_lane(out_q4_q5 + c * 4u, q8, 0);
+  }
+
+  const uint32_t sat_quads =
+      wasm_u32x4_extract_lane(sat_acc, 0) + wasm_u32x4_extract_lane(sat_acc, 1) +
+      wasm_u32x4_extract_lane(sat_acc, 2) + wasm_u32x4_extract_lane(sat_acc, 3);
+  return sat_quads * 4u;
 }
 
 static const KernelTable kWasmTable = {

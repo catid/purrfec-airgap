@@ -2,7 +2,7 @@
 
 `purrfec-airgap` sends files across a physical air gap — from any computer screen to a phone, webcam, or second laptop — using **light alone**, with no cables, Wi-Fi, Bluetooth, or USB drives.
 
-Try it offline in your browser at **[purrfec.com/airgap](https://purrfec.com/airgap/)**: click **Load Secret Photo** on a sender screen and point any phone or laptop camera at the display. Everything runs locally in freestanding zero-import WebAssembly (`7.1 ms/frame` at `1080 x 768` inside a `4.59 MiB` arena) with zero network uploads.
+Try it offline in your browser at **[purrfec.com/airgap](https://purrfec.com/airgap/)**: click **Load Secret Photo** on a sender screen and point any phone or laptop camera at the display. Everything runs locally in a dedicated zero-copy WebAssembly Worker (`3.1 ms/frame` at `1080 x 768` inside a `4.59 MiB` arena) with zero network uploads.
 
 ![purrfec-airgap optical air-gap goodput across viewing distance, zero-corner partial crops, and real-world display/camera impairments](docs/charts/airgap_graceful_fade.png)
 
