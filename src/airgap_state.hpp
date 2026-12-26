@@ -46,16 +46,7 @@ struct StripScratch {
     alignas(64) int16_t walsh_co[kMaxModCellsPerStrip * 64u];
     alignas(64) int16_t walsh_cg[kMaxModCellsPerStrip * 64u];
   };
-  struct ContFineScratch {
-    alignas(64) float l4_obs[131072];
-    alignas(64) float l4_hb[65536];
-    alignas(64) uint8_t l4_bnd[65536];
-    alignas(64) int16_t l5_llr[524288];
-  };
-  union {
-    DiscScratch disc;
-    ContFineScratch cont_fine;
-  };
+  DiscScratch disc;
 
   alignas(64) int16_t obs_llr[kMaxWireBitsPerStrip];
   alignas(64) uint8_t obs_erasure[kMaxWireBytesPerStrip];
@@ -121,8 +112,6 @@ struct alignas(64) airgap_sender_t {
 
   airgap::internal::FrameScheduleEntry frame_ring[16];
   uint8_t corner_anchors[4][airgap::internal::kMaxAnchorPixels * airgap::internal::kMaxAnchorPixels];
-  uint8_t interior_anchors[2][airgap::internal::kContinuousInteriorAnchorPx * airgap::internal::kContinuousInteriorAnchorPx];
-  uint8_t micro_anchors[4][airgap::internal::kContinuousMicroAnchorPx * airgap::internal::kContinuousMicroAnchorPx];
   alignas(64) uint8_t strip_msg_buf[airgap::internal::kMaxInnerDataBytes + 64u];
   alignas(64) uint8_t strip_cw_buf[airgap::internal::kMaxWireBytesPerStrip + 64u];
   alignas(64) uint8_t strip_interleaved_buf[airgap::internal::kMaxWireBytesPerStrip + 64u];
@@ -185,16 +174,11 @@ struct alignas(64) airgap_receiver_t {
   bool has_last_diag_fseq;
   bool has_last_good_k1;
   bool has_tracked_roi;
-  bool has_last_good_reg;
   uint32_t last_diag_fseq;
   uint32_t tracked_anc_count;
   uint32_t tracked_y0;
   uint32_t tracked_y1;
-  uint32_t last_reg_w;
-  uint32_t last_reg_h;
   double last_good_k1;
-  uint8_t last_anchor_sig[64];
-  airgap::internal::ScreenRegistration last_good_reg;
   airgap_receiver_diagnostics_t diag;
 };
 static_assert(sizeof(airgap_receiver_diagnostics_t) == 256u,

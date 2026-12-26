@@ -11,26 +11,6 @@
 namespace airgap::internal {
 namespace {
 
-// Compile-time exact (d/255)^2.2 LUT in .rodata (0 .bss!), eliminating runtime std::pow in border scans
-consteval std::array<double, 256> build_gamma22_lut() noexcept {
-  std::array<double, 256> lut{};
-  lut[0] = 0.0;
-  lut[255] = 1.0;
-  for (uint32_t i = 1u; i < 255u; ++i) {
-    const double s = static_cast<double>(i) * (1.0 / 255.0);
-    double r = s;
-    for (int it = 0; it < 24; ++it) {
-      const double r2 = r * r;
-      const double r4 = r2 * r2;
-      r = (4.0 * r + s / r4) * 0.2;
-    }
-    lut[i] = s * s * r;
-  }
-  return lut;
-}
-
-static constexpr std::array<double, 256> kGamma22Lut = build_gamma22_lut();
-
 struct PtCorr {
   double disp_x;
   double disp_y;
@@ -455,321 +435,6 @@ static uint32_t infer_grid_from_top_anchors(
 }
 
 
-static bool fit_line_huber(
-    const double *xs, const double *ys, uint32_t n,
-    double *out_slope, double *out_intercept) noexcept {
-  if (n < 6u) return false;
-  double w[32];
-  for (uint32_t i = 0u; i < n; ++i) w[i] = 1.0;
-  double m = 0.0, c = 0.0;
-  for (int it = 0; it < 3; ++it) {
-    double sw = 0.0, sx = 0.0, sy = 0.0, sxx = 0.0, sxy = 0.0;
-    for (uint32_t i = 0u; i < n; ++i) {
-      sw  += w[i];
-      sx  += w[i] * xs[i];
-      sy  += w[i] * ys[i];
-      sxx += w[i] * xs[i] * xs[i];
-      sxy += w[i] * xs[i] * ys[i];
-    }
-    const double det = sw * sxx - sx * sx;
-    if (!(std::abs(det) > 1e-9)) return false;
-    m = (sw * sxy - sx * sy) / det;
-    c = (sy - m * sx) / sw;
-    for (uint32_t i = 0u; i < n; ++i) {
-      const double r = std::abs(ys[i] - (m * xs[i] + c));
-      w[i] = (r <= 1.25) ? 1.0 : (1.25 / r);
-    }
-  }
-  double sse = 0.0;
-  uint32_t inliers = 0u;
-  for (uint32_t i = 0u; i < n; ++i) {
-    const double r = ys[i] - (m * xs[i] + c);
-    if (std::abs(r) < 3.0) {
-      sse += r * r;
-      ++inliers;
-    }
-  }
-  if (inliers < (n * 2u) / 3u) return false;
-  if (!(sse / static_cast<double>(inliers) < 2.5)) return false;
-  *out_slope = m;
-  *out_intercept = c;
-  return true;
-}
-
-// Subpixel Euler-Maclaurin blurred-step 4-line projective screen acquisition fallback
-// for extreme 4x..16x far/heavy-defocus Continuous DPW-Tree frames when < 3 CARACAL_FAR anchors resolve.
-static bool try_acquire_continuous_screen_quad(
-    const uint8_t *cam_luma,
-    uint32_t cam_w,
-    uint32_t cam_h,
-    bool fallback_far_flag,
-    bool fallback_ada_flag,
-    bool have_bl_anchor,
-    uint32_t bl_epoch,
-    ScreenRegistration *out_reg) noexcept {
-  if (cam_w < 160u || cam_h < 120u) return false;
-
-  // 1. Estimate ambient background luma (outer sensor perimeter) and 96th-percentile bright foreground
-  uint32_t hist[256] = {};
-  uint32_t b_hist[256] = {};
-  uint32_t b_cnt = 0u;
-  for (uint32_t y = 0u; y < cam_h; ++y) {
-    const uint8_t *row = cam_luma + static_cast<size_t>(y) * cam_w;
-    if (y < 3u || y + 3u >= cam_h) {
-      for (uint32_t x = 0u; x < cam_w; ++x) {
-        b_hist[row[x]]++;
-        b_cnt++;
-      }
-    } else {
-      for (uint32_t x = 0u; x < 3u; ++x) {
-        b_hist[row[x]]++;
-        b_hist[row[cam_w - 1u - x]]++;
-        b_cnt += 2u;
-      }
-    }
-    for (uint32_t x = 0u; x < cam_w; x += 2u) {
-      hist[row[x]]++;
-    }
-  }
-  uint32_t acc = 0u;
-  double base_dn = 32.0;
-  for (uint32_t d = 0u; d < 256u; ++d) {
-    acc += b_hist[d];
-    if (acc * 2u >= b_cnt) {
-      base_dn = static_cast<double>(d);
-      break;
-    }
-  }
-  const uint32_t tot_s = ((cam_w + 1u) >> 1u) * cam_h;
-  acc = 0u;
-  double hi_dn = 220.0;
-  for (uint32_t d = 0u; d < 256u; ++d) {
-    acc += hist[d];
-    if (static_cast<uint64_t>(acc) * 1000ULL >= static_cast<uint64_t>(tot_s) * 997ULL) {
-      hi_dn = static_cast<double>(d);
-      break;
-    }
-  }
-  if (!(hi_dn - base_dn >= 42.0)) return false;
-
-  const double thresh = base_dn + 0.36 * (hi_dn - base_dn);
-
-  // Coarse foreground bounding box
-  uint32_t xmin = cam_w, xmax = 0u, ymin = cam_h, ymax = 0u;
-  for (uint32_t y = 2u; y + 2u < cam_h; y += 2u) {
-    const uint8_t *row = cam_luma + static_cast<size_t>(y) * cam_w;
-    for (uint32_t x = 2u; x + 2u < cam_w; x += 2u) {
-      if (static_cast<double>(row[x]) >= thresh) {
-        if (x < xmin) xmin = x;
-        if (x > xmax) xmax = x;
-        if (y < ymin) ymin = y;
-        if (y > ymax) ymax = y;
-      }
-    }
-  }
-  if (!(xmax > xmin + 44u && ymax > ymin + 24u)) return false;
-
-  const double hi_lin = kGamma22Lut[static_cast<size_t>(std::clamp(static_cast<int>(hi_dn + 0.5), 0, 255))];
-  auto find_edge_1d = [&](bool horiz, int fixed_coord, bool from_end, double *out_pos) noexcept -> bool {
-    const int n = horiz ? static_cast<int>(cam_w) : static_cast<int>(cam_h);
-    auto get_lin = [&](int idx) noexcept -> double {
-      const int c = std::clamp(idx, 0, n - 1);
-      const uint8_t dn = horiz
-          ? cam_luma[static_cast<size_t>(fixed_coord) * cam_w + static_cast<size_t>(c)]
-          : cam_luma[static_cast<size_t>(c) * cam_w + static_cast<size_t>(fixed_coord)];
-      return kGamma22Lut[dn];
-    };
-    auto p = [&](int k) noexcept -> double {
-      return get_lin(from_end ? (n - 1 - k) : k);
-    };
-    double b_lin = 0.0;
-    const int guard = std::min(5, n / 12);
-    if (guard < 2) return false;
-    for (int j = 0; j < guard; ++j) b_lin += p(j);
-    b_lin /= static_cast<double>(guard);
-    const double step_th = b_lin + 0.34 * std::max(0.15, hi_lin - b_lin);
-    int i = guard;
-    while (i < (n * 3) / 4 && p(i) < step_th) ++i;
-    if (i >= (n * 3) / 4 || i + 4 >= n) return false;
-
-    // Use peak of the outer white border plateau (j = 0..2) so thin 24 px top/bottom borders at 0.125x never average interior cells
-    const double lvl = std::max({p(i), p(i + 1), p(std::min(n - 1, i + 2))});
-    if (!(lvl - b_lin > 0.12)) return false;
-
-    // Euler-Maclaurin blur-invariant subpixel edge integral stopped at the plateau peak
-    int peak_j = i;
-    if (p(i + 1) >= p(peak_j)) peak_j = i + 1;
-    if (i + 2 < n && p(i + 2) >= p(peak_j)) peak_j = i + 2;
-    const int j0 = std::max(0, i - 4);
-    const int j1 = peak_j;
-    double pos = static_cast<double>(j1) + 0.5;
-    const double inv_span = 1.0 / (lvl - b_lin);
-    for (int j = j0; j <= j1; ++j) {
-      pos -= std::clamp((p(j) - b_lin) * inv_span, 0.0, 1.0);
-    }
-    // Map step transition to pixel-center coordinate (-0.5 at left/top outer boundary, W-0.5 at right/bottom)
-    *out_pos = from_end ? (static_cast<double>(n - 1) - pos) : pos;
-    return true;
-  };
-
-  // 2. Measure per-side trapezoid spans [ymin_L, ymax_L], [ymin_R, ymax_R], [xmin_T, xmax_T], [xmin_B, xmax_B]
-  // so steep 45-deg 3D perspective foreshortening never scans past the shorter far edge onto slanted adjacent edges!
-  const uint32_t x_band = std::max(6u, (xmax - xmin) / 7u);
-  const uint32_t y_band = std::max(6u, (ymax - ymin) / 7u);
-  uint32_t ymin_L = cam_h, ymax_L = 0u, ymin_R = cam_h, ymax_R = 0u;
-  uint32_t xmin_T = cam_w, xmax_T = 0u, xmin_B = cam_w, xmax_B = 0u;
-  for (uint32_t y = ymin; y <= ymax; ++y) {
-    const uint8_t *row = cam_luma + static_cast<size_t>(y) * cam_w;
-    for (uint32_t x = xmin; x <= std::min(xmax, xmin + x_band); ++x) {
-      if (static_cast<double>(row[x]) >= thresh) { ymin_L = std::min(ymin_L, y); ymax_L = std::max(ymax_L, y); break; }
-    }
-    for (uint32_t x = xmax; x >= (xmax > xmin + x_band ? xmax - x_band : xmin); --x) {
-      if (static_cast<double>(row[x]) >= thresh) { ymin_R = std::min(ymin_R, y); ymax_R = std::max(ymax_R, y); break; }
-      if (x == 0u) break;
-    }
-  }
-  for (uint32_t x = xmin; x <= xmax; ++x) {
-    for (uint32_t y = ymin; y <= std::min(ymax, ymin + y_band); ++y) {
-      if (static_cast<double>(cam_luma[static_cast<size_t>(y) * cam_w + x]) >= thresh) {
-        xmin_T = std::min(xmin_T, x); xmax_T = std::max(xmax_T, x); break;
-      }
-    }
-    for (uint32_t y = ymax; y >= (ymax > ymin + y_band ? ymax - y_band : ymin); --y) {
-      if (static_cast<double>(cam_luma[static_cast<size_t>(y) * cam_w + x]) >= thresh) {
-        xmin_B = std::min(xmin_B, x); xmax_B = std::max(xmax_B, x); break;
-      }
-      if (y == 0u) break;
-    }
-  }
-  if (!(ymax_L > ymin_L + 12u && ymax_R > ymin_R + 12u && xmax_T > xmin_T + 20u && xmax_B > xmin_B + 20u)) {
-    return false;
-  }
-
-  const double yL_lo = static_cast<double>(ymin_L) + 0.24 * static_cast<double>(ymax_L - ymin_L);
-  const double yL_hi = static_cast<double>(ymax_L) - 0.24 * static_cast<double>(ymax_L - ymin_L);
-  const double yR_lo = static_cast<double>(ymin_R) + 0.24 * static_cast<double>(ymax_R - ymin_R);
-  const double yR_hi = static_cast<double>(ymax_R) - 0.24 * static_cast<double>(ymax_R - ymin_R);
-  double lv_y[24], lv_u[24], rv_y[24], rv_u[24];
-  uint32_t nL = 0u, nR = 0u;
-  for (uint32_t k = 0u; k < 24u; ++k) {
-    const int yL = std::clamp(
-        static_cast<int>(std::lround(yL_lo + (yL_hi - yL_lo) * (static_cast<double>(k) / 23.0))),
-        2, static_cast<int>(cam_h) - 3);
-    const int yR = std::clamp(
-        static_cast<int>(std::lround(yR_lo + (yR_hi - yR_lo) * (static_cast<double>(k) / 23.0))),
-        2, static_cast<int>(cam_h) - 3);
-    double u_pos = 0.0;
-    if (find_edge_1d(true, yL, false, &u_pos)) { lv_y[nL] = static_cast<double>(yL); lv_u[nL] = u_pos; ++nL; }
-    if (find_edge_1d(true, yR, true,  &u_pos)) { rv_y[nR] = static_cast<double>(yR); rv_u[nR] = u_pos; ++nR; }
-  }
-  double mL = 0.0, cL = 0.0, mR = 0.0, cR = 0.0;
-  if (!fit_line_huber(lv_y, lv_u, nL, &mL, &cL)) return false;
-  if (!fit_line_huber(rv_y, rv_u, nR, &mR, &cR)) return false;
-
-  // 3. Sample 24 middle vertical columns along Top [xmin_T, xmax_T] and Bottom [xmin_B, xmax_B] plateau spans
-  const double xT_lo = static_cast<double>(xmin_T) + 0.18 * static_cast<double>(xmax_T - xmin_T);
-  const double xT_hi = static_cast<double>(xmax_T) - 0.18 * static_cast<double>(xmax_T - xmin_T);
-  const double xB_lo = static_cast<double>(xmin_B) + 0.18 * static_cast<double>(xmax_B - xmin_B);
-  const double xB_hi = static_cast<double>(xmax_B) - 0.18 * static_cast<double>(xmax_B - xmin_B);
-  double tu_x[24], tu_v[24], bu_x[24], bu_v[24];
-  uint32_t nT = 0u, nB = 0u;
-  for (uint32_t k = 0u; k < 24u; ++k) {
-    const int xT = std::clamp(
-        static_cast<int>(std::lround(xT_lo + (xT_hi - xT_lo) * (static_cast<double>(k) / 23.0))),
-        2, static_cast<int>(cam_w) - 3);
-    const int xB = std::clamp(
-        static_cast<int>(std::lround(xB_lo + (xB_hi - xB_lo) * (static_cast<double>(k) / 23.0))),
-        2, static_cast<int>(cam_w) - 3);
-    double v_pos = 0.0;
-    if (find_edge_1d(false, xT, false, &v_pos)) { tu_x[nT] = static_cast<double>(xT); tu_v[nT] = v_pos; ++nT; }
-    if (find_edge_1d(false, xB, true,  &v_pos)) { bu_x[nB] = static_cast<double>(xB); bu_v[nB] = v_pos; ++nB; }
-  }
-  double mT = 0.0, cT = 0.0, mB = 0.0, cB = 0.0;
-  if (!fit_line_huber(tu_x, tu_v, nT, &mT, &cT)) return false;
-  if (!fit_line_huber(bu_x, bu_v, nB, &mB, &cB)) return false;
-
-  // 4. Intersect (u = mS * v + cS) with (v = mH * u + cH) -> (1 - mS*mH)*u = mS*cH + cS
-  auto intersect_hv = [](double mS, double cS, double mH, double cH, double *ou, double *ov) noexcept -> bool {
-    const double den = 1.0 - mS * mH;
-    if (!(std::abs(den) > 1e-6)) return false;
-    const double u = (mS * cH + cS) / den;
-    const double v = mH * u + cH;
-    *ou = u; *ov = v;
-    return std::isfinite(u) && std::isfinite(v);
-  };
-
-  double q[8] = {};
-  if (!intersect_hv(mL, cL, mT, cT, &q[0], &q[1])) return false; // TL
-  if (!intersect_hv(mR, cR, mT, cT, &q[2], &q[3])) return false; // TR
-  if (!intersect_hv(mR, cR, mB, cB, &q[4], &q[5])) return false; // BR
-  if (!intersect_hv(mL, cL, mB, cB, &q[6], &q[7])) return false; // BL
-
-  const double w_top = std::hypot(q[2] - q[0], q[3] - q[1]);
-  const double w_bot = std::hypot(q[4] - q[6], q[5] - q[7]);
-  const double h_lft = std::hypot(q[6] - q[0], q[7] - q[1]);
-  const double h_rgt = std::hypot(q[4] - q[2], q[5] - q[3]);
-  if (!(w_top >= 32.0 && w_bot >= 32.0 && h_lft >= 16.0 && h_rgt >= 16.0)) return false;
-  const double aspect = (w_top + w_bot) / (h_lft + h_rgt);
-  if (!(aspect >= 0.90 && aspect <= 2.75)) return false;
-
-  // 5. Fit exact 8-DoF projective homography H from display outer boundary (-0.5 .. W-0.5, -0.5 .. H-0.5)
-  const double Wd = static_cast<double>(AIRGAP_DEFAULT_WIDTH);
-  const double Hd = static_cast<double>(AIRGAP_DEFAULT_HEIGHT);
-  PtCorr corrs[4] = {
-      {-0.5,      -0.5,      q[0], q[1]},
-      {Wd - 0.5,  -0.5,      q[2], q[3]},
-      {Wd - 0.5,  Hd - 0.5,  q[4], q[5]},
-      {-0.5,      Hd - 0.5,  q[6], q[7]},
-  };
-  out_reg->cam_cx = (static_cast<double>(cam_w) - 1.0) * 0.5;
-  out_reg->cam_cy = (static_cast<double>(cam_h) - 1.0) * 0.5;
-  out_reg->cam_f  = 0.5 * std::hypot(static_cast<double>(cam_w), static_cast<double>(cam_h));
-
-  double H[9] = {};
-  const double sse = eval_k1_model(corrs, 4u, 0.0, out_reg->cam_cx, out_reg->cam_cy, out_reg->cam_f, H);
-  if (!(sse < 16.0)) return false;
-
-  // 6. Verify Continuous canvas signature: bright outer white border + monotone left/right gray-rail stair!
-  auto sample_disp = [&](double dx, double dy) noexcept -> double {
-    double u = 0.0, v = 0.0;
-    project_distorted(H, 0.0, out_reg->cam_cx, out_reg->cam_cy, out_reg->cam_f, dx, dy, &u, &v);
-    return sample_luma_bilinear(cam_luma, cam_w, cam_h, u, v);
-  };
-
-  const double wb = 0.25 * (sample_disp(832.0, 11.0) + sample_disp(832.0, 949.0) +
-                            sample_disp(26.0, 480.0) + sample_disp(1638.0, 480.0));
-  // Bottom bezel 5-knot gray staircase (60x36 px patches centered at x = 560, 624, 688, 752, 816, y = 916)
-  const double g0 = sample_disp(560.0, 916.0);
-  const double g1 = sample_disp(624.0, 916.0);
-  const double g2 = sample_disp(688.0, 916.0);
-  const double g3 = sample_disp(752.0, 916.0);
-  const double g4 = sample_disp(816.0, 916.0);
-  if (!(wb > g0 + 14.0 && g4 > g0 + 12.0 && g2 > g0 + 3.0 && g4 >= g2 && g3 >= g1)) {
-    return false;
-  }
-
-  out_reg->radial_k1 = 0.0;
-  std::memcpy(out_reg->H, H, sizeof(H));
-  std::memcpy(out_reg->screen_quad, q, sizeof(q));
-  out_reg->detected_preset = AIRGAP_PRESET_CONTINUOUS;
-  out_reg->detected_grid = AIRGAP_GRID_COARSE_69X40;
-  out_reg->detected_continuous_far = fallback_far_flag;
-  out_reg->detected_adaptive_subblocks = fallback_ada_flag;
-  out_reg->border_fallback_used = true;
-  out_reg->lock_mode = AIRGAP_LOCK_BORDER;
-  out_reg->reproj_rms_px = std::sqrt(sse * 0.25);
-  out_reg->mode_from_anchor = have_bl_anchor;
-  out_reg->epoch_from_anchor = have_bl_anchor;
-  out_reg->detected_epoch = bl_epoch;
-  out_reg->cam_px_per_disp_px = std::min(0.5 * (w_top + w_bot) / Wd, 0.5 * (h_lft + h_rgt) / Hd);
-  out_reg->measured_px_per_cell = out_reg->cam_px_per_disp_px * static_cast<double>(kContinuousSuperPx);
-  out_reg->mesh_rows = 0u;
-  out_reg->mesh_cols = 0u;
-  out_reg->saddles_tracked = 0u;
-  out_reg->valid = true;
-  return true;
-}
-
 } // namespace
 
 static double anchor_avg_side_px(const caracal_detection_t *d) noexcept {
@@ -880,7 +545,7 @@ bool register_camera_frame(
   out_reg->detected_preset = fallback_preset;
   out_reg->detected_grid = resolve_concrete_grid(fallback_grid, fallback_preset);
 
-  constexpr uint32_t kNumAnchors = 10u; // 0..3: TL,TR,BR,BL; 4..5: CL,CR; 6..9: CT,CB,QL,QR
+  constexpr uint32_t kNumAnchors = 4u; // 0..3: discrete outer corners TL, TR, BR, BL
 
   auto match_anchors_from_dets = [&](int count, const caracal_detection_t *matched_out[kNumAnchors], uint32_t *out_mask) noexcept -> uint32_t {
     for (uint32_t a = 0u; a < kNumAnchors; ++a) matched_out[a] = nullptr;
@@ -890,21 +555,8 @@ bool register_camera_frame(
       int slot = -1;
       if (d.id >= 0 && d.id <= 2) {
         slot = d.id;
-      } else if (d.id == kContinuousClId) {
-        slot = 4;
-      } else if (d.id == kContinuousQlId) {
-        slot = 8;
-      } else if (d.id == kContinuousQrId) {
-        slot = 9;
-      } else if ((d.id >= kCornerBlBaseId && d.id <= kCornerBlMaxId) ||
-                 (d.id >= kContinuousBlBaseId && d.id <= kContinuousBlMaxId)) {
+      } else if (d.id >= kCornerBlBaseId && d.id <= kCornerBlMaxId) {
         slot = 3;
-      } else if (d.id >= kContinuousCrBaseId && d.id <= kContinuousCrMaxId) {
-        slot = 5;
-      } else if (d.id >= kContinuousCtBaseId && d.id <= kContinuousCtMaxId) {
-        slot = 6;
-      } else if (d.id >= kContinuousCbBaseId && d.id <= kContinuousCbMaxId) {
-        slot = 7;
       }
       if (slot >= 0 && (matched_out[slot] == nullptr || d.confidence > matched_out[slot]->confidence)) {
         matched_out[slot] = &d;
@@ -1115,66 +767,11 @@ bool register_camera_frame(
   out_reg->anchors_detected = n_anchors;
   out_reg->corner_mask = corner_mask;
 
-  auto decode_cont_mode_anchor = [&](uint32_t *out_w6) noexcept -> bool {
-    if (matched[3] != nullptr && matched[3]->id >= kContinuousBlBaseId && matched[3]->id <= kContinuousBlMaxId) {
-      *out_w6 = static_cast<uint32_t>(matched[3]->id - kContinuousBlBaseId);
-      return true;
-    }
-    if (matched[5] != nullptr) {
-      *out_w6 = static_cast<uint32_t>(matched[5]->id - kContinuousCrBaseId);
-      return true;
-    }
-    if (matched[6] != nullptr) {
-      *out_w6 = static_cast<uint32_t>(matched[6]->id - kContinuousCtBaseId);
-      return true;
-    }
-    if (matched[7] != nullptr) {
-      *out_w6 = static_cast<uint32_t>(matched[7]->id - kContinuousCbBaseId);
-      return true;
-    }
-    return false;
-  };
-
-  auto try_border_fallback = [&]() noexcept -> bool {
-    if (fallback_preset == AIRGAP_PRESET_CONTINUOUS ||
-        cfg.preset == AIRGAP_PRESET_CONTINUOUS ||
-        cfg.grid == AIRGAP_GRID_AUTO) {
-      bool fb_far = (cfg.flags & AIRGAP_FLAG_CONTINUOUS_FAR) != 0u;
-      bool fb_ada = (cfg.flags & AIRGAP_FLAG_ADAPTIVE_STREAM) != 0u;
-      uint32_t w6 = 0u;
-      const bool have_mode_anc = decode_cont_mode_anchor(&w6);
-      uint32_t anc_ep = 0u;
-      if (have_mode_anc) {
-        fb_far = (w6 & 0x1u) != 0u;
-        fb_ada = ((w6 >> 1u) & 0x1u) != 0u;
-        anc_ep = (w6 >> 2u) & 0xFu;
-      }
-      return try_acquire_continuous_screen_quad(
-          cam_luma, cam_w, cam_h, fb_far, fb_ada, have_mode_anc, anc_ep, out_reg);
-    }
-    return false;
-  };
-
   if (n_anchors == 0u) {
-    return try_border_fallback();
+    return false;
   }
 
-  uint32_t cont_w6 = 0u;
-  if (decode_cont_mode_anchor(&cont_w6)) {
-    out_reg->detected_mode_word7 = cont_w6;
-    out_reg->detected_preset = AIRGAP_PRESET_CONTINUOUS;
-    out_reg->detected_grid = AIRGAP_GRID_COARSE_69X40;
-    out_reg->detected_continuous_far = (cont_w6 & 0x1u) != 0u;
-    out_reg->detected_adaptive_subblocks = ((cont_w6 >> 1u) & 0x1u) != 0u;
-    out_reg->detected_epoch = (cont_w6 >> 2u) & 0xFu;
-    out_reg->epoch_from_anchor = true;
-    out_reg->mode_from_anchor = true;
-  } else if ((corner_mask & 0x3D0u) != 0u) { // CL (bit 4), QL (bit 8), or QR (bit 9)
-    out_reg->detected_preset = AIRGAP_PRESET_CONTINUOUS;
-    out_reg->detected_grid = AIRGAP_GRID_COARSE_69X40;
-    out_reg->detected_continuous_far = (cfg.flags & AIRGAP_FLAG_CONTINUOUS_FAR) != 0u;
-    out_reg->mode_from_anchor = true;
-  } else if (matched[3] != nullptr) {
+  if (matched[3] != nullptr) {
     const uint32_t w7 = static_cast<uint32_t>(matched[3]->id - kCornerBlBaseId);
     out_reg->detected_mode_word7 = w7;
     out_reg->detected_preset = w7 & 0x3u;
@@ -1183,84 +780,13 @@ bool register_camera_frame(
     out_reg->detected_epoch = (w7 >> 5u) & 0x3u;
     out_reg->epoch_from_anchor = true;
     out_reg->mode_from_anchor = true;
-  } else if (fallback_preset == AIRGAP_PRESET_CONTINUOUS && cfg.grid != AIRGAP_GRID_AUTO) {
-    out_reg->detected_preset = AIRGAP_PRESET_CONTINUOUS;
-    out_reg->detected_grid = AIRGAP_GRID_COARSE_69X40;
-    out_reg->detected_continuous_far = (cfg.flags & AIRGAP_FLAG_CONTINUOUS_FAR) != 0u;
-  } else {
-    bool is_cont_sig = (fallback_preset == AIRGAP_PRESET_CONTINUOUS);
-    if (cfg.grid == AIRGAP_GRID_AUTO || cfg.preset == AIRGAP_PRESET_CONTINUOUS) {
-      const double c_lo_t = 0.1 * static_cast<double>(kContinuousAnchorPx) - 0.5;
-      const double c_hi_t = 0.9 * static_cast<double>(kContinuousAnchorPx) - 0.5;
-      const double cdx[4] = {c_lo_t, c_hi_t, c_hi_t, c_lo_t};
-      const double cdy[4] = {c_lo_t, c_lo_t, c_hi_t, c_hi_t};
-      PtCorr tcorrs[12];
-      uint32_t tn = 0u;
-      for (uint32_t a = 0u; a < 3u; ++a) {
-        if (matched[a] == nullptr) continue;
-        for (uint32_t c = 0u; c < 4u; ++c) {
-          tcorrs[tn++] = {
-              static_cast<double>(kContinuousAnchorAx0[a]) + cdx[c],
-              static_cast<double>(kContinuousAnchorAy0[a]) + cdy[c],
-              matched[a]->corners[2u * c],
-              matched[a]->corners[2u * c + 1u],
-          };
-        }
-      }
-      if (tn >= 4u) {
-        const double tcx = (static_cast<double>(cam_w) - 1.0) * 0.5;
-        const double tcy = (static_cast<double>(cam_h) - 1.0) * 0.5;
-        const double tf  = 0.5 * std::hypot(static_cast<double>(cam_w), static_cast<double>(cam_h));
-        double tH[9] = {};
-        if (eval_k1_model(tcorrs, tn, 0.0, tcx, tcy, tf, tH) < 144.0 * static_cast<double>(tn)) {
-          double w_sum = 0.0, g_sum = 0.0;
-          uint32_t w_cnt = 0u, g_cnt = 0u;
-          auto probe = [&](double dx, double dy, bool is_white) noexcept {
-            double u = 0.0, v = 0.0;
-            project_distorted(tH, 0.0, tcx, tcy, tf, dx, dy, &u, &v);
-            if (u >= 2.0 && v >= 2.0 &&
-                u <= static_cast<double>(cam_w - 3u) &&
-                v <= static_cast<double>(cam_h - 3u)) {
-              const double val = sample_luma_bilinear(cam_luma, cam_w, cam_h, u, v);
-              if (is_white) { w_sum += val; ++w_cnt; }
-              else          { g_sum += val; ++g_cnt; }
-            }
-          };
-          if (matched[0] != nullptr) {
-            probe(6.0, 60.0, true);   probe(60.0, 6.0, true);
-            probe(224.0, 10.0, true); probe(10.0, 224.0, true);
-            probe(198.0, 96.0, false); probe(96.0, 198.0, false);
-          }
-          if (matched[1] != nullptr) {
-            probe(1658.0, 60.0, true);  probe(1604.0, 6.0, true);
-            probe(1440.0, 10.0, true);  probe(1654.0, 224.0, true);
-            probe(1466.0, 96.0, false); probe(1568.0, 198.0, false);
-          }
-          if (matched[2] != nullptr) {
-            probe(1658.0, 900.0, true);  probe(1604.0, 954.0, true);
-            probe(1440.0, 950.0, true);  probe(1654.0, 736.0, true);
-            probe(1466.0, 864.0, false); probe(1568.0, 762.0, false);
-          }
-          if (w_cnt >= 2u && g_cnt >= 1u) {
-            is_cont_sig = ((w_sum / w_cnt) > (g_sum / g_cnt) + 18.0);
-          }
-        }
-      }
-    }
-    if (is_cont_sig) {
-      out_reg->detected_preset = AIRGAP_PRESET_CONTINUOUS;
-      out_reg->detected_grid = AIRGAP_GRID_COARSE_69X40;
-      out_reg->detected_continuous_far = (cfg.flags & AIRGAP_FLAG_CONTINUOUS_FAR) != 0u;
-    } else if (cfg.grid == AIRGAP_GRID_AUTO && fallback_grid == AIRGAP_GRID_AUTO) {
-      const uint32_t inf_g = infer_grid_from_any_outer_pair(matched[0], matched[1], matched[2]);
-      if (inf_g != 0u) out_reg->detected_grid = inf_g;
-    }
+  } else if (cfg.grid == AIRGAP_GRID_AUTO && fallback_grid == AIRGAP_GRID_AUTO) {
+    const uint32_t inf_g = infer_grid_from_any_outer_pair(matched[0], matched[1], matched[2]);
+    if (inf_g != 0u) out_reg->detected_grid = inf_g;
   }
 
-  const bool is_cont = (out_reg->detected_preset == AIRGAP_PRESET_CONTINUOUS);
   const GridSpec &sp = grid_spec(out_reg->detected_grid);
 
-  uint32_t n_large_anc = 0u;
   auto anchor_near_border = [&](const caracal_detection_t *d) noexcept -> bool {
     if (d == nullptr) return false;
     for (uint32_t c = 0u; c < 4u; ++c) {
@@ -1274,40 +800,23 @@ bool register_camera_frame(
     }
     return false;
   };
-  for (uint32_t a = 0u; a < kNumAnchors; ++a) {
-    if (matched[a] == nullptr || (!is_cont && a >= 4u)) continue;
-    if (a < 6u) ++n_large_anc;
-  }
 
-  PtCorr corrs[40];
-  uint32_t corr_anc[10] = {};
+  PtCorr corrs[16];
+  uint32_t corr_anc[4] = {};
   uint32_t n_inc_anc = 0u;
   uint32_t n_pts = 0u;
   double max_anc_side_px = 0.0;
   double min_dx = 1e9, max_dx = -1e9, min_dy = 1e9, max_dy = -1e9;
+  const double c_lo = 0.1 * static_cast<double>(sp.anchor_px) - 0.5;
+  const double c_hi = 0.9 * static_cast<double>(sp.anchor_px) - 0.5;
+  const double core_dx[4] = {c_lo, c_hi, c_hi, c_lo};
+  const double core_dy[4] = {c_lo, c_lo, c_hi, c_hi};
   for (uint32_t a = 0u; a < kNumAnchors; ++a) {
     if (matched[a] == nullptr) continue;
-    if (!is_cont && a >= 4u) continue;
-    const double side_px = anchor_avg_side_px(matched[a]);
-    // Include 64x64 close-up micro-anchors in homography fit ONLY on partial/close-up views (< 4 large 180/128-px anchors)!
-    if (a >= 6u && (n_large_anc >= 4u || (n_large_anc >= 3u && side_px < 22.0))) continue;
     corr_anc[n_inc_anc++] = a;
-    max_anc_side_px = std::max(max_anc_side_px, side_px);
-    const uint32_t apx = (a >= 6u)
-        ? kContinuousMicroAnchorPx
-        : ((a >= 4u) ? kContinuousInteriorAnchorPx : (is_cont ? kContinuousAnchorPx : sp.anchor_px));
-    const double ax = (a >= 6u)
-        ? static_cast<double>(kContinuousMicroAx0[a - 6u])
-        : ((a >= 4u) ? static_cast<double>(kContinuousInteriorAx0[a - 4u])
-                     : static_cast<double>(is_cont ? kContinuousAnchorAx0[a] : sp.anchor_ax0[a]));
-    const double ay = (a >= 6u)
-        ? static_cast<double>(kContinuousMicroAy0[a - 6u])
-        : ((a >= 4u) ? static_cast<double>(kContinuousInteriorAy0[a - 4u])
-                     : static_cast<double>(is_cont ? kContinuousAnchorAy0[a] : sp.anchor_ay0[a]));
-    const double c_lo = (apx == 64u) ? 5.9565 : ((apx == 128u) ? 12.2470 : (0.1 * static_cast<double>(apx) - 0.5));
-    const double c_hi = (apx == 64u) ? 57.0585 : ((apx == 128u) ? 114.7430 : (0.9 * static_cast<double>(apx) - 0.5));
-    const double core_dx[4] = {c_lo, c_hi, c_hi, c_lo};
-    const double core_dy[4] = {c_lo, c_lo, c_hi, c_hi};
+    max_anc_side_px = std::max(max_anc_side_px, anchor_avg_side_px(matched[a]));
+    const double ax = static_cast<double>(sp.anchor_ax0[a]);
+    const double ay = static_cast<double>(sp.anchor_ay0[a]);
     for (uint32_t c = 0u; c < 4u; ++c) {
       const double dx = ax + core_dx[c];
       const double dy = ay + core_dy[c];
@@ -1316,10 +825,8 @@ bool register_camera_frame(
       corrs[n_pts++] = {dx, dy, matched[a]->corners[2u * c], matched[a]->corners[2u * c + 1u]};
     }
   }
-  if (n_pts < 4u) return try_border_fallback();
-  if (n_pts == 4u && max_anc_side_px < 56.0) {
-    if (try_border_fallback()) return true;
-    if (max_anc_side_px < 26.0) return false;
+  if (n_pts < 4u || (n_pts == 4u && max_anc_side_px < 26.0)) {
+    return false;
   }
 
   out_reg->cam_cx = (static_cast<double>(cam_w) - 1.0) * 0.5;
@@ -1418,7 +925,7 @@ bool register_camera_frame(
 
   const double max_sse_per_pt = (n_pts == 4u) ? 16.0 : 144.0;
   if (!(best_sse < max_sse_per_pt * static_cast<double>(n_pts))) {
-    return try_border_fallback();
+    return false;
   }
 
   out_reg->radial_k1 = best_k1;
@@ -1434,7 +941,7 @@ bool register_camera_frame(
         sx[c], sy[c], &out_reg->screen_quad[2 * c], &out_reg->screen_quad[2 * c + 1]);
   }
   if (!screen_quad_is_sane(out_reg->screen_quad, cam_w, cam_h)) {
-    return try_border_fallback();
+    return false;
   }
 
   const uint32_t eff_anc = n_pts >> 2u;
@@ -1452,15 +959,7 @@ bool register_camera_frame(
       0.5 * (w_top + w_bot) / static_cast<double>(AIRGAP_DEFAULT_WIDTH),
       0.5 * (h_lft + h_rgt) / static_cast<double>(AIRGAP_DEFAULT_HEIGHT));
   out_reg->measured_px_per_cell =
-      out_reg->cam_px_per_disp_px * static_cast<double>(is_cont ? kContinuousSuperPx : sp.cell_px);
-
-  if (is_cont) {
-    out_reg->mesh_rows = 0u;
-    out_reg->mesh_cols = 0u;
-    out_reg->saddles_tracked = 0u;
-    out_reg->valid = true;
-    return true;
-  }
+      out_reg->cam_px_per_disp_px * static_cast<double>(sp.cell_px);
 
   // Build strip_count x (inner_saddle_count + 2) subpixel X-saddle residual mesh
   const uint32_t m_rows = sp.strip_count;

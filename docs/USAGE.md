@@ -39,7 +39,7 @@ target_link_libraries(my_app PRIVATE airgap::airgap)
   - `S1` (`4 x 4 px` diagonal/domino Haar wavelets, `195` units/frame): Standard handheld phone & laptop webcam shell (`>= 21 px/tile`).
   - `S2` (`2 x 4 px` / `2 x 2 px` Even/Odd 3D Hadamard micro-cells, `780` units/frame): Close-up `1080p` & partial-crop turbo shell (`>= 42.5 px/tile`).
 - **Power-of-Two Rateless Block Sizing (`0 B .. 32 MiB`):** Files up to `256 KiB` map each `8 B` `TPC(16, 11, 4)^2` unit (`32`-bit `CRC-32C` + `24`-bit `pkt_id`) directly to an `8 B` `Wirehair V3` fountain block so even a `15%` keyhole crop accumulates verified progress on every capture. Larger transfers up to `32 MiB` automatically scale `Wirehair V3` block sizes across powers of two (`16 B .. 1024 B`) while reassembling verified `8 B` slices in place.
-- **Compact `4.59 MiB` Zero-Allocation Arena:** At mobile `1080 x 768` (`max_transfer_bytes <= 65,472`), the entire receiver state — `Q12` linear luma plane, `3`-tap temporal Wiener `MRC` / `Turbo-SIC` soft-LLR rings across all five shells, and `Wirehair V3` decoder arena — fits in `4,813,120 B` (`4.59 MiB`).
+- **Compact `4.59 MiB` Zero-Allocation Arena (Default):** `airgap_config_init(&cfg)` and `airgap::default_config()` default to `AIRGAP_PRESET_CONTINUOUS`. At mobile `1080 x 768` (`max_transfer_bytes <= 65,472`), the entire Continuous receiver state — `Q12` linear luma plane, `3`-tap temporal Wiener `MRC` / `Turbo-SIC` soft-LLR rings across all five shells, and `Wirehair V3` decoder arena — fits in `4,815,616 B` (`4.59 MiB`, vs `18.43 MiB` for the universal Continuous + Discrete arena).
 
 ### Discrete Multi-Resolution Cell Grids (`Safe`, `Balanced`, `Turbo`)
 
@@ -67,42 +67,48 @@ Discrete reflection-parity presets carry `2,048` data cells + `72` Golay header 
 
 ```c
 #include "airgap/airgap.h"
+#include <stdint.h>
 #include <stdlib.h>
 
 int render_continuous_stream(const uint8_t *file_data, size_t file_len, uint8_t *rgba_canvas) {
   airgap_config_t cfg;
-  airgap_config_init(&cfg);
-  cfg.preset = AIRGAP_PRESET_CONTINUOUS;
+  airgap_config_init(&cfg); /* Defaults to AIRGAP_PRESET_CONTINUOUS */
 
   size_t ws_bytes = 0;
   if (airgap_sender_workspace_size(&cfg, file_len, &ws_bytes) != AIRGAP_OK) {
     return -1;
   }
 
-  /* Allocate one 64-byte-aligned arena up front; zero allocations occur during rendering. */
-  void *ws = aligned_alloc(64, (ws_bytes + 63u) & ~(size_t)63u);
-  if (!ws) return -1;
+  /* Allocate one 64-byte-aligned arena up front (strict C99 portable); zero allocations occur during rendering. */
+  void *raw_ws = malloc(ws_bytes + (AIRGAP_WORKSPACE_ALIGN - 1u));
+  if (!raw_ws) return -1;
+  void *ws = (void *)(((uintptr_t)raw_ws + (AIRGAP_WORKSPACE_ALIGN - 1u)) & ~(uintptr_t)(AIRGAP_WORKSPACE_ALIGN - 1u));
 
   airgap_sender_t *sender = NULL;
   if (airgap_sender_init(&cfg, file_data, file_len, "secret.tar.zst", ws, ws_bytes, &sender) != AIRGAP_OK) {
-    free(ws);
+    free(raw_ws);
     return -1;
   }
 
   /* Emit rateless 1664x960 RGBA8 frames on display VSync (frame_seq = 0, 1, 2, ...). */
   for (uint32_t frame_seq = 0; frame_seq < 120; ++frame_seq) {
-    airgap_sender_render_frame(
-        sender, frame_seq, AIRGAP_PIXFMT_RGBA8,
-        rgba_canvas, 1664u * 4u, 1664u * 960u * 4u);
+    if (airgap_sender_render_frame(
+            sender, frame_seq, AIRGAP_PIXFMT_RGBA8,
+            rgba_canvas, 1664u * 4u, 1664u * 960u * 4u) != AIRGAP_OK) {
+      free(raw_ws);
+      return -1;
+    }
     /* Present rgba_canvas to screen... */
   }
 
-  free(ws);
+  free(raw_ws);
   return 0;
 }
 ```
 
-Any receiver initialized with `airgap_config_init(&rx_cfg)` (`AIRGAP_GRID_AUTO`) recognizes `AIRGAP_PRESET_CONTINUOUS` (across full screen or any `>= 15%` partial crop) as well as all four discrete `Safe`/`Balanced`/`Turbo` cell grids automatically.
+**Receiver workspace sizing (`CONTINUOUS` default vs universal discrete auto-detect):**
+- A receiver initialized with `airgap_config_init(&rx_cfg)` keeps `rx_cfg.preset = AIRGAP_PRESET_CONTINUOUS`, allocating the compact Continuous-only arena (`4.59 MiB` at `1080 x 768 @ 64 KiB`; `78.64 MiB` at `1920 x 1920 @ 32 MiB`) and decoding `AIRGAP_PRESET_CONTINUOUS` across full screen or any `>= 15%` partial crop.
+- To accept **both** `AIRGAP_PRESET_CONTINUOUS` and all four discrete `Safe` / `Balanced` / `Turbo` cell grids automatically on the same receiver, set `rx_cfg.preset = AIRGAP_PRESET_BALANCED` (with `rx_cfg.grid = AIRGAP_GRID_AUTO`) before calling `airgap_receiver_workspace_size(&rx_cfg, &rx_ws_bytes)`.
 
 ### Live Field Diagnostics (`airgap_receiver_diagnostics`)
 
@@ -146,9 +152,14 @@ if (airgap_sender_ingest_beacon(
 ```cpp
 #include "airgap/airgap.hpp"
 
-airgap_config_t cfg = airgap::default_config(AIRGAP_PRESET_CONTINUOUS, AIRGAP_BACKEND_AUTO);
-size_t tx_ws_bytes = airgap::sender_workspace_bytes(cfg, payload.size()).value;
+airgap_config_t cfg = airgap::default_config(); // Defaults to AIRGAP_PRESET_CONTINUOUS
+const auto ws_res = airgap::sender_workspace_bytes(cfg, payload.size());
+if (!ws_res) {
+  return ws_res.status;
+}
+const size_t tx_ws_bytes = ws_res.value;
 // Pass any 64-byte-aligned std::span<uint8_t> arena to airgap::SenderView::init(...)
+// Use airgap::render_beacon(beacon, AIRGAP_PIXFMT_RGBA8, w, h, bcn_span, w * 4u) for 2-laptop return beacons.
 ```
 
 ---
@@ -174,12 +185,19 @@ import {
 
 const airgap = await loadAirgapWasm(new URL("./purrfec_airgap_simd128.wasm", import.meta.url));
 
+// Both createSender() and createReceiver() default to AirgapPreset.CONTINUOUS
+// and support transfers up to AIRGAP_MAX_TRANSFER_BYTES (32 MiB) out of the box:
 const sender = airgap.createSender(fileBytes, {
-  preset: AirgapPreset.CONTINUOUS,
   flags: AirgapFlags.NONE,
   filename: "key.age",
 });
+const receiver = airgap.createReceiver({
+  preset: AirgapPreset.CONTINUOUS,
+  maxTransferBytes: Math.max(65536, fileBytes.byteLength), // Optional tighter RAM cap for mobile workers
+});
 const frameRgba = sender.renderFrame(0, null, AirgapPixelFormat.RGBA8);
+receiver.ingestFrame(frameRgba, 1664, 960, AirgapPixelFormat.RGBA8);
+receiver.destroy();
 sender.destroy();
 ```
 
@@ -196,7 +214,7 @@ To try the offline browser Send/Receive UI (including the built-in **Load Secret
 # Run single-thread frame synthesis & camera ingest benchmark across all 4 presets:
 ./build/airgap_cli bench
 
-# Render a file into portable PPM frames (continuous, safe, balanced, or turbo):
-./build/airgap_cli send secret.bin /tmp/frames_dir --preset continuous --extra-frames 2
-./build/airgap_cli recv /tmp/frames_dir recovered.bin
+# Render a file into portable PPM frames (defaults to --preset continuous; also supports safe, balanced, or turbo):
+./build/airgap_cli send secret.bin ./frames_dir --extra-frames 2
+./build/airgap_cli recv ./frames_dir recovered.bin
 ```

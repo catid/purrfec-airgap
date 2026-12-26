@@ -111,7 +111,7 @@ static bool compute_sender_layout(
   if (wirehair_v3_encoder_requirements(&L->wh_desc, &eopt, &L->wh_req) != WirehairV3_Success) {
     return false;
   }
-  if (cfg->preset == AIRGAP_PRESET_CONTINUOUS && !L->adaptive_subblocks) {
+  if (cfg->preset == AIRGAP_PRESET_CONTINUOUS) {
     L->bobcat_ws_bytes = 64u;
   } else {
     const bool need_all_codecs = L->adaptive_subblocks;
@@ -162,20 +162,15 @@ static bool compute_sender_layout(
 }
 
 static bool refresh_sender_anchors(airgap_sender_t *s) noexcept {
-  const bool is_cont = (s->active_preset == AIRGAP_PRESET_CONTINUOUS);
-  if (is_cont) {
-    const bool far_p = (s->cfg.flags & AIRGAP_FLAG_CONTINUOUS_FAR) != 0u;
-    const bool large_blk = (s->fountain_block_bytes != kContinuousFineBlockBytes);
-    s->mode_word7 = pack_continuous_word6(far_p, large_blk, s->cfg.session_epoch);
-  } else {
-    s->mode_word7 = pack_mode_word7(
-        s->active_preset, s->active_grid, s->adaptive_subblocks, s->cfg.session_epoch);
+  if (s->active_preset == AIRGAP_PRESET_CONTINUOUS) {
+    s->mode_word7 = 0u;
+    return true;
   }
+  s->mode_word7 = pack_mode_word7(
+      s->active_preset, s->active_grid, s->adaptive_subblocks, s->cfg.session_epoch);
   const GridSpec &gsp = grid_spec(s->active_grid);
-  const uint32_t apx = is_cont ? kContinuousAnchorPx : gsp.anchor_px;
-  const int32_t bl_id = is_cont
-      ? (kContinuousBlBaseId + static_cast<int32_t>(s->mode_word7))
-      : (kCornerBlBaseId + static_cast<int32_t>(s->mode_word7));
+  const uint32_t apx = gsp.anchor_px;
+  const int32_t bl_id = kCornerBlBaseId + static_cast<int32_t>(s->mode_word7);
   const int32_t anchor_ids[4] = {0, 1, 2, bl_id};
   for (uint32_t a = 0u; a < 4u; ++a) {
     caracal_render_options_t ro{};
@@ -190,48 +185,6 @@ static bool refresh_sender_anchors(airgap_sender_t *s) noexcept {
             &ro, s->corner_anchors[a], static_cast<int>(apx),
             sizeof(s->corner_anchors[a])) != CARACAL_OK) {
       return false;
-    }
-  }
-  if (is_cont) {
-    const int32_t int_ids[2] = {
-        kContinuousClId,
-        kContinuousCrBaseId + static_cast<int32_t>(s->mode_word7),
-    };
-    for (uint32_t ia = 0u; ia < 2u; ++ia) {
-      caracal_render_options_t ro{};
-      caracal_render_options_init(&ro);
-      ro.profile = CARACAL_FAR;
-      ro.id = int_ids[ia];
-      ro.pixels = static_cast<int>(kContinuousInteriorAnchorPx);
-      ro.black = 12u;
-      ro.white = 235u;
-      ro.quiet = 0.125;
-      if (caracal_render_gray(
-              &ro, s->interior_anchors[ia], static_cast<int>(kContinuousInteriorAnchorPx),
-              sizeof(s->interior_anchors[ia])) != CARACAL_OK) {
-        return false;
-      }
-    }
-    const int32_t mic_ids[4] = {
-        kContinuousCtBaseId + static_cast<int32_t>(s->mode_word7),
-        kContinuousCbBaseId + static_cast<int32_t>(s->mode_word7),
-        kContinuousQlId,
-        kContinuousQrId,
-    };
-    for (uint32_t ma = 0u; ma < 4u; ++ma) {
-      caracal_render_options_t ro{};
-      caracal_render_options_init(&ro);
-      ro.profile = CARACAL_FAR;
-      ro.id = mic_ids[ma];
-      ro.pixels = static_cast<int>(kContinuousMicroAnchorPx);
-      ro.black = 16u;
-      ro.white = 214u;
-      ro.quiet = 0.125;
-      if (caracal_render_gray(
-              &ro, s->micro_anchors[ma], static_cast<int>(kContinuousMicroAnchorPx),
-              sizeof(s->micro_anchors[ma])) != CARACAL_OK) {
-        return false;
-      }
     }
   }
   return true;
@@ -826,13 +779,8 @@ airgap_status_t airgap_sender_render_frame(
   if (buffer_bytes < req_buf) return AIRGAP_ERR_BUFFER_TOO_SMALL;
 
   if (sender->active_preset == AIRGAP_PRESET_CONTINUOUS) {
-    const airgap_status_t cst =
-        airgap::internal::render_continuous_frame(sender, frame_seq, pixfmt, pixels_out, stride_bytes);
-    if (cst == AIRGAP_OK) {
-      sender->frames_rendered++;
-      sender->emitted_payload_bytes += 52710ULL;
-    }
-    return cst;
+    return airgap::internal::render_continuous_frame(
+        sender, frame_seq, pixfmt, pixels_out, stride_bytes);
   }
 
   // Determine frame's (grid, preset, base_packet_id)
@@ -1191,21 +1139,9 @@ airgap_status_t airgap_sender_ingest_beacon(
     return AIRGAP_COMPLETE;
   }
 
-  // In Continuous DPW-Tree mode, all 6 spatial octaves already transmit simultaneously on 1 fountain;
-  // keep active_preset == AIRGAP_PRESET_CONTINUOUS and optionally toggle Far/Fast gamma_c tube.
+  // In Continuous 91-bullseye 5-shell mode, all spatial wavelet shells transmit simultaneously
+  // on 1 rateless fountain; return beacon is used exclusively for peer lock telemetry & DONE ACK.
   if (sender->active_preset == AIRGAP_PRESET_CONTINUOUS) {
-    if (sender->adaptive_subblocks) {
-      const bool want_far = (rec_grid == AIRGAP_GRID_COARSE_69X40);
-      const bool cur_far = (sender->cfg.flags & AIRGAP_FLAG_CONTINUOUS_FAR) != 0u;
-      if (want_far != cur_far) {
-        if (want_far) sender->cfg.flags |= AIRGAP_FLAG_CONTINUOUS_FAR;
-        else sender->cfg.flags &= ~static_cast<uint32_t>(AIRGAP_FLAG_CONTINUOUS_FAR);
-        if (!airgap::internal::refresh_sender_anchors(sender)) {
-          return AIRGAP_ERR_INTERNAL;
-        }
-        res.grid_or_preset_changed = 1u;
-      }
-    }
     res.active_grid = sender->active_grid;
     res.active_preset = sender->active_preset;
     if (out_result != nullptr) *out_result = res;

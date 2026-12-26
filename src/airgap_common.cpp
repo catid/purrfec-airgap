@@ -586,7 +586,7 @@ void airgap_config_init(airgap_config_t *cfg) {
   std::memset(cfg, 0, sizeof(*cfg));
   cfg->abi_version = AIRGAP_ABI_VERSION;
   cfg->struct_size = sizeof(airgap_config_t);
-  cfg->preset = AIRGAP_PRESET_BALANCED;
+  cfg->preset = AIRGAP_PRESET_CONTINUOUS;
   cfg->backend = AIRGAP_BACKEND_AUTO;
   cfg->canvas_width = AIRGAP_DEFAULT_WIDTH;
   cfg->canvas_height = AIRGAP_DEFAULT_HEIGHT;

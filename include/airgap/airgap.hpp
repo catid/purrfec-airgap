@@ -14,6 +14,9 @@
 
 namespace airgap {
 
+/* Value-or-status return for workspace sizing queries where AIRGAP_OK (0) is the sole success state.
+   Streaming ingest_* methods return airgap_status_t directly because AIRGAP_NEED_MORE (1) and
+   AIRGAP_COMPLETE (2) are positive progress states. */
 template <typename T>
 struct Result {
   airgap_status_t status = AIRGAP_OK;
@@ -37,8 +40,14 @@ struct Result {
   return {st, bytes};
 }
 
-inline airgap_config_t default_config(
-    airgap_preset_t preset = AIRGAP_PRESET_BALANCED,
+[[nodiscard]] inline airgap_config_t default_config() noexcept {
+  airgap_config_t cfg{};
+  airgap_config_init(&cfg);
+  return cfg;
+}
+
+[[nodiscard]] inline airgap_config_t default_config(
+    airgap_preset_t preset,
     airgap_backend_t backend = AIRGAP_BACKEND_AUTO,
     airgap_grid_t grid = AIRGAP_GRID_AUTO) noexcept {
   airgap_config_t cfg{};
@@ -47,6 +56,18 @@ inline airgap_config_t default_config(
   cfg.backend = static_cast<uint32_t>(backend);
   cfg.grid = static_cast<uint32_t>(grid);
   return cfg;
+}
+
+[[nodiscard]] inline airgap_status_t render_beacon(
+    const airgap_beacon_state_t &beacon,
+    airgap_pixel_format_t fmt,
+    uint32_t width,
+    uint32_t height,
+    std::span<uint8_t> framebuffer,
+    size_t stride_bytes) noexcept {
+  return airgap_beacon_render(
+      &beacon, static_cast<uint32_t>(fmt), width, height,
+      framebuffer.data(), stride_bytes, framebuffer.size());
 }
 
 class SenderView {

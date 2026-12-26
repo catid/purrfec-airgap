@@ -63,8 +63,8 @@ ctest --test-dir build --output-on-failure
 # Inspect active SIMD backend, benchmark all presets, or round-trip PPM frames:
 ./build/airgap_cli info
 ./build/airgap_cli bench
-./build/airgap_cli send secret.key /tmp/optical_frames --preset continuous --extra-frames 2
-./build/airgap_cli recv /tmp/optical_frames recovered.key
+./build/airgap_cli send secret.key ./optical_frames --extra-frames 2
+./build/airgap_cli recv ./optical_frames recovered.key
 ```
 
 ### Zero-Allocation C99 API (`include/airgap/airgap.h`)
@@ -73,8 +73,7 @@ ctest --test-dir build --output-on-failure
 #include "airgap/airgap.h"
 
 airgap_config_t cfg;
-airgap_config_init(&cfg);
-cfg.preset = AIRGAP_PRESET_CONTINUOUS;
+airgap_config_init(&cfg); /* Defaults to AIRGAP_PRESET_CONTINUOUS (compact 4.59 MiB RX arena) */
 
 /* Sender: one 64-byte-aligned caller workspace, zero hot-path allocations */
 size_t tx_ws_bytes = 0;
@@ -84,7 +83,7 @@ airgap_sender_init(&cfg, payload, payload_len, "secret.tar", tx_arena_64b, tx_ws
 airgap_sender_render_frame(
     tx, frame_seq, AIRGAP_PIXFMT_RGBA8, rgba_1664x960, 1664u * 4u, 1664u * 960u * 4u);
 
-/* Receiver: auto-detects Continuous (any >= 15% crop) or discrete grids automatically */
+/* Receiver: Continuous by default; set cfg.preset = AIRGAP_PRESET_BALANCED to also auto-detect discrete grids */
 airgap_frame_stats_t stats;
 if (airgap_receiver_ingest_frame(rx, AIRGAP_PIXFMT_RGBA8, cam_rgba, w, h, w * 4u, &stats) == AIRGAP_COMPLETE) {
   airgap_receiver_copy_payload(rx, out_buf, out_cap, &out_len); /* SHA-256 verified */

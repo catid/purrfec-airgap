@@ -14,5 +14,6 @@ int airgap_abi_layout_anchor(void) {
                sizeof(airgap_manifest_t) +
                sizeof(airgap_frame_stats_t) +
                sizeof(airgap_beacon_state_t) +
-               sizeof(airgap_sender_feedback_result_t));
+               sizeof(airgap_sender_feedback_result_t) +
+               sizeof(airgap_receiver_diagnostics_t));
 }

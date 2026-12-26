@@ -21,13 +21,13 @@
 #define AIRGAP_CELL_PIXELS          8u
 #define AIRGAP_GRID_COLS            208u
 #define AIRGAP_GRID_ROWS            120u
-#define AIRGAP_STRIP_COUNT          8u
+#define AIRGAP_STRIP_COUNT          8u        /* Max discrete strips/frame (AIRGAP_GRID_DENSE_208X120) */
 #define AIRGAP_MAX_STRIPS           8u
 #define AIRGAP_STRIP_CELL_ROWS      15u
 #define AIRGAP_DATA_CELLS_PER_STRIP 2048u
 #define AIRGAP_MRC_RING_SLOTS       16u
-#define AIRGAP_MANIFEST_WIRE_BYTES  64u
-#define AIRGAP_MAX_FILENAME_BYTES   16u
+#define AIRGAP_MANIFEST_WIRE_BYTES  64u       /* Packed Block-0 wire manifest size (vs 72 B host struct) */
+#define AIRGAP_MAX_FILENAME_BYTES   16u       /* Up to 15 ASCII bytes + trailing NUL in airgap_manifest_t */
 #define AIRGAP_MAX_TRANSFER_BYTES   33554432u
 
 #if defined(AIRGAP_STATIC)
@@ -65,8 +65,8 @@ typedef enum airgap_preset_t {
   AIRGAP_PRESET_SAFE          = 0,
   AIRGAP_PRESET_BALANCED      = 1,
   AIRGAP_PRESET_TURBO         = 2,
-  AIRGAP_PRESET_NAIVE_CONTROL = 3,
-  AIRGAP_PRESET_CONTINUOUS    = 4  /* 91-Bullseye 5-Shell Linear-Radiance Haar Wavelet + TPC(16,11,4)^2 */
+  AIRGAP_PRESET_NAIVE_CONTROL = 3, /* K=1 unmitigated discrete benchmark control (not for field use) */
+  AIRGAP_PRESET_CONTINUOUS    = 4  /* Default: 91-Bullseye 5-Shell Linear-Radiance Haar Wavelet + TPC(16,11,4)^2 */
 } airgap_preset_t;
 
 typedef enum airgap_grid_t {
@@ -80,8 +80,8 @@ typedef enum airgap_grid_t {
 typedef enum airgap_config_flags_t {
   AIRGAP_FLAG_NONE             = 0u,
   AIRGAP_FLAG_ENABLE_BEACON_RX = 1u << 0, /* Reserve sender camera workspace for airgap_sender_ingest_beacon */
-  AIRGAP_FLAG_ADAPTIVE_STREAM  = 1u << 1, /* Canonical 496 B sub-blocks so live grid+preset steps share 1 fountain */
-  AIRGAP_FLAG_CONTINUOUS_FAR   = 1u << 2  /* DPW-Tree-Far profile (gamma_c = 0.72, max ultra-far coarse energy) */
+  AIRGAP_FLAG_ADAPTIVE_STREAM  = 1u << 1, /* Discrete live grid+preset fountain + duplex DONE beacon auto-stop */
+  AIRGAP_FLAG_CONTINUOUS_FAR   = 1u << 2  /* Legacy v2.2 flag; accepted as a no-op in v3.0+ Continuous mode */
 } airgap_config_flags_t;
 
 typedef enum airgap_backend_t {
@@ -101,20 +101,20 @@ typedef enum airgap_pixel_format_t {
 } airgap_pixel_format_t;
 
 typedef struct airgap_config_t {
-  uint32_t abi_version;
-  uint32_t struct_size;
-  uint32_t preset;
-  uint32_t backend;
-  uint32_t canvas_width;
-  uint32_t canvas_height;
-  uint32_t max_camera_width;
-  uint32_t max_camera_height;
-  uint64_t max_transfer_bytes;
-  uint32_t session_seed;
-  uint32_t session_epoch;
-  uint32_t grid;
-  uint32_t flags;
-  double modulation_depth;
+  uint32_t abi_version;        /* AIRGAP_ABI_VERSION (1u) */
+  uint32_t struct_size;        /* sizeof(airgap_config_t) (64u) */
+  uint32_t preset;             /* Default: AIRGAP_PRESET_CONTINUOUS (compact RX arena; discrete presets allocate universal RX arena) */
+  uint32_t backend;            /* airgap_backend_t (default: AIRGAP_BACKEND_AUTO) */
+  uint32_t canvas_width;       /* Fixed AIRGAP_DEFAULT_WIDTH (1664u) */
+  uint32_t canvas_height;      /* Fixed AIRGAP_DEFAULT_HEIGHT (960u) */
+  uint32_t max_camera_width;   /* Receiver/beacon max camera width in [160..8192] (default: 1920u) */
+  uint32_t max_camera_height;  /* Receiver/beacon max camera height in [120..8192] (default: 1080u) */
+  uint64_t max_transfer_bytes; /* Max file size in [1..AIRGAP_MAX_TRANSFER_BYTES] (default: 1048576u) */
+  uint32_t session_seed;       /* Wirehair V3 / spatial scrambling seed (0 -> 0x50555252u) */
+  uint32_t session_epoch;      /* Optional 0..15 epoch tag to reject stale frames across sessions */
+  uint32_t grid;               /* Discrete airgap_grid_t (default: AIRGAP_GRID_AUTO; ignored in Continuous) */
+  uint32_t flags;              /* Bitwise OR of airgap_config_flags_t (default: AIRGAP_FLAG_NONE) */
+  double modulation_depth;     /* Discrete modulation depth in [0.05..0.60] (default: 0.40) */
 } airgap_config_t;
 
 typedef struct airgap_preset_info_t {
@@ -199,6 +199,7 @@ typedef struct airgap_receiver_t airgap_receiver_t;
 typedef char airgap_abi_check_status_[(sizeof(airgap_status_t) == 4u) ? 1 : -1];
 typedef char airgap_abi_check_preset_[(sizeof(airgap_preset_t) == 4u) ? 1 : -1];
 typedef char airgap_abi_check_grid_[(sizeof(airgap_grid_t) == 4u) ? 1 : -1];
+typedef char airgap_abi_check_flags_[(sizeof(airgap_config_flags_t) == 4u) ? 1 : -1];
 typedef char airgap_abi_check_backend_[(sizeof(airgap_backend_t) == 4u) ? 1 : -1];
 typedef char airgap_abi_check_pixfmt_[(sizeof(airgap_pixel_format_t) == 4u) ? 1 : -1];
 typedef char airgap_abi_check_cfg_[(sizeof(airgap_config_t) == 64u &&
@@ -307,41 +308,52 @@ typedef enum airgap_lock_mode_e {
 
 /* Live zero-allocation field diagnostics & rolling-shutter / partial-view telemetry (256 B) */
 typedef struct airgap_receiver_diagnostics_s {
-  uint32_t corner_mask;           /* 6-bit anchor mask: bit 0=TL, 1=TR, 2=BR, 3=BL, 4=CL, 5=CR */
+  uint32_t corner_mask;           /* Continuous: 10-bit bullseye region mask (0..9); Discrete: 4-bit corner mask */
   uint32_t lock_mode;             /* airgap_lock_mode_t (0..4) */
   double   reproj_rms_px;         /* Subpixel homography reprojection RMSE (camera px) */
-  uint32_t tiles_total;           /* Total super-cells or cells in active mode (282 Continuous) */
-  uint32_t tiles_visible;         /* In-frame unglared super-cells / cells */
-  uint32_t tiles_cropped;         /* Off-camera cropped super-cells / cells */
-  uint32_t tiles_glared;          /* Specular-glare erased super-cells / cells */
+  uint32_t tiles_total;           /* Total 64x64 tiles or discrete cells in active mode (390 Continuous) */
+  uint32_t tiles_visible;         /* In-frame unglared 64x64 tiles or discrete cells */
+  uint32_t tiles_cropped;         /* Off-camera cropped 64x64 tiles or discrete cells */
+  uint32_t tiles_glared;          /* Specular-glare erased 64x64 tiles or discrete cells */
 
-  uint32_t hdr_band_mask;         /* Decoded Golay header bands: 0=TopL,1=TopR,2=Mid,3=BotL,4=BotR */
-  uint8_t  hdr_top_ok;            /* 1 if Top-Left or Top-Right Golay header decoded */
-  uint8_t  hdr_mid_ok;            /* 1 if Mid-Center interior Golay header decoded */
-  uint8_t  hdr_bot_ok;            /* 1 if Bottom-Left or Bottom-Right Golay header decoded */
-  uint8_t  hdr_phases_valid;      /* Bit 0 = phase 0 valid, Bit 1 = phase 1 valid */
-  uint32_t hdr_phase0_fseq;       /* Decoded display frame_seq for even refresh (phase 0) */
-  uint32_t hdr_phase1_fseq;       /* Decoded display frame_seq for odd refresh (phase 1) */
+  uint32_t hdr_band_mask;         /* Discrete strip Golay header mask (0 in Continuous collar-sync mode) */
+  uint8_t  hdr_top_ok;            /* 1 if top region H8 collar / strip header locked */
+  uint8_t  hdr_mid_ok;            /* 1 if middle region H8 collar / strip header locked */
+  uint8_t  hdr_bot_ok;            /* 1 if bottom region H8 collar / strip header locked */
+  uint8_t  hdr_phases_valid;      /* Bit 0 = main refresh valid, Bit 1 = blended alt refresh valid */
+  uint32_t hdr_phase0_fseq;       /* Decoded display frame_seq for main refresh */
+  uint32_t hdr_phase1_fseq;       /* Decoded display frame_seq for blended alt refresh */
   int32_t  fseq_delta;            /* Display frame_seq delta since previous locked camera frame */
-  uint32_t active_resample_grid;  /* Rank-adaptive tile grid: 64, 32, 16, or 8 (0 for discrete) */
+  uint32_t active_resample_grid;  /* Continuous tile resample grid: 64, 32, or 16 (0 for discrete) */
 
-  double   stair_min_dn;          /* Measured 5-knot staircase dark knot DN (0..255) */
-  double   stair_max_dn;          /* Measured 5-knot staircase bright knot DN (0..255) */
+  double   stair_min_dn;          /* Measured local bullseye dark-ring sRGB DN (0..255) */
+  double   stair_max_dn;          /* Measured local bullseye bright-ring sRGB DN (0..255) */
   double   glare_pct;             /* Percentage of visible tiles flagged with specular glare */
 
-  double   band_snr_db[4];        /* 4 vertical row-band Pilot SNRs (Top..Bottom) exposing tears */
-  double   level_snr_db[6];       /* Per-octave L0..L5 Pilot SNR (dB) on latest frame */
-  uint32_t level_decoded_frame[6];/* Micro-units decoded per octave L0..L5 on latest frame */
-  uint32_t level_decoded_total[6];/* Cumulative micro-units decoded per octave L0..L5 */
-  uint32_t level_rejected_total[6];/* Cumulative VTC/CRC rejections per octave L0..L5 */
+  double   band_snr_db[4];        /* 4 vertical row-band SNRs (Top..Bottom) exposing rolling-shutter tears */
+  double   level_snr_db[6];       /* Per-shell [S-1, Sfar, S0, S1, S2, 0] SNR (dB) on latest frame */
+  uint32_t level_decoded_frame[6];/* Verified TPC units decoded per shell [0..4] on latest frame ([5]=0) */
+  uint32_t level_decoded_total[6];/* Cumulative verified TPC units decoded per shell [0..4] ([5]=0) */
+  uint32_t level_rejected_total[6];/* Cumulative CRC-32C rejections per shell [0..4] ([5]=0) */
 
-  uint32_t caracal_us;            /* Native Caracal + homography registration time (us; 0 on WASM) */
-  uint32_t resample_dpw_us;       /* Native ROI linearize + tile resample + DPW time (us) */
-  uint32_t fec_decode_us;         /* Native Bobcat + Wirehair FEC decode time (us) */
+  uint32_t caracal_us;            /* Native registration time (us; 0 on freestanding WASM) */
+  uint32_t resample_dpw_us;       /* Native linearize + tile resample + Haar transform time (us) */
+  uint32_t fec_decode_us;         /* Native TPC/Bobcat + Wirehair V3 FEC decode time (us) */
   uint32_t frames_ingested;       /* Total camera frames passed to airgap_receiver_ingest_frame */
-  uint32_t frames_locked;         /* Total camera frames achieving screen geometric + header lock */
+  uint32_t frames_locked;         /* Total camera frames achieving geometric + phase lock */
   uint32_t reserved0;             /* Explicit 8-byte struct tail alignment -> exact 256 B */
 } airgap_receiver_diagnostics_t;
+
+typedef char airgap_abi_check_lock_mode_[(sizeof(airgap_lock_mode_t) == 4u) ? 1 : -1];
+typedef char airgap_abi_check_diag_[(sizeof(airgap_receiver_diagnostics_t) == 256u &&
+    offsetof(airgap_receiver_diagnostics_t, reproj_rms_px) == 8u &&
+    offsetof(airgap_receiver_diagnostics_t, hdr_band_mask) == 32u &&
+    offsetof(airgap_receiver_diagnostics_t, stair_min_dn) == 56u &&
+    offsetof(airgap_receiver_diagnostics_t, band_snr_db) == 80u &&
+    offsetof(airgap_receiver_diagnostics_t, level_snr_db) == 112u &&
+    offsetof(airgap_receiver_diagnostics_t, level_decoded_frame) == 160u &&
+    offsetof(airgap_receiver_diagnostics_t, caracal_us) == 232u &&
+    offsetof(airgap_receiver_diagnostics_t, reserved0) == 252u) ? 1 : -1];
 
 AIRGAP_API airgap_status_t airgap_receiver_feedback(
     const airgap_receiver_t *receiver,

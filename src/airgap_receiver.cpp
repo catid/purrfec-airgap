@@ -1182,13 +1182,10 @@ airgap_status_t airgap_receiver_reset(airgap_receiver_t *receiver) {
   receiver->has_last_diag_fseq = false;
   receiver->has_last_good_k1 = false;
   receiver->has_tracked_roi = false;
-  receiver->has_last_good_reg = false;
   receiver->last_diag_fseq = 0u;
   receiver->tracked_anc_count = 0u;
   receiver->tracked_y0 = 0u;
   receiver->tracked_y1 = 0u;
-  receiver->last_reg_w = 0u;
-  receiver->last_reg_h = 0u;
   receiver->last_good_k1 = 0.0;
   std::memset(&receiver->diag, 0, sizeof(receiver->diag));
   std::memset(receiver->mrc_ring, 0, receiver->mrc_ring_bytes);
@@ -1262,105 +1259,32 @@ airgap_status_t airgap_receiver_ingest_frame(
   airgap::internal::convert_pixels_to_luma(
       pixels, pixfmt, width, height, stride_bytes, receiver->cam_luma_buf);
 
-  auto compute_outer_anchor_sig = [&](const airgap::internal::ScreenRegistration &sr, uint8_t out_sig[64]) noexcept -> bool {
-    if (sr.detected_preset != AIRGAP_PRESET_CONTINUOUS || (sr.corner_mask & 0xFu) != 0xFu) return false;
-    const bool is_c = (sr.detected_preset == AIRGAP_PRESET_CONTINUOUS);
-    const auto &gsp = airgap::internal::grid_spec(sr.detected_grid);
-    const double apx = static_cast<double>(is_c ? airgap::internal::kContinuousAnchorPx : gsp.anchor_px);
-    static constexpr double kRel[4] = {0.10, 0.37, 0.63, 0.90};
-    uint8_t vmin = 255u, vmax = 0u;
-    uint32_t idx = 0u;
-    for (uint32_t a = 0u; a < 4u; ++a) {
-      const double ax = static_cast<double>(is_c ? airgap::internal::kContinuousAnchorAx0[a] : gsp.anchor_ax0[a]);
-      const double ay = static_cast<double>(is_c ? airgap::internal::kContinuousAnchorAy0[a] : gsp.anchor_ay0[a]);
-      for (uint32_t ry = 0u; ry < 4u; ++ry) {
-        for (uint32_t rx = 0u; rx < 4u; ++rx) {
-          double u = 0.0, v = 0.0;
-          airgap::internal::map_display_to_camera(sr, ax + kRel[rx] * apx - 0.5, ay + kRel[ry] * apx - 0.5, &u, &v);
-          if (!(u >= 1.0 && v >= 1.0 &&
-                u <= static_cast<double>(width) - 2.0 &&
-                v <= static_cast<double>(height) - 2.0)) {
-            return false;
-          }
-          const int32_t x0 = static_cast<int32_t>(u);
-          const int32_t y0 = static_cast<int32_t>(v);
-          const int32_t fx = static_cast<int32_t>((u - static_cast<double>(x0)) * 256.0 + 0.5);
-          const int32_t fy = static_cast<int32_t>((v - static_cast<double>(y0)) * 256.0 + 0.5);
-          const uint8_t *r0 = receiver->cam_luma_buf + static_cast<size_t>(y0) * width + static_cast<size_t>(x0);
-          const uint8_t *r1 = r0 + width;
-          const int32_t val = ((256 - fy) * ((256 - fx) * r0[0] + fx * r0[1]) +
-                               fy         * ((256 - fx) * r1[0] + fx * r1[1]) + 32768) >> 16;
-          const uint8_t b = static_cast<uint8_t>(std::clamp(val, 0, 255));
-          vmin = std::min(vmin, b);
-          vmax = std::max(vmax, b);
-          out_sig[idx++] = b;
-        }
-      }
-    }
-    return (vmax >= vmin + 80u);
-  };
-
   airgap::internal::ScreenRegistration reg{};
-  bool reused_static_reg = false;
-  if (receiver->has_last_good_reg &&
-      receiver->last_reg_w == width &&
-      receiver->last_reg_h == height &&
-      (receiver->diag.frames_ingested & 7ULL) != 0ULL) {
-    uint8_t cur_sig[64];
-    if (compute_outer_anchor_sig(receiver->last_good_reg, cur_sig)) {
-      uint32_t sum_diff = 0u, max_diff = 0u;
-      for (uint32_t i = 0u; i < 64u; ++i) {
-        const uint32_t d = (cur_sig[i] >= receiver->last_anchor_sig[i])
-            ? (cur_sig[i] - receiver->last_anchor_sig[i])
-            : (receiver->last_anchor_sig[i] - cur_sig[i]);
-        sum_diff += d;
-        max_diff = std::max(max_diff, d);
-      }
-      if (max_diff <= 4u && sum_diff <= 64u) {
-        reg = receiver->last_good_reg;
-        reused_static_reg = true;
-      }
-    }
-  }
-
-  if (!reused_static_reg) {
-    const caracal_workspace_t cws{receiver->caracal_ws, receiver->caracal_ws_bytes};
-    const uint32_t fb_grid = receiver->fountain_initialized ? receiver->active_grid : receiver->cfg.grid;
-    uint8_t *half_scratch = reinterpret_cast<uint8_t *>(receiver->scratch->cont_fine.l5_llr);
-    const size_t half_cap = sizeof(receiver->scratch->cont_fine.l5_llr);
-    const double prev_k1  = receiver->has_last_good_k1 ? receiver->last_good_k1 : 0.0;
-    const bool use_trk    = receiver->has_tracked_roi &&
-                            (receiver->tracked_anc_count == 6u || (receiver->diag.frames_ingested & 15ULL) != 0ULL);
-    const uint32_t trk_n  = use_trk ? receiver->tracked_anc_count : 0u;
-    if (!airgap::internal::register_camera_frame(
-            receiver->cfg, fb_grid, receiver->active_preset, receiver->active_backend,
-            receiver->cam_luma_buf, pixels, pixfmt, width, height, stride_bytes,
-            cws, receiver->det_scratch16, &reg, half_scratch, half_cap, prev_k1,
-            trk_n, receiver->tracked_y0, receiver->tracked_y1)) {
+  const caracal_workspace_t cws{receiver->caracal_ws, receiver->caracal_ws_bytes};
+  const uint32_t fb_grid = receiver->fountain_initialized ? receiver->active_grid : receiver->cfg.grid;
+  uint8_t *half_scratch = reinterpret_cast<uint8_t *>(&receiver->scratch->disc);
+  const size_t half_cap = sizeof(receiver->scratch->disc);
+  const double prev_k1  = receiver->has_last_good_k1 ? receiver->last_good_k1 : 0.0;
+  const bool use_trk    = receiver->has_tracked_roi &&
+                          ((receiver->diag.frames_ingested & 15ULL) != 0ULL);
+  const uint32_t trk_n  = use_trk ? receiver->tracked_anc_count : 0u;
+  if (!airgap::internal::register_camera_frame(
+          receiver->cfg, fb_grid, receiver->active_preset, receiver->active_backend,
+          receiver->cam_luma_buf, pixels, pixfmt, width, height, stride_bytes,
+          cws, receiver->det_scratch16, &reg, half_scratch, half_cap, prev_k1,
+          trk_n, receiver->tracked_y0, receiver->tracked_y1)) {
 #if !defined(__wasm__)
-      receiver->diag.caracal_us = static_cast<uint32_t>(
-          std::chrono::duration_cast<std::chrono::microseconds>(
-              std::chrono::steady_clock::now() - t_reg0).count());
+    receiver->diag.caracal_us = static_cast<uint32_t>(
+        std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - t_reg0).count());
 #endif
-      receiver->has_tracked_roi = false;
-      receiver->has_last_good_reg = false;
-      receiver->diag.corner_mask = reg.corner_mask;
-      stats.anchors_detected = reg.anchors_detected;
-      airgap::internal::update_receiver_recommender(receiver, false, 0.0, 0.0, false, 0.0, 0u, 0u);
-      stats.recommended_grid = receiver->recommended_grid;
-      if (out_stats != nullptr) *out_stats = stats;
-      return AIRGAP_NEED_MORE;
-    }
-    uint8_t fresh_sig[64];
-    if (!reg.border_fallback_used && compute_outer_anchor_sig(reg, fresh_sig)) {
-      receiver->last_good_reg = reg;
-      std::memcpy(receiver->last_anchor_sig, fresh_sig, 64u);
-      receiver->last_reg_w = width;
-      receiver->last_reg_h = height;
-      receiver->has_last_good_reg = true;
-    } else {
-      receiver->has_last_good_reg = false;
-    }
+    receiver->has_tracked_roi = false;
+    receiver->diag.corner_mask = reg.corner_mask;
+    stats.anchors_detected = reg.anchors_detected;
+    airgap::internal::update_receiver_recommender(receiver, false, 0.0, 0.0, false, 0.0, 0u, 0u);
+    stats.recommended_grid = receiver->recommended_grid;
+    if (out_stats != nullptr) *out_stats = stats;
+    return AIRGAP_NEED_MORE;
   }
 #if !defined(__wasm__)
   receiver->diag.caracal_us = static_cast<uint32_t>(
@@ -1392,12 +1316,7 @@ airgap_status_t airgap_receiver_ingest_frame(
   }
 
   if (reg.epoch_from_anchor && receiver->has_latched_epoch) {
-    const uint32_t ep_mask =
-        (receiver->active_preset == AIRGAP_PRESET_CONTINUOUS &&
-         reg.detected_preset == AIRGAP_PRESET_CONTINUOUS)
-            ? 0xFu
-            : 0x3u;
-    if (((reg.detected_epoch ^ receiver->latched_epoch) & ep_mask) != 0u) {
+    if (((reg.detected_epoch ^ receiver->latched_epoch) & 0x3u) != 0u) {
       if (out_stats != nullptr) *out_stats = stats;
       return AIRGAP_NEED_MORE;
     }

@@ -84,6 +84,6 @@ Evaluated across `37` physical display-to-camera scenarios (`59,437 B` JPEG payl
 
 | Target / Artifact | `1080 x 768` RX Arena | Max `.su` Stack Frame | `.bss` Globals | Host Imports | Exports | Binary Size |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `libairgap.so.1` (`x86-64` GCC-13.3 / Clang-20.1) | **`4.59 MiB`** ($`\le 4.80\text{ MiB}`$) | **`7,568 B`** ($`\le 12,288\text{ B}`$) | `0 B` | libc / libm only | `29` (`AIRGAP_1.0`) | `0` baseline SIMD leaks |
-| `purrfec_airgap_simd128.wasm` (`wasm32` + `SIMD128`) | **`4.59 MiB`** (`3.01 ms/frm` V8) | $`\le 12,288\text{ B}`$ | `0 B` | **`0` imports** | `31` (`29` ABI + `malloc`/`free`) | `1,733 KiB` raw / **`597.3 KiB` Brotli** |
-| `purrfec_airgap_scalar.wasm` (`wasm32` portable scalar) | **`4.59 MiB`** (`SIMD128 == Scalar`) | $`\le 12,288\text{ B}`$ | `0 B` | **`0` imports** | `31` (`29` ABI + `malloc`/`free`) | `1,488 KiB` raw / **`547.6 KiB` Brotli** |
+| `libairgap.so.1` (`x86-64` GCC-13.3 / Clang-18.1) | **`4.59 MiB`** ($`\le 4.80\text{ MiB}`$) | **`7,920 B`** ($`\le 12,288\text{ B}`$) | `0 B` | libc / libm only | `29` (`AIRGAP_1.0`) | `0` baseline SIMD leaks |
+| `purrfec_airgap_simd128.wasm` (`wasm32` + `SIMD128`) | **`4.59 MiB`** (`3.14 ms/frm` V8) | $`\le 12,288\text{ B}`$ | `0 B` | **`0` imports** | `31` (`29` ABI + `malloc`/`free`) | `1,722 KiB` raw / **`589.2 KiB` Brotli** |
+| `purrfec_airgap_scalar.wasm` (`wasm32` portable scalar) | **`4.59 MiB`** (`SIMD128 == Scalar`) | $`\le 12,288\text{ B}`$ | `0 B` | **`0` imports** | `31` (`29` ABI + `malloc`/`free`) | `1,477 KiB` raw / **`543.4 KiB` Brotli** |

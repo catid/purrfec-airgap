@@ -48,44 +48,10 @@ static constexpr int32_t kMidLinearQ12 = 1884;
 static constexpr uint32_t kGlareThresholdDn = 254u;
 static constexpr uint32_t kDefaultSessionSeed = 0x50555252u;
 
-// Beacon CARACAL_FAR ID ranges (strictly disjoint from sender corner anchors {0, 1, 2, 64..191}!)
-static constexpr int32_t kCornerBlBaseId     = 64;
-static constexpr int32_t kCornerBlMaxId      = 191;     // 64 + 7-bit mode_word (0..127)
-static constexpr int32_t kContinuousClId     = 3;       // Interior Center-Left 128x128 anchor (tx=7..8, ty=5..6)
-static constexpr int32_t kContinuousQlId     = 4;       // Close-up Quad-Left 64x64 anchor (tx=3, ty=6)
-static constexpr int32_t kContinuousQrId     = 5;       // Close-up Quad-Right 64x64 anchor (tx=20, ty=6)
-static constexpr int32_t kContinuousBlBaseId = 256;     // 256 .. 319 (6-bit continuous DPW-Tree mode word)
-static constexpr int32_t kContinuousBlMaxId  = 319;
-static constexpr int32_t kContinuousCrBaseId = 320;     // 320 .. 383 (Interior Center-Right 128x128 anchor w/ mode word!)
-static constexpr int32_t kContinuousCrMaxId  = 383;
-static constexpr int32_t kContinuousCtBaseId = 384;     // 384 .. 447 (Close-up Center-Top 64x64 anchor w/ mode word!)
-static constexpr int32_t kContinuousCtMaxId  = 447;
-static constexpr int32_t kContinuousCbBaseId = 448;     // 448 .. 511 (Close-up Center-Bot 64x64 anchor w/ mode word!)
-static constexpr int32_t kContinuousCbMaxId  = 511;
-static constexpr int32_t kBeaconLoBaseId     = 512;     // 512 .. 1535 (10 bits: feedback_bits16[0..9])
-
-// Flagship v2.2 AIRGAP_PRESET_CONTINUOUS (60 Hz 4,095-DoF DPW-Tree + 10-Anchor Any-Zoom Lock + 2D Tear Micro-Chunks)
-static constexpr uint32_t kContinuousSuperPx          = 64u;
-static constexpr uint32_t kContinuousMarginPx         = 64u;
-static constexpr uint32_t kContinuousBorderWhitePx    = 12u;
-static constexpr uint32_t kContinuousAnchorPx         = 180u;
-static constexpr uint32_t kContinuousInteriorAnchorPx = 128u;
-static constexpr uint32_t kContinuousMicroAnchorPx    = 64u;
-static constexpr uint32_t kContinuousAnchorAx0[4]     = {12u, 1472u, 1472u, 12u};
-static constexpr uint32_t kContinuousAnchorAy0[4]     = {12u, 12u, 768u, 768u};
-static constexpr uint32_t kContinuousInteriorAx0[2]   = {512u, 1024u}; // CL (tx=7..8), CR (tx=15..16)
-static constexpr uint32_t kContinuousInteriorAy0[2]   = {384u, 384u};  // ty=5..6
-static constexpr uint32_t kContinuousMicroTx[4]       = {10u, 12u, 3u, 20u};   // CT, CB, QL, QR
-static constexpr uint32_t kContinuousMicroTy[4]       = {2u,  9u,  6u, 6u};
-static constexpr uint32_t kContinuousMicroAx0[4]      = {704u, 832u, 256u, 1344u};
-static constexpr uint32_t kContinuousMicroAy0[4]      = {192u, 640u, 448u, 448u};
-static constexpr uint32_t kContinuousSuperCols        = 24u;  // 24 * 64 = 1536 (x in [64, 1600))
-static constexpr uint32_t kContinuousSuperRows        = 13u;  // 13 * 64 = 832  (y in [64, 896))
-static constexpr uint32_t kContinuousActiveTiles      = 278u; // 312 - 16 corner - 8 CL/CR - 6 mid hub - 4 micro anchors
-static constexpr uint32_t kContinuousDataTiles        = 256u; // Exact 2^8 payload 64x64 super-cells (4x4 patches x 16)
-static constexpr uint32_t kContinuousPilotTiles       = 22u;  // 22 2D-distributed pilot 64x64 super-cells (11 Left + 11 Right)
-static constexpr uint32_t kContinuousFineBlockBytes   = 112u; // 112 B + 16 B hdr = 128 B = 1 LDPC(2048,1024)
-static constexpr uint64_t kContinuousFineCutoffBytes  = 4194304ULL; // Use 112 B micro-blocks up to 4 MiB (K <= 37,450)!
+// Discrete sender corner & return-beacon CARACAL_FAR ID ranges (strictly disjoint: corners {0, 1, 2, 64..191}, beacon {512..2559})
+static constexpr int32_t kCornerBlBaseId = 64;          // 64 .. 191 (64 + 7-bit discrete mode_word)
+static constexpr int32_t kCornerBlMaxId  = 191;
+static constexpr int32_t kBeaconLoBaseId = 512;         // 512 .. 1535 (10 bits: feedback_bits16[0..9])
 static constexpr int32_t kBeaconHiBaseId = 1536;        // 1536 .. 2559 (10 bits: crc4 << 6 | feedback_bits16[10..15])
 
 // Known linear Q12 radiances [0..4096] for the 4 gray-rail patches: {0.08, 0.36, 0.64, 0.92}
@@ -200,13 +166,6 @@ static constexpr int32_t kPreEmphTurbo6Q10[6] = {560, 820, 820, 1080, 1080, 1320
     bsz <<= 1u;
   }
   return bsz;
-}
-
-[[maybe_unused]] static inline uint32_t pack_continuous_word6(
-    bool far_profile, bool adaptive_subblocks, uint32_t epoch) noexcept {
-  return (far_profile ? 1u : 0u) |
-         ((adaptive_subblocks ? 1u : 0u) << 1u) |
-         ((epoch & 0xFu) << 2u);
 }
 
 [[maybe_unused]] static inline uint32_t pack_mode_word7(
@@ -523,8 +482,6 @@ struct ScreenRegistration {
   uint32_t detected_preset;
   uint32_t detected_grid;
   bool detected_adaptive_subblocks;
-  bool detected_continuous_far;
-  bool border_fallback_used;
   bool mode_from_anchor;
   bool epoch_from_anchor;
   uint32_t detected_epoch;

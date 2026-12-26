@@ -13,6 +13,7 @@ import {
   AIRGAP_ABI_VERSION,
   AIRGAP_DEFAULT_WIDTH,
   AIRGAP_DEFAULT_HEIGHT,
+  AIRGAP_MAX_TRANSFER_BYTES,
   MAX_WASM_ALLOC,
   AirgapStatus,
   AirgapPreset,
@@ -99,6 +100,7 @@ async function main() {
   const modSimd = await loadAirgapWasm(simdBytes);
   const modScal = await loadAirgapWasm(scalBytes);
 
+  ensure(AIRGAP_MAX_TRANSFER_BYTES === 33554432, "AIRGAP_MAX_TRANSFER_BYTES != 32 MiB");
   ensure(modSimd.abiVersion() === AIRGAP_ABI_VERSION, "SIMD ABI version mismatch");
   ensure(modScal.abiVersion() === AIRGAP_ABI_VERSION, "Scalar ABI version mismatch");
   ensure(modSimd.versionString() === "3.0.0", `Version string mismatch: ${modSimd.versionString()}`);
@@ -351,8 +353,8 @@ async function main() {
     };
     const txSimd = modSimd.createSender(payload, sOpts);
     const txScal = modScal.createSender(payload, sOpts);
-    const rxSimd = modSimd.createReceiver({ grid: AirgapGrid.AUTO, maxTransferBytes: 131072 });
-    const rxScal = modScal.createReceiver({ grid: AirgapGrid.AUTO, maxTransferBytes: 131072 });
+    const rxSimd = modSimd.createReceiver({ preset: AirgapPreset.BALANCED, grid: AirgapGrid.AUTO, maxTransferBytes: 131072 });
+    const rxScal = modScal.createReceiver({ preset: AirgapPreset.BALANCED, grid: AirgapGrid.AUTO, maxTransferBytes: 131072 });
 
     const bcnSimd = new Uint8Array(640 * 320 * 4);
     const bcnScal = new Uint8Array(640 * 320 * 4);
@@ -681,6 +683,68 @@ async function main() {
       rxSimd.destroy();
       rxScal.destroy();
     }
+  }
+
+  // 8. [AG-P0-01 / AG-P0-02 / AG-P1-WASM] Zero-Option Continuous Default (> 1 MiB Payload Cap Parity)
+  //    & Premature DONE Beacon Rejection Gate
+  {
+    const bigBytes = 1100000; // > 1 MiB (1,048,576 B) old createReceiver cap!
+    const bigPayload = new Uint8Array(bigBytes);
+    for (let i = 0; i < bigBytes; i++) bigPayload[i] = (i * 73 + (i >>> 10) * 19 + 7) & 0xff;
+
+    const txDef = modSimd.createSender(bigPayload);
+    const rxDef = modSimd.createReceiver();
+    try {
+      ensure(txDef.manifest().preset === AirgapPreset.CONTINUOUS,
+             `Expected default createSender preset=CONTINUOUS, got ${txDef.manifest().preset}`);
+      ensure(txDef.manifest().fileBytes === bigBytes, "1.1 MiB default sender manifest mismatch");
+
+      let done = false;
+      for (let f = 0; f < 270 && !done; f++) {
+        txDef.renderFrame(f, fbSimd, AirgapPixelFormat.RGBA8);
+        const st = rxDef.ingestFrame(fbSimd, AIRGAP_DEFAULT_WIDTH, AIRGAP_DEFAULT_HEIGHT);
+        ensure(st.status >= 0, `1.1 MiB default transfer error at frame ${f}: ${st.status}`);
+        if (st.status === AirgapStatus.COMPLETE) done = true;
+      }
+      ensure(done, "1.1 MiB zero-option Continuous transfer failed to complete (createReceiver maxTransferBytes cap mismatch)");
+      ensure(Buffer.compare(rxDef.copyPayload(), bigPayload) === 0, "1.1 MiB zero-option payload SHA-256 mismatch");
+    } finally {
+      txDef.destroy();
+      rxDef.destroy();
+    }
+
+    // Premature DONE beacon rejection on 50,000 B Continuous + ADAPTIVE_STREAM sender
+    const p50k = new Uint8Array(crypto.randomBytes(50000));
+    const txAda = modSimd.createSender(p50k, {
+      flags: AirgapFlags.ADAPTIVE_STREAM,
+      maxCameraWidth: 640,
+      maxCameraHeight: 320,
+    });
+    try {
+      const man = txAda.manifest();
+      const tag10 = ((man.sha256[0] << 2) | (man.sha256[1] >>> 6)) & 0x3ff;
+      const bcn = modSimd.renderBeacon({
+        recommendedGrid: AirgapGrid.COARSE_69X40,
+        recommendedPreset: AirgapPreset.SAFE,
+        rxLocked: true,
+        ackDone: true,
+        sha256Tag: tag10,
+      }, 640, 320);
+
+      // Frame 0 (8,552 B < 50,000 B): colliding DONE beacon MUST NOT trigger transferComplete or gridOrPresetChanged!
+      txAda.renderFrame(0, fbSimd, AirgapPixelFormat.RGBA8);
+      const r0 = txAda.ingestBeacon(bcn, 640, 320);
+      ensure(r0.beaconDetected && !r0.transferComplete && !r0.gridOrPresetChanged,
+             `Unexpected early Continuous DONE completion after 1 frame: ${JSON.stringify(r0)}`);
+
+      for (let f = 1; f < 6; f++) txAda.renderFrame(f, fbSimd, AirgapPixelFormat.RGBA8);
+      const r6 = txAda.ingestBeacon(bcn, 640, 320);
+      ensure(r6.beaconDetected && r6.transferComplete && !r6.gridOrPresetChanged && r6.status === AirgapStatus.COMPLETE,
+             `Expected Continuous DONE completion after 6 frames (51,312 >= 50,000 B): ${JSON.stringify(r6)}`);
+    } finally {
+      txAda.destroy();
+    }
+    console.log("  WASM Zero-Option Continuous Default (1.1 MiB > 1 MiB Cap) & Premature DONE Rejection: PASS");
   }
 
   console.log("test_node.mjs: ALL WASM SIMD128 == SCALAR & HOSTILE CONTRACT GATES PASSED");

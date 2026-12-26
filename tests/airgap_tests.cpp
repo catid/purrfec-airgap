@@ -223,6 +223,8 @@ static void test_cross_isa_dsp_and_theorems() {
 static void test_hostile_abi_contracts() {
   airgap_config_t cfg{};
   airgap_config_init(&cfg);
+  CHECK(cfg.preset == AIRGAP_PRESET_CONTINUOUS);
+  CHECK(airgap::default_config().preset == AIRGAP_PRESET_CONTINUOUS);
   CHECK(airgap_abi_version() == AIRGAP_ABI_VERSION);
   CHECK(std::strcmp(airgap_version_string(), "3.0.0") == 0);
   airgap_preset_info_t cinfo{};
@@ -250,9 +252,9 @@ static void test_hostile_abi_contracts() {
   bad.preset = 99u;
   CHECK(airgap_sender_workspace_size(&bad, 100u, &ws_bytes) == AIRGAP_ERR_INVALID_ARG);
 
-  CHECK(airgap_sender_workspace_size(&cfg, 1024u, &ws_bytes) == AIRGAP_OK);
-  AlignedBuf ws(ws_bytes);
   uint8_t msg[64] = {1, 2, 3};
+  CHECK(airgap_sender_workspace_size(&cfg, sizeof(msg), &ws_bytes) == AIRGAP_OK);
+  AlignedBuf ws(ws_bytes);
   airgap_sender_t *snd = nullptr;
 
   // Unaligned workspace (+1 byte) MUST fail closed with AIRGAP_ERR_UNALIGNED_WORKSPACE
@@ -2171,6 +2173,130 @@ static void test_v31_zoomout_pullback_multifps_and_iphone_lock() {
   }
 }
 
+static void test_r5_default_preset_adaptive_ws_premature_done_and_cpp20_wrappers() {
+  // 1. [AG-P0-01]: airgap_config_init & airgap::default_config() default to AIRGAP_PRESET_CONTINUOUS (4)
+  //    with compact 4.59 MiB mobile workspace at 1080x768 @ 65,472 B, and CONTINUOUS + ADAPTIVE_STREAM
+  //    sender does NOT allocate multi-codec discrete Bobcat workspace!
+  {
+    airgap_config_t c_cfg{};
+    airgap_config_init(&c_cfg);
+    const airgap_config_t cpp_cfg = airgap::default_config();
+    CHECK(c_cfg.preset == AIRGAP_PRESET_CONTINUOUS);
+    CHECK(cpp_cfg.preset == AIRGAP_PRESET_CONTINUOUS);
+    CHECK(std::memcmp(&c_cfg, &cpp_cfg, sizeof(c_cfg)) == 0);
+
+    airgap_config_t rx_mob = airgap::default_config();
+    rx_mob.max_camera_width = 1080u;
+    rx_mob.max_camera_height = 768u;
+    rx_mob.max_transfer_bytes = 65472u;
+    const auto rx_mob_ws = airgap::receiver_workspace_bytes(rx_mob);
+    std::printf("  [R5] Continuous mobile RX arena (1080x768 @ 65,472 B): %zu B (%.2f MiB)\n",
+                rx_mob_ws.value, static_cast<double>(rx_mob_ws.value) / (1024.0 * 1024.0));
+    CHECK(rx_mob_ws.ok() && rx_mob_ws.value <= 5033164u); // <= 4.80 MiB budget
+
+    airgap_config_t rx_univ = airgap::default_config(AIRGAP_PRESET_BALANCED);
+    rx_univ.max_camera_width = 1080u;
+    rx_univ.max_camera_height = 768u;
+    rx_univ.max_transfer_bytes = 65472u;
+    const auto rx_univ_ws = airgap::receiver_workspace_bytes(rx_univ);
+    std::printf("  [R5] Universal (BALANCED) RX arena (1080x768 @ 65,472 B): %zu B (%.2f MiB)\n",
+                rx_univ_ws.value, static_cast<double>(rx_univ_ws.value) / (1024.0 * 1024.0));
+    CHECK(rx_univ_ws.ok() && rx_univ_ws.value > rx_mob_ws.value + 6u * 1024u * 1024u);
+
+    airgap_config_t rx_32_cont = airgap::default_config();
+    rx_32_cont.max_camera_width = 1920u;
+    rx_32_cont.max_camera_height = 1920u;
+    rx_32_cont.max_transfer_bytes = AIRGAP_MAX_TRANSFER_BYTES;
+    airgap_config_t rx_32_univ = rx_32_cont;
+    rx_32_univ.preset = AIRGAP_PRESET_BALANCED;
+    const auto ws_32_cont = airgap::receiver_workspace_bytes(rx_32_cont);
+    const auto ws_32_univ = airgap::receiver_workspace_bytes(rx_32_univ);
+    std::printf("  [R5] 1920x1920 @ 32 MiB RX arena: Continuous=%.2f MiB vs Universal=%.2f MiB (saved %.2f MiB)\n",
+                static_cast<double>(ws_32_cont.value) / (1024.0 * 1024.0),
+                static_cast<double>(ws_32_univ.value) / (1024.0 * 1024.0),
+                static_cast<double>(ws_32_univ.value - ws_32_cont.value) / (1024.0 * 1024.0));
+    CHECK(ws_32_cont.ok() && ws_32_univ.ok() && ws_32_univ.value > ws_32_cont.value + 28u * 1024u * 1024u);
+
+    // CONTINUOUS + ENABLE_BEACON_RX vs CONTINUOUS + ADAPTIVE_STREAM must reserve identical lean Bobcat 64 B slot!
+    airgap_config_t tx_bcn = airgap::default_config();
+    tx_bcn.flags = AIRGAP_FLAG_ENABLE_BEACON_RX;
+    tx_bcn.max_camera_width = 640u;
+    tx_bcn.max_camera_height = 360u;
+    airgap_config_t tx_ada = tx_bcn;
+    tx_ada.flags = AIRGAP_FLAG_ADAPTIVE_STREAM;
+    const auto sws_bcn = airgap::sender_workspace_bytes(tx_bcn, 16384u);
+    const auto sws_ada = airgap::sender_workspace_bytes(tx_ada, 16384u);
+    CHECK(sws_bcn.ok() && sws_ada.ok() && sws_bcn.value == sws_ada.value);
+
+    // Unaligned C++20 std::span workspace rejection
+    AlignedBuf raw_ws(rx_mob_ws.value + 64u);
+    airgap::ReceiverView rx_unaligned;
+    CHECK(rx_unaligned.init(rx_mob, std::span<uint8_t>(raw_ws.ptr + 1u, rx_mob_ws.value)) ==
+          AIRGAP_ERR_UNALIGNED_WORKSPACE);
+  }
+
+  // 2. [AG-P0-02] & [AG-P1-03]: 50,000 B Continuous sender MUST NOT prematurely halt with AIRGAP_COMPLETE
+  //    after 1 frame (8,552 B < 50,000 B) on a colliding/stale DONE beacon, MUST NOT falsely report
+  //    grid_or_preset_changed == 1 under ADAPTIVE_STREAM, and MUST halt once >= 6 frames (51,312 B >= 50,000 B) emit!
+  {
+    uint64_t rng = 0x5235414750303032ULL;
+    std::vector<uint8_t> payload(50000u);
+    for (auto &b : payload) b = static_cast<uint8_t>(next_rng(rng) & 0xFFu);
+
+    airgap_config_t scfg = airgap::default_config();
+    scfg.flags = AIRGAP_FLAG_ADAPTIVE_STREAM;
+    scfg.max_camera_width = 640u;
+    scfg.max_camera_height = 360u;
+    scfg.max_transfer_bytes = 65536u;
+
+    const auto sws_res = airgap::sender_workspace_bytes(scfg, payload.size());
+    CHECK(sws_res.ok());
+    AlignedBuf sws(sws_res.value);
+    airgap::SenderView tx;
+    CHECK(tx.init(scfg, payload, "premature.bin", sws.span()) == AIRGAP_OK);
+
+    airgap_manifest_t man{};
+    CHECK(tx.manifest(man) == AIRGAP_OK && man.preset == AIRGAP_PRESET_CONTINUOUS);
+    const uint32_t tag10 =
+        ((static_cast<uint32_t>(man.sha256[0]) << 2u) |
+         (static_cast<uint32_t>(man.sha256[1]) >> 6u)) & 0x3FFu;
+
+    // Build colliding/stale DONE return beacon with coarse grid recommendation (tests AG-P1-03 no-op too!)
+    airgap_beacon_state_t done_bcn{};
+    done_bcn.recommended_grid = AIRGAP_GRID_COARSE_69X40;
+    done_bcn.recommended_preset = AIRGAP_PRESET_SAFE;
+    done_bcn.rx_locked = 1u;
+    done_bcn.ack_done = 1u;
+    done_bcn.sha256_tag = tag10;
+
+    std::vector<uint8_t> bcn_rgba(640u * 360u * 4u);
+    CHECK(airgap::render_beacon(done_bcn, AIRGAP_PIXFMT_RGBA8, 640u, 360u, bcn_rgba, 640u * 4u) == AIRGAP_OK);
+
+    std::vector<uint8_t> disp(static_cast<size_t>(AIRGAP_DEFAULT_WIDTH) * AIRGAP_DEFAULT_HEIGHT * 4u);
+    // Render frame 0 -> 8,552 B emitted (< 50,000 B): colliding DONE beacon MUST NOT stop transfer!
+    CHECK(tx.render_frame(0u, AIRGAP_PIXFMT_RGBA8, disp, AIRGAP_DEFAULT_WIDTH * 4u) == AIRGAP_OK);
+    airgap_sender_feedback_result_t sfb{};
+    CHECK(tx.ingest_beacon(AIRGAP_PIXFMT_RGBA8, bcn_rgba.data(), 640u, 360u, 640u * 4u, &sfb) == AIRGAP_OK);
+    CHECK(sfb.beacon_detected == 1u);
+    CHECK(sfb.transfer_complete == 0u);
+    CHECK(sfb.grid_or_preset_changed == 0u);
+    CHECK(sfb.active_preset == AIRGAP_PRESET_CONTINUOUS);
+
+    // Render frames 1..4 -> 5 * 8,552 = 42,760 B emitted (< 50,000 B): still MUST NOT stop!
+    for (uint32_t f = 1u; f <= 4u; ++f) {
+      CHECK(tx.render_frame(f, AIRGAP_PIXFMT_RGBA8, disp, AIRGAP_DEFAULT_WIDTH * 4u) == AIRGAP_OK);
+    }
+    CHECK(tx.ingest_beacon(AIRGAP_PIXFMT_RGBA8, bcn_rgba.data(), 640u, 360u, 640u * 4u, &sfb) == AIRGAP_OK);
+    CHECK(sfb.transfer_complete == 0u);
+
+    // Render frame 5 -> 6 * 8,552 = 51,312 B emitted (>= 50,000 B): DONE beacon MUST now complete!
+    CHECK(tx.render_frame(5u, AIRGAP_PIXFMT_RGBA8, disp, AIRGAP_DEFAULT_WIDTH * 4u) == AIRGAP_OK);
+    CHECK(tx.ingest_beacon(AIRGAP_PIXFMT_RGBA8, bcn_rgba.data(), 640u, 360u, 640u * 4u, &sfb) == AIRGAP_COMPLETE);
+    CHECK(sfb.transfer_complete == 1u);
+    CHECK(sfb.grid_or_preset_changed == 0u);
+  }
+}
+
 } // namespace
 
 int main() {
@@ -2188,6 +2314,7 @@ int main() {
   test_v21_rolling_shutter_60fps_any_crop_and_diagnostics();
   test_v22_closeup_micro_anchors_headerless_sync_and_2d_portrait_rs();
   test_v31_zoomout_pullback_multifps_and_iphone_lock();
+  test_r5_default_preset_adaptive_ws_premature_done_and_cpp20_wrappers();
   std::printf("airgap_tests: ALL UNIT, CROSS-ISA, ABI & ZERO-ALLOC GATES PASSED (active=%s)\n",
               airgap_backend_name(airgap_active_backend(AIRGAP_BACKEND_AUTO)));
   return 0;

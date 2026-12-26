@@ -193,7 +193,7 @@ int main(int argc, char **argv) {
   if (std::strcmp(argv[1], "send") == 0 && argc >= 4) {
     const std::string in_path = argv[2];
     const std::string out_dir = argv[3];
-    airgap_preset_t preset = AIRGAP_PRESET_BALANCED;
+    airgap_preset_t preset = AIRGAP_PRESET_CONTINUOUS;
     airgap_grid_t grid = AIRGAP_GRID_AUTO;
     uint32_t extra_frames = 4u;
     uint32_t flags = AIRGAP_FLAG_NONE;
@@ -258,6 +258,12 @@ int main(int argc, char **argv) {
   if (std::strcmp(argv[1], "recv") == 0 && argc >= 4) {
     const std::string in_dir = argv[2];
     const std::string out_path = argv[3];
+    airgap_preset_t preset = AIRGAP_PRESET_CONTINUOUS;
+    for (int i = 4; i < argc; ++i) {
+      if (i + 1 < argc && std::strcmp(argv[i], "--preset") == 0) {
+        preset = parse_preset(argv[++i]);
+      }
+    }
     std::vector<std::string> files;
     for (const auto &ent : std::filesystem::directory_iterator(in_dir)) {
       if (ent.path().extension() == ".ppm") files.push_back(ent.path().string());
@@ -268,7 +274,7 @@ int main(int argc, char **argv) {
       return 1;
     }
 
-    airgap_config_t cfg = airgap::default_config(AIRGAP_PRESET_BALANCED, AIRGAP_BACKEND_AUTO);
+    airgap_config_t cfg = airgap::default_config(preset, AIRGAP_BACKEND_AUTO);
     cfg.max_camera_width = 3840u;
     cfg.max_camera_height = 3840u;
     cfg.max_transfer_bytes = AIRGAP_MAX_TRANSFER_BYTES;
@@ -316,6 +322,6 @@ int main(int argc, char **argv) {
     return 0;
   }
 
-  std::fprintf(stderr, "Usage: %s [info | bench | send <in_file> <out_ppm_dir> [--preset safe|balanced|turbo|continuous] [--far] | recv <in_ppm_dir> <out_file>]\n", argv[0]);
+  std::fprintf(stderr, "Usage: %s [info | bench | send <in_file> <out_ppm_dir> [--preset continuous|safe|balanced|turbo] [--grid auto|coarse|wide|med|dense] [--extra-frames N] | recv <in_ppm_dir> <out_file> [--preset continuous|safe|balanced|turbo]]\n", argv[0]);
   return 1;
 }

@@ -934,11 +934,12 @@ export class AirgapModule {
       if (opts.backend !== undefined) dv.setUint32(12, checkUint32Opt(opts.backend, "backend"), true);
       if (opts.maxCameraWidth !== undefined) dv.setUint32(24, checkUint32Opt(opts.maxCameraWidth, "maxCameraWidth"), true);
       if (opts.maxCameraHeight !== undefined) dv.setUint32(28, checkUint32Opt(opts.maxCameraHeight, "maxCameraHeight"), true);
-      if (opts.maxTransferBytes !== undefined) {
-        checkAllocSize(opts.maxTransferBytes);
-        dv.setUint32(32, opts.maxTransferBytes >>> 0, true);
-        dv.setUint32(36, Math.floor(opts.maxTransferBytes / 4294967296) >>> 0, true);
-      }
+      const maxXfer = opts.maxTransferBytes !== undefined
+        ? opts.maxTransferBytes
+        : AIRGAP_MAX_TRANSFER_BYTES;
+      checkAllocSize(maxXfer);
+      dv.setUint32(32, maxXfer >>> 0, true);
+      dv.setUint32(36, Math.floor(maxXfer / 4294967296) >>> 0, true);
       if (opts.sessionSeed !== undefined) dv.setUint32(40, checkUint32Opt(opts.sessionSeed, "sessionSeed"), true);
       if (opts.grid !== undefined) dv.setUint32(48, checkUint32Opt(opts.grid, "grid"), true);
       if (opts.flags !== undefined) dv.setUint32(52, checkUint32Opt(opts.flags, "flags"), true);
