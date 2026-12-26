@@ -459,7 +459,7 @@ uint32_t airgap_abi_version(void) {
 }
 
 const char *airgap_version_string(void) {
-  return "4.0.0";
+  return "4.0.1";
 }
 
 const char *airgap_status_string(int status) {

@@ -1,5 +1,5 @@
 /*
- * purrfec-airgap (AIRGAP_4.0 v4.0.0) — Node V8 Bit-Exact SIMD128 == Scalar & Hostile Contract Suite
+ * purrfec-airgap (AIRGAP_4.0 v4.0.1) — Node V8 Bit-Exact SIMD128 == Scalar & Hostile Contract Suite
  * Copyright (c) 2026 Christopher A. Taylor.  All rights reserved.
  * SPDX-License-Identifier: BSD-3-Clause
  */
@@ -105,8 +105,8 @@ async function main() {
   ensure(AIRGAP_MAX_TRANSFER_BYTES === 33554432, "AIRGAP_MAX_TRANSFER_BYTES != 32 MiB");
   ensure(modSimd.abiVersion() === AIRGAP_ABI_VERSION, "SIMD ABI version mismatch");
   ensure(modScal.abiVersion() === AIRGAP_ABI_VERSION, "Scalar ABI version mismatch");
-  ensure(modSimd.versionString() === "4.0.0", `Version string mismatch: ${modSimd.versionString()}`);
-  ensure(modScal.versionString() === "4.0.0", `Scalar version string mismatch: ${modScal.versionString()}`);
+  ensure(modSimd.versionString() === "4.0.1", `Version string mismatch: ${modSimd.versionString()}`);
+  ensure(modScal.versionString() === "4.0.1", `Scalar version string mismatch: ${modScal.versionString()}`);
   ensure(modSimd.activeBackend(AirgapBackend.AUTO) === AirgapBackend.WASM_SIMD128, "Expected WASM_SIMD128 active");
   ensure(modScal.activeBackend(AirgapBackend.AUTO) === AirgapBackend.SCALAR, "Expected SCALAR active");
   ensure(modSimd.backendAvailable(AirgapBackend.WASM_SIMD128) === true, "Expected SIMD128 available");
@@ -496,8 +496,8 @@ async function main() {
       ensure(Buffer.compare(rxSimd.copyPayload(), payload) === 0, "1080x768 payload mismatch");
       const steady = times.length > 1 ? times.slice(1) : times;
       const steadyMeanMs = steady.reduce((a, b) => a + b, 0) / steady.length;
-      console.log(`  WASM SIMD128 1080x768 Continuous Latency (${steadyMeanMs.toFixed(2)} ms/frame <= 3.00 ms) & frameSeq=65536 Rollover: PASS`);
-      ensure(steadyMeanMs <= 3.0, `WASM SIMD128 1080x768 steady latency ${steadyMeanMs.toFixed(2)} ms exceeded 3.00 ms budget`);
+      console.log(`  WASM SIMD128 1080x768 Continuous Latency (${steadyMeanMs.toFixed(2)} ms/frame <= 2.60 ms) & frameSeq=65536 Rollover: PASS`);
+      ensure(steadyMeanMs <= 2.60, `WASM SIMD128 1080x768 steady latency ${steadyMeanMs.toFixed(2)} ms exceeded 2.60 ms budget`);
     } finally {
       tx.destroy();
       rxSimd.destroy();
@@ -674,6 +674,172 @@ async function main() {
       txBcn.destroy();
     }
     console.log("  WASM Zero-Option Default (1.1 MiB) & Premature/Foreign DONE Rejection: PASS");
+  }
+
+  // 8. Unlocked 1080x1920 Worst-Case Latency Gate (<= 6.00 ms/frame across all slots) & Tilted Portrait 1080x1920 (pitch=42 deg, fseqDelta=202) SIMD128 == Scalar Parity
+  {
+    const W = 1080, H = 1920;
+    const rxUnl = modSimd.createReceiver({
+      backend: AirgapBackend.AUTO,
+      maxCameraWidth: W,
+      maxCameraHeight: H,
+      maxTransferBytes: 524288,
+    });
+    try {
+      const imgNoise = new Uint8Array(W * H * 4);
+      let s = 0x12345678;
+      for (let i = 0; i < W * H; i++) {
+        s ^= s << 13; s ^= s >>> 17; s ^= s << 5;
+        const v = s & 0xff;
+        imgNoise[i * 4] = v; imgNoise[i * 4 + 1] = v; imgNoise[i * 4 + 2] = v; imgNoise[i * 4 + 3] = 255;
+      }
+      const imgClutter = new Uint8Array(W * H * 4);
+      for (let y = 0; y < H; y++) {
+        for (let x = 0; x < W; x++) {
+          const gx = x % 24, gy = y % 24;
+          const d2 = (gx - 12) * (gx - 12) + (gy - 12) * (gy - 12);
+          const v = d2 <= 4 ? 30 : (d2 <= 36 ? 225 : (((x ^ y) & 8) ? 60 : 95));
+          const idx = (y * W + x) * 4;
+          imgClutter[idx] = v; imgClutter[idx + 1] = v; imgClutter[idx + 2] = v; imgClutter[idx + 3] = 255;
+        }
+      }
+
+      for (const [label, buf] of [["RandomNoise", imgNoise], ["DenseClutter", imgClutter]]) {
+        rxUnl.reset();
+        for (let i = 0; i < 6; i++) rxUnl.ingestFrame(buf, W, H, AirgapPixelFormat.RGBA8);
+        const times = [];
+        for (let i = 0; i < 18; i++) {
+          const t0 = performance.now();
+          const st = rxUnl.ingestFrame(buf, W, H, AirgapPixelFormat.RGBA8);
+          times.push(performance.now() - t0);
+          ensure(st.anchorsDetected === 0 && st.unitsDecodedThisFrame === 0,
+                 `Unexpected false lock/decode on ${label}: ${JSON.stringify(st)}`);
+        }
+        const meanMs = times.reduce((a, b) => a + b, 0) / times.length;
+        const slotMeans = [0, 1, 2].map((r) => {
+          const sl = times.filter((_, idx) => (idx % 3) === r);
+          return sl.reduce((a, b) => a + b, 0) / sl.length;
+        });
+        console.log(`  WASM SIMD128 Unlocked 1080x1920 ${label}: mean=${meanMs.toFixed(2)} ms, slots=[${slotMeans.map((x) => x.toFixed(2)).join(", ")}] ms (<= 6.00 ms)`);
+        ensure(meanMs <= 6.00, `Unlocked 1080x1920 ${label} mean ${meanMs.toFixed(2)} ms > 6.00 ms`);
+        for (let r = 0; r < 3; r++) {
+          ensure(slotMeans[r] <= 6.00, `Unlocked 1080x1920 ${label} slot ${r} mean ${slotMeans[r].toFixed(2)} ms > 6.00 ms`);
+        }
+      }
+    } finally {
+      rxUnl.destroy();
+    }
+
+    // Part B: Tilted Portrait 1080x1920 (pitch=42 deg, yaw=3 deg, pxPerTile~32.5, DN 81..246, alpha=0.011, fseqDelta=202)
+    const srgbToLin = new Float32Array(256);
+    const linToSrgb = new Uint8Array(4097);
+    for (let i = 0; i < 256; i++) srgbToLin[i] = Math.pow(i / 255.0, 2.2);
+    for (let q = 0; q <= 4096; q++) linToSrgb[q] = Math.max(0, Math.min(255, Math.round(Math.pow(q / 4096.0, 1.0 / 2.2) * 255.0)));
+
+    const mx = new Float32Array(W * H);
+    const my = new Float32Array(W * H);
+    const cx = (W - 1.0) * 0.5 + 22.0, cy = (H - 1.0) * 0.5, fLen = 0.72 * H;
+    const px = 42.0 * (Math.PI / 180.0), py = 3.0 * (Math.PI / 180.0);
+    const cpx = Math.cos(px), spx = Math.sin(px), cpy = Math.cos(py), spy = Math.sin(py);
+    const R00 = cpy, R01 = spy * spx, R10 = 0.0, R11 = cpx, R20 = -spy, R21 = cpy * spx;
+    const Z0 = fLen * 64.0 * (0.5 * (1.0 + cpx)) / 32.5;
+    const halfDw = (AIRGAP_DEFAULT_WIDTH - 1.0) * 0.5, halfDh = (AIRGAP_DEFAULT_HEIGHT - 1.0) * 0.5;
+    const det2 = R00 * R11 - R01 * R10, invDet = 1.0 / (det2 * Z0);
+    const iM00 = (R11 * Z0) * invDet, iM01 = (-R01 * Z0) * invDet;
+    const iM10 = (-R10 * Z0) * invDet, iM11 = (R00 * Z0) * invDet;
+    const iM20 = (R10 * R21 - R11 * R20) * invDet, iM21 = (R01 * R20 - R00 * R21) * invDet, iM22 = det2 * invDet;
+    for (let v = 0; v < H; v++) {
+      const yn = (v - cy) / fLen;
+      for (let u = 0; u < W; u++) {
+        const xn = (u - cx) / fLen;
+        const denom = iM20 * xn + iM21 * yn + iM22;
+        const idx = v * W + u;
+        if (!(denom > 1e-9)) { mx[idx] = -100; my[idx] = -100; }
+        else { mx[idx] = (iM00 * xn + iM01 * yn) / denom + halfDw; my[idx] = (iM10 * xn + iM11 * yn) / denom + halfDh; }
+      }
+    }
+
+    const tiltPay = new Uint8Array(crypto.randomBytes(28672));
+    const txTilt = modSimd.createSender(tiltPay, { filename: "tilt42.jpg" });
+    const rxSimd = modSimd.createReceiver({ backend: AirgapBackend.SIMD128, maxCameraWidth: W, maxCameraHeight: H, maxTransferBytes: 65536 });
+    const rxScal = modScal.createReceiver({ backend: AirgapBackend.SCALAR,  maxCameraWidth: W, maxCameraHeight: H, maxTransferBytes: 65536 });
+    try {
+      const tx0 = new Uint8Array(AIRGAP_DEFAULT_WIDTH * AIRGAP_DEFAULT_HEIGHT);
+      const tx1 = new Uint8Array(AIRGAP_DEFAULT_WIDTH * AIRGAP_DEFAULT_HEIGHT);
+      const cam = new Uint8Array(W * H * 4);
+      const dw = AIRGAP_DEFAULT_WIDTH, dh = AIRGAP_DEFAULT_HEIGHT;
+      let fseq = 4201, locked = 0, total = 0, sawJump = false, doneS = false, doneC = false;
+
+      for (let f = 0; f < 16 && (!doneS || !doneC); f++) {
+        const isJump = (f === 3);
+        fseq += isJump ? 202 : 5;
+        txTilt.renderFrame(fseq, tx0, AirgapPixelFormat.GRAY8);
+        txTilt.renderFrame(fseq + 1, tx1, AirgapPixelFormat.GRAY8);
+        for (let v = 0; v < H; v++) {
+          for (let u = 0; u < W; u++) {
+            const idx = v * W + u;
+            const bx = mx[idx], by = my[idx];
+            let outV = 48;
+            if (bx < -0.5 || by < -0.5 || bx > dw - 0.5 || by > dh - 0.5) {
+              outV = (((u >>> 4) + (v >>> 4)) & 1) ? 92 : 44;
+            } else {
+              const dux = (u + 1 < W) ? 0.25 * (mx[idx + 1] - bx) : 0.25;
+              const duy = (u + 1 < W) ? 0.25 * (my[idx + 1] - by) : 0.0;
+              const dvx = (v + 1 < H) ? 0.25 * (mx[idx + W] - bx) : 0.0;
+              const dvy = (v + 1 < H) ? 0.25 * (my[idx + W] - by) : 0.25;
+              let acc = 0.0;
+              for (let sy = -1; sy <= 1; sy += 2) {
+                for (let sx = -1; sx <= 1; sx += 2) {
+                  const sxd = Math.max(0, Math.min(dw - 1, bx + sx * dux + sy * dvx));
+                  const syd = Math.max(0, Math.min(dh - 1, by + sx * duy + sy * dvy));
+                  const x0 = sxd | 0, y0 = syd | 0;
+                  const x1 = Math.min(x0 + 1, dw - 1), y1 = Math.min(y0 + 1, dh - 1);
+                  const fx = sxd - x0, fy = syd - y0;
+                  const r0 = y0 * dw, r1 = y1 * dw;
+                  const l0 = (1 - fy) * ((1 - fx) * srgbToLin[tx0[r0 + x0]] + fx * srgbToLin[tx0[r0 + x1]]) +
+                                  fy  * ((1 - fx) * srgbToLin[tx0[r1 + x0]] + fx * srgbToLin[tx0[r1 + x1]]);
+                  const l1 = (1 - fy) * ((1 - fx) * srgbToLin[tx1[r0 + x0]] + fx * srgbToLin[tx1[r0 + x1]]) +
+                                  fy  * ((1 - fx) * srgbToLin[tx1[r1 + x0]] + fx * srgbToLin[tx1[r1 + x1]]);
+                  acc += 0.989 * l0 + 0.011 * l1;
+                }
+              }
+              const lin = Math.max(0.0, Math.min(1.0, 0.080 + 0.845 * (0.25 * acc)));
+              outV = linToSrgb[Math.round(lin * 4096.0)];
+            }
+            const o = idx * 4;
+            cam[o] = outV; cam[o + 1] = outV; cam[o + 2] = outV; cam[o + 3] = 255;
+          }
+        }
+
+        const stS = rxSimd.ingestFrame(cam, W, H, AirgapPixelFormat.RGBA8);
+        const stC = rxScal.ingestFrame(cam, W, H, AirgapPixelFormat.RGBA8);
+        ensure(stS.status === stC.status && stS.anchorsDetected === stC.anchorsDetected &&
+               stS.unitsDecodedThisFrame === stC.unitsDecodedThisFrame,
+               `Tilted 1080x1920 SIMD128 != Scalar at f=${f}: ${JSON.stringify(stS)} vs ${JSON.stringify(stC)}`);
+        total++;
+        if (stS.anchorsDetected >= 70) locked++;
+        const dg = rxSimd.diagnostics();
+        ensure(dg.reprojRmsPx <= 0.60, `Tilted 1080x1920 reprojRmsPx ${dg.reprojRmsPx} > 0.60`);
+        if (isJump) {
+          ensure(dg.fseqDelta === 202, `Expected fseqDelta=202, got ${dg.fseqDelta}`);
+          ensure(dg.levelDecodedFrame[2] >= 40 && dg.levelDecodedFrame[3] >= 80,
+                 `Expected S0>=40 & S1>=80 across fseqDelta=202, got ${JSON.stringify(dg.levelDecodedFrame)}`);
+          sawJump = true;
+        }
+        if (stS.status === AirgapStatus.COMPLETE) doneS = true;
+        if (stC.status === AirgapStatus.COMPLETE) doneC = true;
+      }
+
+      const lockPct = (100.0 * locked) / total;
+      ensure(doneS && doneC && sawJump && lockPct >= 95.0,
+             `Tilted 1080x1920 failed: done=${doneS}/${doneC}, sawJump=${sawJump}, lockPct=${lockPct}`);
+      ensure(Buffer.compare(rxSimd.copyPayload(), tiltPay) === 0, "Tilted 1080x1920 payload SHA-256 mismatch");
+      console.log(`  WASM Tilted Portrait 1080x1920 (42 deg, pxT~32.5, fseqDelta=202, ${lockPct.toFixed(1)}% Lock): SIMD128 == Scalar BIT-EXACT PASS`);
+    } finally {
+      txTilt.destroy();
+      rxSimd.destroy();
+      rxScal.destroy();
+    }
   }
 
   console.log("test_node.mjs: ALL AIRGAP_4.0 WASM SIMD128 == SCALAR & HOSTILE CONTRACT GATES PASSED");

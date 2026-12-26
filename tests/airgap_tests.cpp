@@ -132,7 +132,7 @@ static uint64_t next_rng(uint64_t &s) noexcept {
 static void test_abi_and_hostile_contracts() {
   CHECK(airgap_abi_version() == 4u);
   CHECK(airgap_abi_version() == AIRGAP_ABI_VERSION);
-  CHECK(std::strcmp(airgap_version_string(), "4.0.0") == 0);
+  CHECK(std::strcmp(airgap_version_string(), "4.0.1") == 0);
   airgap_config_init(nullptr); // Safe no-op on nullptr
 
   const uint32_t mask = airgap_available_backends();
@@ -689,6 +689,188 @@ static void test_closeup_crop_and_live_iphone_lock() {
               lock_pct);
 }
 
+// 5b. Live-iPhone Portrait 1080x1920 Tilted-Up (25, 35, 45, 50 deg, pxPerTile~32.5, DN 81..246, fseqDelta=202) & Cross-ISA Parity!
+static void test_tilted_portrait_1080x1920_and_fseq_jump() {
+  float srgb_to_lin[256];
+  uint8_t lin_to_srgb[4097];
+  for (int i = 0; i < 256; ++i) {
+    srgb_to_lin[i] = std::pow(static_cast<float>(i) * (1.0f / 255.0f), 2.2f);
+  }
+  for (int q = 0; q <= 4096; ++q) {
+    const float dn = std::pow(static_cast<float>(q) * (1.0f / 4096.0f), 1.0f / 2.2f) * 255.0f;
+    lin_to_srgb[q] = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(dn)), 0, 255));
+  }
+
+  constexpr uint32_t cam_w = 1080u, cam_h = 1920u;
+  std::vector<uint8_t> payload(28672u);
+  uint64_t rng = 0x54494C54343031ULL;
+  for (auto &b : payload) b = static_cast<uint8_t>(next_rng(rng) & 0xFFu);
+
+  airgap_config_t scfg = airgap::default_config(AIRGAP_DISPLAY_UNIVERSAL, AIRGAP_BACKEND_SCALAR);
+  scfg.max_transfer_bytes = 65536u;
+  size_t sws_n = 0u;
+  CHECK(airgap_sender_workspace_size(&scfg, payload.size(), &sws_n) == AIRGAP_OK);
+  AlignedBuf sws(sws_n);
+  airgap::SenderView sender;
+  CHECK(sender.init(scfg, payload, "tilt.jpg", sws.span()) == AIRGAP_OK);
+
+  std::vector<uint8_t> tx0(static_cast<size_t>(AIRGAP_DEFAULT_WIDTH) * AIRGAP_DEFAULT_HEIGHT, 0u);
+  std::vector<uint8_t> tx1(tx0.size(), 0u);
+  std::vector<uint8_t> cam(static_cast<size_t>(cam_w) * cam_h * 4u, 255u);
+  std::vector<float> mx(static_cast<size_t>(cam_w) * cam_h);
+  std::vector<float> my(static_cast<size_t>(cam_w) * cam_h);
+
+  for (double pitch_deg : {25.0, 35.0, 45.0, 50.0}) {
+    const double cx = (cam_w - 1.0) * 0.5 + 118.0; // slight horizontal offset -> >= 1 cropped edge tile!
+    const double cy = (cam_h - 1.0) * 0.5;
+    const double f_len = 0.72 * static_cast<double>(cam_h);
+    const double px = pitch_deg * (3.14159265358979323846 / 180.0);
+    const double py = 3.0 * (3.14159265358979323846 / 180.0);
+    const double cpx = std::cos(px), spx = std::sin(px);
+    const double cpy = std::cos(py), spy = std::sin(py);
+    const double R00 = cpy,  R01 = spy * spx;
+    const double R10 = 0.0,  R11 = cpx;
+    const double R20 = -spy, R21 = cpy * spx;
+    const double Z0  = f_len * 64.0 * (0.5 * (1.0 + cpx)) / 32.5;
+    const double half_dw = (AIRGAP_DEFAULT_WIDTH - 1.0) * 0.5;
+    const double half_dh = (AIRGAP_DEFAULT_HEIGHT - 1.0) * 0.5;
+    const double det2 = R00 * R11 - R01 * R10;
+    const double inv_det = 1.0 / (det2 * Z0);
+    const double iM00 = (R11 * Z0) * inv_det,           iM01 = (-R01 * Z0) * inv_det;
+    const double iM10 = (-R10 * Z0) * inv_det,          iM11 = (R00 * Z0) * inv_det;
+    const double iM20 = (R10 * R21 - R11 * R20) * inv_det;
+    const double iM21 = (R01 * R20 - R00 * R21) * inv_det;
+    const double iM22 = det2 * inv_det;
+
+    for (uint32_t v = 0u; v < cam_h; ++v) {
+      const double yn = (static_cast<double>(v) - cy) / f_len;
+      for (uint32_t u = 0u; u < cam_w; ++u) {
+        const double xn = (static_cast<double>(u) - cx) / f_len;
+        const double denom = iM20 * xn + iM21 * yn + iM22;
+        const size_t idx = static_cast<size_t>(v) * cam_w + u;
+        if (!(denom > 1e-9)) {
+          mx[idx] = -100.0f; my[idx] = -100.0f;
+        } else {
+          mx[idx] = static_cast<float>((iM00 * xn + iM01 * yn) / denom + half_dw);
+          my[idx] = static_cast<float>((iM10 * xn + iM11 * yn) / denom + half_dh);
+        }
+      }
+    }
+
+    airgap_config_t rcfg_auto = airgap::default_config(AIRGAP_DISPLAY_UNIVERSAL, AIRGAP_BACKEND_AUTO);
+    rcfg_auto.max_camera_width = cam_w;
+    rcfg_auto.max_camera_height = cam_h;
+    rcfg_auto.max_transfer_bytes = 65536u;
+    size_t rws_n = 0u;
+    CHECK(airgap_receiver_workspace_size(&rcfg_auto, &rws_n) == AIRGAP_OK);
+    AlignedBuf rws_auto(rws_n), rws_scal(rws_n);
+    airgap::ReceiverView rx_auto, rx_scal;
+    CHECK(rx_auto.init(rcfg_auto, rws_auto.span()) == AIRGAP_OK);
+    const bool check_scalar_parity = (pitch_deg == 45.0);
+    if (check_scalar_parity) {
+      airgap_config_t rcfg_scal = rcfg_auto;
+      rcfg_scal.backend = AIRGAP_BACKEND_SCALAR;
+      CHECK(rx_scal.init(rcfg_scal, rws_scal.span()) == AIRGAP_OK);
+    }
+
+    uint32_t fseq = 4201u;
+    uint32_t locked_frames = 0u, total_frames = 0u;
+    bool saw_jump_s0_s1 = false;
+    bool saw_cropped_tile = false;
+    bool done = false;
+
+    for (uint32_t f = 0u; f < 16u && !done; ++f) {
+      const bool is_jump = (f == 3u);
+      fseq += is_jump ? 202u : 5u; // At f=3: 4200 + 5 + 5 + 5 + 202 = 4417 (4417 % 3 == 1 -> S0 active!)
+      CHECK(sender.render_frame(fseq, AIRGAP_PIXFMT_GRAY8, tx0, AIRGAP_DEFAULT_WIDTH) == AIRGAP_OK);
+      CHECK(sender.render_frame(fseq + 1u, AIRGAP_PIXFMT_GRAY8, tx1, AIRGAP_DEFAULT_WIDTH) == AIRGAP_OK);
+
+      const int dw = static_cast<int>(AIRGAP_DEFAULT_WIDTH);
+      const int dh = static_cast<int>(AIRGAP_DEFAULT_HEIGHT);
+      for (uint32_t v = 0u; v < cam_h; ++v) {
+        for (uint32_t u = 0u; u < cam_w; ++u) {
+          const size_t idx = static_cast<size_t>(v) * cam_w + u;
+          const float bx = mx[idx], by = my[idx];
+          uint8_t out_v = 48u;
+          if (bx < -0.5f || by < -0.5f || bx > static_cast<float>(dw) - 0.5f || by > static_cast<float>(dh) - 0.5f) {
+            out_v = (((u >> 4u) + (v >> 4u)) & 1u) ? 92u : 44u;
+          } else {
+            const float dux = (u + 1u < cam_w) ? 0.25f * (mx[idx + 1u] - bx) : 0.25f;
+            const float duy = (u + 1u < cam_w) ? 0.25f * (my[idx + 1u] - by) : 0.0f;
+            const float dvx = (v + 1u < cam_h) ? 0.25f * (mx[idx + cam_w] - bx) : 0.0f;
+            const float dvy = (v + 1u < cam_h) ? 0.25f * (my[idx + cam_w] - by) : 0.25f;
+            float acc = 0.0f;
+            for (int sy = -1; sy <= 1; sy += 2) {
+              for (int sx = -1; sx <= 1; sx += 2) {
+                const float sxd = std::clamp(bx + sx * dux + sy * dvx, 0.0f, static_cast<float>(dw - 1));
+                const float syd = std::clamp(by + sx * duy + sy * dvy, 0.0f, static_cast<float>(dh - 1));
+                const int x0 = static_cast<int>(sxd), y0 = static_cast<int>(syd);
+                const int x1 = std::min(x0 + 1, dw - 1), y1 = std::min(y0 + 1, dh - 1);
+                const float fx = sxd - static_cast<float>(x0), fy = syd - static_cast<float>(y0);
+                const size_t r0 = static_cast<size_t>(y0) * dw, r1 = static_cast<size_t>(y1) * dw;
+                const float l0 = (1.0f - fy) * ((1.0f - fx) * srgb_to_lin[tx0[r0 + x0]] + fx * srgb_to_lin[tx0[r0 + x1]]) +
+                                         fy  * ((1.0f - fx) * srgb_to_lin[tx0[r1 + x0]] + fx * srgb_to_lin[tx0[r1 + x1]]);
+                const float l1 = (1.0f - fy) * ((1.0f - fx) * srgb_to_lin[tx1[r0 + x0]] + fx * srgb_to_lin[tx1[r0 + x1]]) +
+                                         fy  * ((1.0f - fx) * srgb_to_lin[tx1[r1 + x0]] + fx * srgb_to_lin[tx1[r1 + x1]]);
+                acc += 0.989f * l0 + 0.011f * l1; // blendAlpha = 0.011
+              }
+            }
+            // Pedestal DN 81..246 (linear ~ 0.080 .. 0.925)
+            const float lin = std::clamp(0.080f + 0.845f * (0.25f * acc), 0.0f, 1.0f);
+            out_v = lin_to_srgb[static_cast<int>(std::lround(lin * 4096.0f))];
+          }
+          cam[idx * 4u + 0u] = out_v;
+          cam[idx * 4u + 1u] = out_v;
+          cam[idx * 4u + 2u] = out_v;
+          cam[idx * 4u + 3u] = 255u;
+        }
+      }
+
+      airgap_frame_stats_t st{};
+      const airgap_status_t rc = rx_auto.ingest_frame(AIRGAP_PIXFMT_RGBA8, cam.data(), cam_w, cam_h, cam_w * 4u, &st);
+      CHECK(rc == AIRGAP_NEED_MORE || rc == AIRGAP_COMPLETE);
+      if (check_scalar_parity) {
+        airgap_frame_stats_t st_sc{};
+        const airgap_status_t rc_sc = rx_scal.ingest_frame(AIRGAP_PIXFMT_RGBA8, cam.data(), cam_w, cam_h, cam_w * 4u, &st_sc);
+        CHECK(rc_sc == rc);
+        CHECK(st_sc.anchors_detected == st.anchors_detected);
+        CHECK(st_sc.units_decoded_this_frame == st.units_decoded_this_frame);
+      }
+
+      ++total_frames;
+      if (st.anchors_detected >= 70u) ++locked_frames;
+
+      airgap_receiver_diagnostics_t dg{};
+      CHECK(rx_auto.diagnostics(dg) == AIRGAP_OK);
+      if (dg.tiles_cropped >= 1u) saw_cropped_tile = true;
+      CHECK(dg.reproj_rms_px <= 0.60);
+      if (is_jump) {
+        CHECK(dg.fseq_delta == 202);
+        CHECK(dg.level_decoded_frame[2] >= 40u); // S0 must decode cleanly across fseqDelta=202!
+        CHECK(dg.level_decoded_frame[3] >= 80u); // S1 must decode cleanly across fseqDelta=202!
+        saw_jump_s0_s1 = true;
+      }
+      if (rc == AIRGAP_COMPLETE) {
+        CHECK(dg.level_rejected_total[0] <= 35u);
+        done = true;
+      }
+    }
+
+    CHECK(done);
+    CHECK(saw_jump_s0_s1);
+    CHECK(saw_cropped_tile);
+    const double lock_pct = 100.0 * static_cast<double>(locked_frames) / static_cast<double>(total_frames);
+    CHECK(lock_pct >= 95.0);
+
+    std::vector<uint8_t> rec(payload.size());
+    size_t out_n = 0u;
+    CHECK(rx_auto.copy_payload(rec, out_n) == AIRGAP_OK && out_n == payload.size());
+    CHECK(std::memcmp(rec.data(), payload.data(), out_n) == 0);
+    std::printf("  [PASS] Portrait 1080x1920 Tilt %.0f deg (pxT~32.5, DN 81..246, fseqDelta=202): %.1f%% Lock & S0+S1 Clean\n",
+                pitch_deg, lock_pct);
+  }
+}
+
 // Helper: draw synthetic 1:1:3:1:1 adversarial bullseyes into a hostile frame to stress homography/mesh/DSP math
 static void stamp_adversarial_bullseye(
     uint8_t *gray, uint32_t w, uint32_t h, int cx, int cy, int rad, bool inverted) noexcept {
@@ -911,6 +1093,7 @@ int main() {
   test_cross_isa_and_display_profiles();
   test_return_beacon_coldjoin_and_rollover();
   test_closeup_crop_and_live_iphone_lock();
+  test_tilted_portrait_1080x1920_and_fseq_jump();
   test_r6_100k_hostile_frames_and_1m_siphash_gate();
   std::printf("=== ALL AIRGAP_4.0 UNIT & 104,000-FRAME ADVERSARIAL FUZZ GATES PASSED 100%% ===\n");
   return 0;

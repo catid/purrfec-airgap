@@ -1,5 +1,5 @@
 /*
- * purrfec-airgap (AIRGAP_4.0 v4.0.0) — Zero-Dependency Offline Browser Any-Crop & Duplex App
+ * purrfec-airgap (AIRGAP_4.0 v4.0.1) — Zero-Dependency Offline Browser Any-Crop & Duplex App
  * Copyright (c) 2026 Christopher A. Taylor.  All rights reserved.
  * SPDX-License-Identifier: BSD-3-Clause
  */
@@ -81,6 +81,8 @@ let rxLastFrameMs = 0;
 let rxEmaFps = 0;
 let rxEmaGrabMs = 0;
 let rxEmaWasmMs = 0;
+let rxEmaLockedWasmMs = 0;
+let rxEmaUnlockedWasmMs = 0;
 let rxZeroLockStreak = 0;
 let rxUseFullAxis = false;
 let rxAxisIdx = 0;
@@ -219,6 +221,11 @@ function handleDecodedCameraFrame(st, diag, bstate, grabMs, wasmMs, camMeta, man
 
   rxEmaGrabMs = rxEmaGrabMs > 0 ? (0.80 * rxEmaGrabMs + 0.20 * grabMs) : grabMs;
   rxEmaWasmMs = rxEmaWasmMs > 0 ? (0.80 * rxEmaWasmMs + 0.20 * wasmMs) : wasmMs;
+  if (st.anchorsDetected >= 4) {
+    rxEmaLockedWasmMs = rxEmaLockedWasmMs > 0 ? (0.80 * rxEmaLockedWasmMs + 0.20 * wasmMs) : wasmMs;
+  } else {
+    rxEmaUnlockedWasmMs = rxEmaUnlockedWasmMs > 0 ? (0.80 * rxEmaUnlockedWasmMs + 0.20 * wasmMs) : wasmMs;
+  }
 
   const totalFrameMs = rxEmaGrabMs + rxEmaWasmMs;
   if (totalFrameMs > 28.0) {
@@ -244,14 +251,20 @@ function handleDecodedCameraFrame(st, diag, bstate, grabMs, wasmMs, camMeta, man
   updateNativeDisplayRoi(st, diag, vw, vh, sx, sy, sw, sh, cw, ch);
 
   if (!rxRoi?.active) {
-    if (st.anchorsDetected === 0) {
+    if (rxEmaWasmMs > 20.0 || (st.anchorsDetected === 0 && wasmMs > 22.0)) {
+      rxUseFullAxis = false;
+    } else if (st.anchorsDetected === 0) {
       rxZeroLockStreak += 1;
-      if (rxZeroLockStreak >= 18) rxUseFullAxis = true;
+      if (rxZeroLockStreak >= 18 && rxEmaWasmMs <= 14.0) {
+        rxUseFullAxis = true;
+      }
     } else {
       rxZeroLockStreak = 0;
-      if (!rxUseFullAxis && st.measuredPxPerTile > 0 && st.measuredPxPerTile < 17.0) {
+      const dynamicAxis = ADAPTIVE_AXES[rxAxisIdx] || ADAPTIVE_AXES[0];
+      const pxAtDynamic = st.measuredPxPerTile * (dynamicAxis / Math.max(1, Math.max(cw, ch)));
+      if (!rxUseFullAxis && st.measuredPxPerTile > 0 && st.measuredPxPerTile < 16.5 && rxEmaWasmMs <= 16.0) {
         rxUseFullAxis = true;
-      } else if (rxUseFullAxis && st.measuredPxPerTile >= 30.0) {
+      } else if (rxUseFullAxis && (pxAtDynamic >= 24.0 || rxEmaWasmMs > 20.0)) {
         rxUseFullAxis = false;
       }
     }
@@ -650,7 +663,7 @@ function updateReceiverHud(st, frameW, frameH, diagOverride = null, bstateOverri
     }
 
     lastDiagSnapshot = {
-      version: airgapMod ? airgapMod.versionString() : "4.0.0",
+      version: airgapMod ? airgapMod.versionString() : "4.0.1",
       ts: new Date().toISOString(),
       ua: navigator.userAgent,
       cam: {
@@ -661,6 +674,8 @@ function updateReceiverHud(st, frameW, frameH, diagOverride = null, bstateOverri
         fps: Number(rxEmaFps.toFixed(1)),
         grabMs: Number(rxEmaGrabMs.toFixed(2)),
         wasmMs: Number(rxEmaWasmMs.toFixed(2)),
+        lockedWasmMs: Number(rxEmaLockedWasmMs.toFixed(2)),
+        unlockedWasmMs: Number(rxEmaUnlockedWasmMs.toFixed(2)),
         msPerFrame: Number((rxEmaGrabMs + rxEmaWasmMs).toFixed(2)),
       },
       worker: {
@@ -774,8 +789,8 @@ function updateNativeDisplayRoi(st, diag, vw, vh, sx, sy, sw, sh, cw, ch) {
   }
   rxRoiUnlockStreak = 0;
 
-  if (!diag || diag.tilesCropped > 0 || st.anchorsDetected < 56) {
-    if (rxRoi?.active && diag && diag.tilesCropped > 0) {
+  if (!diag || diag.tilesCropped > 20 || st.anchorsDetected < 56) {
+    if (rxRoi?.active && diag && diag.tilesCropped > 40) {
       rxRoi = null;
     }
     return;
@@ -1151,6 +1166,10 @@ el("camStartBtn").addEventListener("click", async () => {
     el("rxDownloadBox").classList.add("hidden");
     rxLastFrameMs = 0;
     rxEmaFps = 0;
+    rxEmaGrabMs = 0;
+    rxEmaWasmMs = 0;
+    rxEmaLockedWasmMs = 0;
+    rxEmaUnlockedWasmMs = 0;
     rxRunning = true;
     requestAnimationFrame(rxCameraLoop);
   } catch (err) {
@@ -1194,6 +1213,8 @@ el("rxResetBtn").addEventListener("click", () => {
   rxFastStreak = 0;
   rxRoi = null;
   rxRoiUnlockStreak = 0;
+  rxEmaLockedWasmMs = 0;
+  rxEmaUnlockedWasmMs = 0;
   el("rxDownloadBox").classList.add("hidden");
   el("rxProgress").value = 0;
   refreshRxBeaconCanvas();
@@ -1263,7 +1284,13 @@ el("loopbackBtn").addEventListener("click", () => {
       ctx.putImageData(img, 0, 0);
       const t0 = performance.now();
       const st = receiver.ingestFrame(rgba, AIRGAP_DEFAULT_WIDTH, AIRGAP_DEFAULT_HEIGHT, AirgapPixelFormat.RGBA8);
-      rxEmaWasmMs = performance.now() - t0;
+      const dt = performance.now() - t0;
+      rxEmaWasmMs = dt;
+      if (st.anchorsDetected >= 4) {
+        rxEmaLockedWasmMs = rxEmaLockedWasmMs > 0 ? (0.80 * rxEmaLockedWasmMs + 0.20 * dt) : dt;
+      } else {
+        rxEmaUnlockedWasmMs = rxEmaUnlockedWasmMs > 0 ? (0.80 * rxEmaUnlockedWasmMs + 0.20 * dt) : dt;
+      }
       setCamHud(`${AIRGAP_DEFAULT_WIDTH}×${AIRGAP_DEFAULT_HEIGHT} · Loopback`);
       updateReceiverHud(st, AIRGAP_DEFAULT_WIDTH, AIRGAP_DEFAULT_HEIGHT);
       const bstate = receiver.feedback();

@@ -713,13 +713,15 @@ static bool refine_bullseye_fullres(
     float &cx, float &cy, float &io_rad_full,
     float &out_lblack, float &out_lwhite,
     bool low_contrast_blur, int extra_search_px = 0,
-    bool allow_7of8_rays = false) noexcept {
+    bool allow_7of8_rays = false,
+    bool *out_near_7of8 = nullptr) noexcept {
   const float rad_full = io_rad_full;
   if (!(rad_full >= 2.0f && rad_full <= 4096.0f) || !std::isfinite(cx) || !std::isfinite(cy)) return false;
   const int fw = static_cast<int>(full_w);
   const int fh = static_cast<int>(full_h);
   const bool small_scale = (rad_full <= 5.5f) && !low_contrast_blur;
-  const int r_win_def = std::clamp(static_cast<int>(std::ceil(rad_full * 0.42f)), 1, 24);
+  const int r_win_cap = (extra_search_px == 0 && !low_contrast_blur) ? 14 : 24;
+  const int r_win_def = std::clamp(static_cast<int>(std::ceil(rad_full * 0.42f)), 1, r_win_cap);
   const int r_win_raw = (extra_search_px > 0 && extra_search_px <= 2)
       ? extra_search_px
       : std::max(extra_search_px, r_win_def);
@@ -824,8 +826,8 @@ static bool refine_bullseye_fullres(
 
   float ray_mid_v[8], ray_out_v[8], ray_rmid[8];
   float sum_mid = 0.0f, sum_out = 0.0f, sum_rmid = 0.0f;
-  const float r_scan0 = std::max(1.05f, rad_full * 0.24f);
-  const float r_scan1 = std::max(2.35f, rad_full * 1.18f);
+  const float r_scan0 = std::max(0.95f, rad_full * 0.20f);
+  const float r_scan1 = std::max(2.45f, rad_full * 1.28f);
   const float rise_min = low_contrast_blur ? 0.014f : 0.045f;
 
   for (int k = 0; k < 8; ++k) {
@@ -885,27 +887,63 @@ static bool refine_bullseye_fullres(
     sum_rmid += best_r;
   }
 
-  const bool relaxed = (rad_full <= 4.5f) || low_contrast_blur || (extra_search_px > 0) || allow_7of8_rays;
+  float pair_r[4];
+  int k_maj = 0;
+  float max_pair = 0.0f, min_pair = 1e9f;
+  for (int k = 0; k < 4; ++k) {
+    const float r_a = ray_rmid[k], r_b = ray_rmid[k + 4];
+    if (std::max(r_a, r_b) > 1.48f * std::min(r_a, r_b) + 0.65f) return false;
+    pair_r[k] = 0.5f * (r_a + r_b);
+    if (pair_r[k] > max_pair) { max_pair = pair_r[k]; k_maj = k; }
+    if (pair_r[k] < min_pair) { min_pair = pair_r[k]; }
+  }
+  const int k_perp = (k_maj + 2) & 3;
+  const int k_d1   = (k_maj + 1) & 3;
+  const int k_d2   = (k_maj + 3) & 3;
+  const float diag_min = std::min(pair_r[k_d1], pair_r[k_d2]);
+  const float diag_max = std::max(pair_r[k_d1], pair_r[k_d2]);
+  const bool is_tilted_ellipse =
+      (!low_contrast_blur) &&
+      (max_pair >= 1.24f * std::max(0.8f, min_pair)) &&
+      (max_pair <= 2.85f * std::max(0.8f, min_pair)) &&
+      (pair_r[k_perp] <= diag_min + 0.25f) &&
+      (diag_max <= max_pair + 0.25f) &&
+      (diag_max <= 1.38f * std::max(0.8f, diag_min) + 0.35f) &&
+      (pair_r[k_perp] <= 0.85f * max_pair);
+
+  const bool relaxed = (rad_full <= 4.5f) || low_contrast_blur || (extra_search_px > 0) || allow_7of8_rays || is_tilted_ellipse;
   const float mean_mid = sum_mid * 0.125f;
   const float mean_out = sum_out * 0.125f;
   const float contrast = mean_mid - l_min;
-  if (contrast < (low_contrast_blur ? 0.014f : ((rad_full <= 4.5f) ? 0.038f : 0.058f)) ||
-      (mean_mid - mean_out) < (low_contrast_blur ? 0.11f : (relaxed ? 0.30f : 0.40f)) * contrast) {
+  if (contrast < (low_contrast_blur ? 0.014f : ((rad_full <= 4.5f) ? 0.038f : 0.052f)) ||
+      (mean_mid - mean_out) < (low_contrast_blur ? 0.11f : (relaxed ? 0.28f : 0.40f)) * contrast) {
     return false;
   }
 
-  int good_in = 0, good_out = 0;
-  for (int k = 0; k < 8; ++k) {
-    if (ray_mid_v[k] - l_min >= (relaxed ? 0.30f : 0.44f) * contrast) ++good_in;
-    if (ray_mid_v[k] - ray_out_v[k] >= (low_contrast_blur ? 0.08f : (relaxed ? 0.16f : 0.24f)) * contrast) ++good_out;
+  if (is_tilted_ellipse && !allow_7of8_rays && extra_search_px == 0 && rad_full > 4.5f) {
+    if ((ray_mid_v[k_maj] - l_min < 0.42f * contrast) ||
+        (ray_mid_v[k_maj + 4] - l_min < 0.42f * contrast) ||
+        (ray_mid_v[k_maj] - ray_out_v[k_maj] < 0.20f * contrast) ||
+        (ray_mid_v[k_maj + 4] - ray_out_v[k_maj + 4] < 0.20f * contrast)) {
+      return false;
+    }
   }
-  const int req_in  = relaxed ? 7 : 8;
-  const int req_out = low_contrast_blur ? 4 : (relaxed ? 7 : 8);
-  if (good_in < req_in || good_out < req_out) return false;
 
-  for (int k = 0; k < 4; ++k) {
-    const float r_a = ray_rmid[k], r_b = ray_rmid[k + 4];
-    if (std::max(r_a, r_b) > 1.44f * std::min(r_a, r_b) + 0.65f) return false;
+  int good_in = 0, good_out = 0;
+  const float in_thr_mul  = is_tilted_ellipse ? 0.26f : (relaxed ? 0.30f : 0.44f);
+  const float out_thr_mul = low_contrast_blur ? 0.08f : (is_tilted_ellipse ? 0.14f : (relaxed ? 0.16f : 0.24f));
+  for (int k = 0; k < 8; ++k) {
+    if (ray_mid_v[k] - l_min >= in_thr_mul * contrast) ++good_in;
+    if (ray_mid_v[k] - ray_out_v[k] >= out_thr_mul * contrast) ++good_out;
+  }
+  const int req_in  = is_tilted_ellipse ? 6 : (relaxed ? 7 : 8);
+  const int req_out = low_contrast_blur ? 4 : (is_tilted_ellipse ? 6 : (relaxed ? 7 : 8));
+  if (good_in < req_in || good_out < req_out) {
+    if (out_near_7of8 != nullptr && !allow_7of8_rays && !low_contrast_blur &&
+        good_in >= 6 && good_out >= 6) {
+      *out_near_7of8 = true;
+    }
+    return false;
   }
 
   const float meas_rad = 2.02f * (sum_rmid * 0.125f);
@@ -927,19 +965,132 @@ static void detect_bullseyes_on_plane(
     bool blob_fallback,
     uint32_t *integ_ring32,
     ContinuousV3Phase1Scratch &p1, uint32_t &io_num_cands,
-    bool allow_7of8_rays = false) noexcept {
+    bool allow_7of8_rays = false,
+    bool fine_si0_only = false,
+    uint32_t *io_saved_7of8 = nullptr) noexcept {
   if (pw < 24u || ph < 24u) return;
-  const uint32_t stride = pw + 1u;
 
+  auto peak_gt = [](const RawPeak &a, const RawPeak &b) noexcept -> bool {
+    if (a.d_in != b.d_in) return a.d_in > b.d_in;
+    if (a.by != b.by) return a.by < b.by;
+    return a.bx < b.bx;
+  };
+
+  // Fast integral-free path for full-res micro-bullseye si=0 (r1=0, r2=1, r3=3):
+  // Exact same m_core, m_mid (8 neighbors >> 3), and m_out (7x7 - 3x3), zero 2MP integral build!
+  if (fine_si0_only && !blob_fallback) {
+    if (pw <= 10u || ph <= 10u) return;
+    constexpr float inv_a1  = 1.0f / 4096.0f;
+    constexpr float inv_mid = 1.0f / (4096.0f * 8.0f);
+    constexpr float inv_out = 1.0f / (4096.0f * 40.0f);
+    uint32_t num_raw = 0u;
+    for (int y = 5; y < static_cast<int>(ph) - 5; y += 2) {
+      const uint16_t *__restrict__ row0 = plane + static_cast<size_t>(y) * pw;
+      const uint16_t *__restrict__ row1 = row0 + pw;
+      for (int x = 5; x < static_cast<int>(pw) - 5; x += 2) {
+        const uint16_t c00 = row0[x];
+        if (c00 > 2662u) continue;
+        int bx = x, by = y;
+        uint16_t bv = c00;
+        const uint16_t c10 = row0[x + 1];
+        const uint16_t c01 = row1[x];
+        const uint16_t c11 = row1[x + 1];
+        if (c10 < bv) { bv = c10; bx = x + 1; }
+        if (c01 < bv) { bv = c01; bx = x;     by = y + 1; }
+        if (c11 < bv) { bv = c11; bx = x + 1; by = y + 1; }
+        if (bx < 4 || by < 4 || bx >= static_cast<int>(pw) - 4 || by >= static_cast<int>(ph) - 4) continue;
+        const uint16_t *__restrict__ brow = plane + static_cast<size_t>(by) * pw;
+        const ptrdiff_t spw = static_cast<ptrdiff_t>(pw);
+        const uint32_t n_w = brow[bx - 1], n_e = brow[bx + 1];
+        const uint32_t n_n = brow[bx - spw], n_s = brow[bx + spw];
+        if (bv > n_w || bv > n_e || bv > n_n || bv > n_s) continue;
+
+        // At r2=1 px, at least one opposite pair must be bright (+120) and the other pair >= bv + 40:
+        const uint32_t min_we = std::min(n_w, n_e);
+        const uint32_t min_ns = std::min(n_n, n_s);
+        if (std::max(min_we, min_ns) < static_cast<uint32_t>(bv) + 120u ||
+            std::min(min_we, min_ns) < static_cast<uint32_t>(bv) + 36u) {
+          continue;
+        }
+
+        const uint32_t ring8 =
+            n_w + n_e + n_n + n_s +
+            brow[bx - spw - 1] + brow[bx - spw + 1] +
+            brow[bx + spw - 1] + brow[bx + spw + 1];
+        if (ring8 < 8u * static_cast<uint32_t>(bv) + 721u) continue;
+
+        // Outer black ring at r3=3: require >=3 of 4 outer cardinal pixels to drop below mid_avg - 56:
+        const uint32_t mid_avg = ring8 >> 3u;
+        const uint32_t o_thr = (mid_avg > 56u) ? (mid_avg - 56u) : 0u;
+        const int o_dark =
+            (brow[bx - 3] <= o_thr ? 1 : 0) +
+            (brow[bx + 3] <= o_thr ? 1 : 0) +
+            (brow[bx - 3 * spw] <= o_thr ? 1 : 0) +
+            (brow[bx + 3 * spw] <= o_thr ? 1 : 0);
+        if (o_dark < 3) continue;
+
+        uint32_t s3_q12 = 0u;
+        for (int dy = -3; dy <= 3; ++dy) {
+          const uint16_t *__restrict__ r7 = brow + dy * spw + (bx - 3);
+          s3_q12 += static_cast<uint32_t>(r7[0]) + r7[1] + r7[2] + r7[3] + r7[4] + r7[5] + r7[6];
+        }
+        const uint32_t s2_q12 = ring8 + static_cast<uint32_t>(bv);
+        const float m_core = static_cast<float>(bv) * inv_a1;
+        const float m_mid  = static_cast<float>(ring8) * inv_mid;
+        const float m_out  = static_cast<float>(s3_q12 - s2_q12) * inv_out;
+        if (m_mid - m_out < 0.016f) continue;
+        if (num_raw < 1024u) {
+          p1.raw_peaks[num_raw++] = RawPeak{
+              static_cast<uint16_t>(bx), static_cast<uint16_t>(by), 3u, 0u, m_mid - m_core};
+        }
+      }
+    }
+    if (num_raw > 120u) {
+      std::nth_element(p1.raw_peaks, p1.raw_peaks + 120u, p1.raw_peaks + num_raw, peak_gt);
+      num_raw = 120u;
+    }
+    std::sort(p1.raw_peaks, p1.raw_peaks + num_raw, peak_gt);
+    for (uint32_t pi = 0u; pi < num_raw; ++pi) {
+      const RawPeak &pk = p1.raw_peaks[pi];
+      float full_cx = (static_cast<float>(pk.bx) + 0.5f) * scale_to_full;
+      float full_cy = (static_cast<float>(pk.by) + 0.5f) * scale_to_full;
+      float full_rad = 3.0f * scale_to_full;
+      float lb = 0.0f, lw = 0.0f;
+      if (refine_bullseye_fullres(
+              full_lin_q12, full_w, full_h, full_cx, full_cy, full_rad, lb, lw, false, 0, allow_7of8_rays)) {
+        if (io_num_cands < 512u) {
+          const float ctr = std::max(0.01f, lw - lb);
+          const float rank_sc = ctr * ctr * std::sqrt(std::min(full_rad, 24.0f));
+          p1.cands[io_num_cands++] = BullCand{full_cx, full_cy, full_rad, rank_sc, lb, lw};
+        }
+      }
+    }
+    return;
+  }
+
+  const uint32_t stride = pw + 1u;
   static constexpr int kR1[6] = {0, 0, 1, 1, 2, 3};
   static constexpr int kR2[6] = {1, 2, 2, 3, 5, 7};
   static constexpr int kR3[6] = {3, 3, 3, 5, 8, 10};
+  // Keep r1=0 (1x1 micro-core: si=0,1) strictly separate from r1=1 (3x3 core: si=2) so 1-px data/noise dips never crowd out 3x3 bullseye cores!
+  static constexpr int kBktIdx[6] = {0, 0, 1, 2, 3, 4};
 
+  struct ScaleCfg {
+    int r1, r2, r3, bkt;
+    float inv_a1, inv_mid, inv_out, min_din, min_dout;
+  };
+  ScaleCfg scfgs[6];
+  int n_sc = 0;
+  int max_r3 = 0;
   for (int si = 0; si < 6; ++si) {
     if (si == 0 && scale_to_full > 2.5f) continue;
     if (scale_to_full < 1.5f && si >= 3) continue;
+    if (scale_to_full >= 1.8f && scale_to_full <= 2.2f &&
+        si >= ((static_cast<uint64_t>(full_w) * static_cast<uint64_t>(full_h) > 1150000ULL) ? 4 : 5)) continue;
     if (scale_to_full > 6.0f && si >= 5) continue;
-    if (blob_fallback && static_cast<float>(kR3[si]) * scale_to_full > 7.5f) continue;
+    if (blob_fallback && static_cast<float>(kR3[si]) * scale_to_full > 12.5f) continue;
+    if (blob_fallback && scale_to_full >= 1.8f && scale_to_full <= 2.2f && full_w * full_h > 960000u && si >= 3) continue;
+
     const int r1 = kR1[si], r2 = kR2[si], r3 = kR3[si];
     const int margin = r3 + 2;
     if (static_cast<int>(pw) <= 2 * margin || static_cast<int>(ph) <= 2 * margin) continue;
@@ -947,105 +1098,180 @@ static void detect_bullseyes_on_plane(
     const float a1 = static_cast<float>((2 * r1 + 1) * (2 * r1 + 1));
     const float a2 = static_cast<float>((2 * r2 + 1) * (2 * r2 + 1));
     const float a3 = static_cast<float>((2 * r3 + 1) * (2 * r3 + 1));
-    const float inv_a1  = 1.0f / (4096.0f * a1);
-    const float inv_mid = 1.0f / (4096.0f * (a2 - a1));
-    const float inv_out = 1.0f / (4096.0f * (a3 - a2));
+    scfgs[n_sc++] = ScaleCfg{
+        r1, r2, r3, kBktIdx[si],
+        1.0f / (4096.0f * a1),
+        1.0f / (4096.0f * (a2 - a1)),
+        1.0f / (4096.0f * (a3 - a2)),
+        blob_fallback ? 0.011f : ((si == 0) ? 0.022f : 0.036f),
+        blob_fallback ? 0.0055f : ((si == 0) ? 0.016f : 0.024f)};
+    if (r3 > max_r3) max_r3 = r3;
+  }
+  if (n_sc == 0) return;
 
-    const float min_din  = blob_fallback ? 0.009f : ((si == 0) ? 0.022f : 0.036f);
-    const float min_dout = blob_fallback ? 0.002f : ((si == 0) ? 0.016f : 0.024f);
+  std::memset(integ_ring32, 0, stride * sizeof(uint32_t));
+  uint32_t next_iy = 1u;
 
-    std::memset(integ_ring32, 0, stride * sizeof(uint32_t));
-    uint32_t next_iy = 1u;
-
-    auto advance_integral_to = [&](uint32_t target_iy) noexcept {
-      while (next_iy <= target_iy && next_iy <= ph) {
-        const uint16_t *srow = plane + static_cast<size_t>(next_iy - 1u) * pw;
-        const uint32_t *prow = integ_ring32 + static_cast<size_t>((next_iy - 1u) & 31u) * stride;
-        uint32_t *drow = integ_ring32 + static_cast<size_t>(next_iy & 31u) * stride;
-        uint32_t row_acc = 0u;
-        drow[0] = 0u;
-        for (uint32_t x = 0u; x < pw; ++x) {
-          row_acc += static_cast<uint32_t>(srow[x]);
-          drow[x + 1u] = prow[x + 1u] + row_acc;
-        }
-        ++next_iy;
+  auto advance_integral_to = [&](uint32_t target_iy) noexcept {
+    while (next_iy <= target_iy && next_iy <= ph) {
+      const uint16_t *__restrict__ srow = plane + static_cast<size_t>(next_iy - 1u) * pw;
+      const uint32_t *__restrict__ prow = integ_ring32 + static_cast<size_t>((next_iy - 1u) & 31u) * stride;
+      uint32_t *__restrict__ drow = integ_ring32 + static_cast<size_t>(next_iy & 31u) * stride;
+      uint32_t row_acc = 0u;
+      drow[0] = 0u;
+      for (uint32_t x = 0u; x < pw; ++x) {
+        row_acc += static_cast<uint32_t>(srow[x]);
+        drow[x + 1u] = prow[x + 1u] + row_acc;
       }
-    };
+      ++next_iy;
+    }
+  };
 
-    auto box_sum_q12 = [&](int x0, int y0, int x1, int y1) noexcept -> uint32_t {
-      const uint32_t *ry0 = integ_ring32 + static_cast<size_t>(static_cast<uint32_t>(y0) & 31u) * stride;
-      const uint32_t *ry1 = integ_ring32 + static_cast<size_t>(static_cast<uint32_t>(y1) & 31u) * stride;
-      return ry1[x1] - ry0[x1] - ry1[x0] + ry0[x0];
-    };
+  auto box_sum_q12 = [&](int x0, int y0, int x1, int y1) noexcept -> uint32_t {
+    const uint32_t *ry0 = integ_ring32 + static_cast<size_t>(static_cast<uint32_t>(y0) & 31u) * stride;
+    const uint32_t *ry1 = integ_ring32 + static_cast<size_t>(static_cast<uint32_t>(y1) & 31u) * stride;
+    return ry1[x1] - ry0[x1] - ry1[x0] + ry0[x0];
+  };
 
-    uint32_t num_raw = 0u;
-    for (int y = margin; y < static_cast<int>(ph) - margin; y += 2) {
-      advance_integral_to(static_cast<uint32_t>(y + r3 + 2));
+  const bool hi_mp = (static_cast<uint64_t>(full_w) * static_cast<uint64_t>(full_h) > 1150000ULL);
+  const uint32_t per_bkt_keep  = blob_fallback ? (hi_mp ? 32u : 48u) : 128u;
+  const uint32_t empty_bkt_cap = blob_fallback ? (hi_mp ? 12u : 18u) : (hi_mp ? ((scale_to_full <= 2.2f) ? 8u : 12u) : 28u);
 
-      for (int x = margin; x < static_cast<int>(pw) - margin; x += 2) {
-        const uint16_t c00 = plane[static_cast<size_t>(y) * pw + x];
-        if (c00 > 2662u) continue;
+  constexpr uint32_t kBucketCap = 512u; // 5 * 512 = 2560 (streaming top-K ratchet: zero spatial truncation!)
+  uint32_t num_raw_b[5] = {};
+  float bkt_floor[5] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+  for (int k = 0; k < n_sc; ++k) {
+    const int b = scfgs[k].bkt;
+    if (bkt_floor[b] == 0.0f || scfgs[k].min_din < bkt_floor[b]) bkt_floor[b] = scfgs[k].min_din;
+  }
 
-        int bx = x, by = y;
-        uint16_t bv = c00;
-        const uint16_t c10 = plane[static_cast<size_t>(y) * pw + x + 1];
-        const uint16_t c01 = plane[static_cast<size_t>(y + 1) * pw + x];
-        const uint16_t c11 = plane[static_cast<size_t>(y + 1) * pw + x + 1];
-        if (c10 < bv) { bv = c10; bx = x + 1; }
-        if (c01 < bv) { bv = c01; bx = x;     by = y + 1; }
-        if (c11 < bv) { bv = c11; bx = x + 1; by = y + 1; }
-        if (bv > plane[static_cast<size_t>(by) * pw + bx - 1] ||
-            bv > plane[static_cast<size_t>(by) * pw + bx + 1] ||
-            bv > plane[static_cast<size_t>(by - 1) * pw + bx] ||
-            bv > plane[static_cast<size_t>(by + 1) * pw + bx]) {
-          continue;
+  auto push_bucket_peak = [&](uint32_t b, uint16_t bx_u, uint16_t by_u, uint16_t r3_u, float din) noexcept {
+    RawPeak *bkt = p1.raw_peaks + b * kBucketCap;
+    bkt[num_raw_b[b]++] = RawPeak{bx_u, by_u, r3_u, 0u, din};
+    if (num_raw_b[b] == kBucketCap) {
+      std::nth_element(bkt, bkt + per_bkt_keep, bkt + kBucketCap, peak_gt);
+      bkt_floor[b] = bkt[per_bkt_keep - 1u].d_in;
+      num_raw_b[b] = per_bkt_keep;
+    }
+  };
+
+  const int min_m = scfgs[0].r3 + 2;
+  const ptrdiff_t spw = static_cast<ptrdiff_t>(pw);
+
+  for (int y = min_m; y < static_cast<int>(ph) - min_m; y += 2) {
+    const uint32_t need_iy = static_cast<uint32_t>(std::min<int>(static_cast<int>(ph), y + max_r3 + 2));
+    advance_integral_to(need_iy);
+
+    const uint16_t *__restrict__ row0 = plane + static_cast<size_t>(y) * pw;
+    const uint16_t *__restrict__ row1 = row0 + pw;
+    for (int x = min_m; x < static_cast<int>(pw) - min_m; x += 2) {
+      const uint32_t c00 = row0[x];
+      const uint32_t c10 = row0[x + 1];
+      const uint32_t c01 = row1[x];
+      const uint32_t c11 = row1[x + 1];
+      const bool r0_pick1 = (c10 < c00);
+      const uint32_t v0   = r0_pick1 ? c10 : c00;
+      const int      x0_m = x + static_cast<int>(r0_pick1);
+      const bool r1_pick1 = (c11 < c01);
+      const uint32_t v1   = r1_pick1 ? c11 : c01;
+      const int      x1_m = x + static_cast<int>(r1_pick1);
+      const bool pick_r1  = (v1 < v0);
+      const uint32_t bv   = pick_r1 ? v1 : v0;
+      if (bv > 2662u) continue;
+      const int bx = pick_r1 ? x1_m : x0_m;
+      const int by = y + static_cast<int>(pick_r1);
+      const uint16_t *__restrict__ brow = plane + static_cast<size_t>(by) * pw;
+      const int non_min =
+          static_cast<int>(bv > brow[bx - 1]) |
+          static_cast<int>(bv > brow[bx + 1]) |
+          static_cast<int>(bv > brow[bx - spw]) |
+          static_cast<int>(bv > brow[bx + spw]);
+      if (non_min != 0) continue;
+
+      uint32_t bcache[11];
+      uint32_t bmask = 1u;
+      bcache[0] = bv;
+      auto get_box = [&](int r) noexcept -> uint32_t {
+        const uint32_t bit = 1u << static_cast<uint32_t>(r);
+        if ((bmask & bit) == 0u) {
+          bcache[r] = box_sum_q12(bx - r, by - r, bx + r + 1, by + r + 1);
+          bmask |= bit;
         }
+        return bcache[r];
+      };
 
-        const uint32_t s1_q12 = box_sum_q12(bx - r1, by - r1, bx + r1 + 1, by + r1 + 1);
-        const uint32_t s2_q12 = box_sum_q12(bx - r2, by - r2, bx + r2 + 1, by + r2 + 1);
-        const float m_core = static_cast<float>(s1_q12) * inv_a1;
-        const float m_mid  = static_cast<float>(s2_q12 - s1_q12) * inv_mid;
+      float best_b0_din = -1.0f;
+      for (int k = 0; k < n_sc; ++k) {
+        const ScaleCfg &sc = scfgs[k];
+        const int m = sc.r3 + 1;
+        if (bx < m || by < m || bx >= static_cast<int>(pw) - m || by >= static_cast<int>(ph) - m) continue;
+
+        const float thr_din = std::max(sc.min_din, bkt_floor[sc.bkt]);
+        if (sc.bkt == 0 && thr_din <= best_b0_din) {
+          // Require strictly beating best_b0_din
+        }
+        const uint32_t s1_q12 = get_box(sc.r1);
+        const float m_core = static_cast<float>(s1_q12) * sc.inv_a1;
+        if (1.0f - m_core < thr_din) continue;
+        const uint32_t s2_q12 = get_box(sc.r2);
+        const float m_mid  = static_cast<float>(s2_q12 - s1_q12) * sc.inv_mid;
         const float d_in   = m_mid - m_core;
-        if (d_in < min_din) continue;
+        if (d_in < thr_din) continue;
+        if (sc.bkt == 0 && d_in <= best_b0_din) continue;
 
-        const uint32_t s3_q12 = box_sum_q12(bx - r3, by - r3, bx + r3 + 1, by + r3 + 1);
-        const float m_out = static_cast<float>(s3_q12 - s2_q12) * inv_out;
-        const float d_out = m_mid - m_out;
-        if (d_out < min_dout) continue;
+        const uint32_t s3_q12 = get_box(sc.r3);
+        const float m_out = static_cast<float>(s3_q12 - s2_q12) * sc.inv_out;
+        if (m_mid - m_out < sc.min_dout) continue;
 
-        if (num_raw < 4096u) {
-          p1.raw_peaks[num_raw++] = RawPeak{
-              static_cast<uint16_t>(bx), static_cast<uint16_t>(by),
-              static_cast<uint16_t>(r3), 0u, d_in};
+        if (sc.bkt == 0) {
+          best_b0_din = d_in;
+        } else {
+          push_bucket_peak(static_cast<uint32_t>(sc.bkt),
+                           static_cast<uint16_t>(bx), static_cast<uint16_t>(by),
+                           static_cast<uint16_t>(sc.r3), d_in);
         }
       }
+      if (best_b0_din > 0.0f) {
+        push_bucket_peak(0u, static_cast<uint16_t>(bx), static_cast<uint16_t>(by), 3u, best_b0_din);
+      }
     }
+  }
 
-    auto peak_gt = [](const RawPeak &a, const RawPeak &b) noexcept -> bool {
-      if (a.d_in != b.d_in) return a.d_in > b.d_in;
-      if (a.by != b.by) return a.by < b.by;
-      return a.bx < b.bx;
-    };
+  const uint16_t sc_tag = static_cast<uint16_t>(fast_round_i32(scale_to_full));
 
-    if (num_raw > 160u) {
-      std::nth_element(p1.raw_peaks, p1.raw_peaks + 160u, p1.raw_peaks + num_raw, peak_gt);
-      num_raw = 160u;
+  for (uint32_t b = 0u; b < 5u; ++b) {
+    RawPeak *bkt = p1.raw_peaks + b * kBucketCap;
+    uint32_t nr = num_raw_b[b];
+    if (nr == 0u) continue;
+    if (nr > per_bkt_keep) {
+      std::nth_element(bkt, bkt + per_bkt_keep, bkt + nr, peak_gt);
+      nr = per_bkt_keep;
     }
-    std::sort(p1.raw_peaks, p1.raw_peaks + num_raw, peak_gt);
+    std::sort(bkt, bkt + nr, peak_gt);
 
-    for (uint32_t pi = 0u; pi < num_raw; ++pi) {
-      const RawPeak &pk = p1.raw_peaks[pi];
+    uint32_t bkt_acc = 0u;
+    for (uint32_t pi = 0u; pi < nr; ++pi) {
+      if (pi == empty_bkt_cap && bkt_acc == 0u) break;
+      const RawPeak &pk = bkt[pi];
       float full_cx = (static_cast<float>(pk.bx) + 0.5f) * scale_to_full;
       float full_cy = (static_cast<float>(pk.by) + 0.5f) * scale_to_full;
       float full_rad = static_cast<float>(pk.r3) * scale_to_full;
       float lb = 0.0f, lw = 0.0f;
+      bool near_7of8 = false;
       if (refine_bullseye_fullres(
-              full_lin_q12, full_w, full_h, full_cx, full_cy, full_rad, lb, lw, blob_fallback, 0, allow_7of8_rays)) {
+              full_lin_q12, full_w, full_h, full_cx, full_cy, full_rad, lb, lw,
+              blob_fallback, 0, allow_7of8_rays,
+              (io_saved_7of8 != nullptr && !allow_7of8_rays && !blob_fallback) ? &near_7of8 : nullptr)) {
+        ++bkt_acc;
         if (io_num_cands < 512u) {
           const float ctr = std::max(0.01f, lw - lb);
           const float rank_sc = ctr * ctr * std::sqrt(std::min(full_rad, 24.0f));
           p1.cands[io_num_cands++] = BullCand{full_cx, full_cy, full_rad, rank_sc, lb, lw};
         }
+      } else if (near_7of8 && *io_saved_7of8 < 64u) {
+        RawPeak sv = pk;
+        sv.pad = sc_tag;
+        p1.raw_peaks[3840u + (*io_saved_7of8)++] = sv;
       }
     }
   }
@@ -1208,7 +1434,7 @@ static bool try_lock_tracked_lattice(
 
     n_in = 0u;
     min_u = 99; max_u = -99; min_v = 99; max_v = -99;
-    const float in_tol = std::max(6.0f, rad_est * 0.65f);
+    const float in_tol = std::max(2.6f, rad_est * 0.65f);
     for (uint32_t i = 0u; i < n_fit; ++i) {
       const IndexedHub &ih = tr.idx_nodes[i];
       const float X = static_cast<float>(64 + 128 * ih.u);
@@ -1275,7 +1501,7 @@ static bool try_lock_tracked_lattice(
     const float rad_new = std::clamp(est_tile_mid * 0.25f, 2.2f, 56.0f);
     const float em_new  = rad_new * 0.90f + 3.0f;
     const int comp_win  = std::clamp(static_cast<int>(std::ceil(est_tile_mid * 0.34f)), 6, 30);
-    const float tol_new = std::max(7.0f, rad_new * 0.85f);
+    const float tol_new = std::max(2.7f, rad_new * 0.72f);
     uint32_t n_ext = n_in;
 
     for (uint32_t i = 0u; i < n_in; ++i) {
@@ -1324,7 +1550,7 @@ static bool try_lock_tracked_lattice(
       if (solve_homography_dlt(tr.fit_dx, tr.fit_dy, tr.fit_cx, tr.fit_cy, n_ext, H_ext)) {
         uint32_t n_in2 = 0u;
         int min_u2 = 99, max_u2 = -99, min_v2 = 99, max_v2 = -99;
-        const float in_tol2 = std::max(6.0f, rad_new * 0.68f);
+        const float in_tol2 = std::max(2.7f, rad_new * 0.68f);
         for (uint32_t i = 0u; i < n_ext; ++i) {
           const IndexedHub &ih = tr.idx_nodes[i];
           const float X = static_cast<float>(64 + 128 * ih.u);
@@ -1438,24 +1664,26 @@ static bool assemble_and_index_lattice(
     float dx, dy, d;
   };
 
-  const uint32_t max_seeds = std::min<uint32_t>(n, 28u);
+  uint8_t dead_seed[160] = {};
+  const uint32_t max_seeds = std::min<uint32_t>(n, low_contrast_blur ? 14u : 20u);
   for (uint32_t s = 0u; s < max_seeds; ++s) {
-    Nbr nbrs[12];
+    if (dead_seed[s]) continue;
+    Nbr nbrs[14];
     uint32_t nn = 0u;
     const float r_s = p1.cands[s].rad;
     for (uint32_t j = 0u; j < n; ++j) {
       if (j == s) continue;
       const float r_j = p1.cands[j].rad;
-      if (std::max(r_s, r_j) > 1.85f * std::min(r_s, r_j)) continue;
+      if (std::max(r_s, r_j) > 2.05f * std::min(r_s, r_j)) continue;
       const float dx = p1.cands[j].cx - p1.cands[s].cx;
       const float dy = p1.cands[j].cy - p1.cands[s].cy;
       const float d  = std::hypot(dx, dy);
-      if (d < 4.2f * r_s || d > 13.5f * r_s) continue;
-      if (nn < 12u) {
+      if (d < 2.8f * r_s || d > 15.0f * r_s) continue;
+      if (nn < 14u) {
         nbrs[nn++] = Nbr{j, dx, dy, d};
       } else {
         uint32_t worst = 0u;
-        for (uint32_t k = 1u; k < 12u; ++k) if (nbrs[k].d > nbrs[worst].d) worst = k;
+        for (uint32_t k = 1u; k < 14u; ++k) if (nbrs[k].d > nbrs[worst].d) worst = k;
         if (d < nbrs[worst].d) nbrs[worst] = Nbr{j, dx, dy, d};
       }
     }
@@ -1470,35 +1698,60 @@ static bool assemble_and_index_lattice(
     }
     if (nn < 2u) continue;
 
+    auto is_harmonic_2x = [&](uint32_t idx_n) noexcept -> bool {
+      const float hx = 0.5f * nbrs[idx_n].dx;
+      const float hy = 0.5f * nbrs[idx_n].dy;
+      const float tol2 = (0.24f * nbrs[idx_n].d) * (0.24f * nbrs[idx_n].d);
+      for (uint32_t m = 0u; m < idx_n; ++m) {
+        const float ex = nbrs[m].dx - hx;
+        const float ey = nbrs[m].dy - hy;
+        if (ex * ex + ey * ey <= tol2) return true;
+      }
+      return false;
+    };
+
     bool found_good_comp = false;
-    for (uint32_t a = 0u; a < std::min<uint32_t>(nn, 3u) && !found_good_comp; ++a) {
-      for (uint32_t b = 0u; b < std::min<uint32_t>(nn, 4u) && !found_good_comp; ++b) {
-        if (a == b) continue;
+    for (uint32_t a = 0u; a < std::min<uint32_t>(nn, 4u) && !found_good_comp; ++a) {
+      if (is_harmonic_2x(a)) continue;
+      for (uint32_t b = 0u; b < std::min<uint32_t>(nn, 8u) && !found_good_comp; ++b) {
+        if (a == b || is_harmonic_2x(b)) continue;
         const float cross = nbrs[a].dx * nbrs[b].dy - nbrs[a].dy * nbrs[b].dx;
         const float dot   = nbrs[a].dx * nbrs[b].dx + nbrs[a].dy * nbrs[b].dy;
         const float prod  = nbrs[a].d * nbrs[b].d;
-        if (cross <= 0.30f * prod) continue;
-        if (std::abs(dot) > 0.58f * prod) continue;
-        if (nbrs[b].d > 2.25f * nbrs[a].d) continue;
+        if (cross <= 0.28f * prod) continue;
+        if (std::abs(dot) > 0.65f * prod) continue;
+        if (nbrs[b].d > 2.85f * nbrs[a].d || nbrs[a].d > 2.85f * nbrs[b].d) continue;
+
+        bool sheared_diag = false;
+        for (uint32_t m = 0u; m < nn; ++m) {
+          if (m == a || m == b) continue;
+          const float sx1 = nbrs[b].dx - nbrs[a].dx - nbrs[m].dx;
+          const float sy1 = nbrs[b].dy - nbrs[a].dy - nbrs[m].dy;
+          if (nbrs[m].d < 0.90f * std::max(nbrs[a].d, nbrs[b].d) &&
+              (sx1 * sx1 + sy1 * sy1) < (0.22f * nbrs[m].d) * (0.22f * nbrs[m].d)) {
+            sheared_diag = true;
+            break;
+          }
+        }
+        if (sheared_diag) continue;
 
         std::memset(p1.bfs_used, 0, n);
         uint32_t q_len = 0u;
         p1.q_bfs[q_len++] = RelNode{s, 0, 0, nbrs[a].dx, nbrs[a].dy, nbrs[b].dx, nbrs[b].dy};
         p1.bfs_used[s] = 1;
 
+        // Local unit-step (|du|<=3, |dv|<=3) BFS: zero perspective row-skipping & zero inner-loop DLT overhead!
         for (uint32_t qi = 0u; qi < q_len; ++qi) {
           const RelNode cur = p1.q_bfs[qi];
           const float cx0 = p1.cands[cur.cid].cx;
           const float cy0 = p1.cands[cur.cid].cy;
-          static constexpr int kSteps[8][2] = {
-              {1, 0}, {-1, 0}, {0, 1}, {0, -1},
-              {2, 0}, {-2, 0}, {0, 2}, {0, -2}};
-          for (int st_i = 0; st_i < 8; ++st_i) {
-            const int sdu = kSteps[st_i][0];
-            const int sdv = kSteps[st_i][1];
+          static constexpr int kLocalSteps[4][2] = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
+          for (int st_i = 0; st_i < 4; ++st_i) {
+            const int sdu = kLocalSteps[st_i][0];
+            const int sdv = kLocalSteps[st_i][1];
             const int t_du = static_cast<int>(cur.du) + sdu;
             const int t_dv = static_cast<int>(cur.dv) + sdv;
-            if (std::abs(t_du) > 14 || std::abs(t_dv) > 14) continue;
+            if (std::abs(t_du) > 3 || std::abs(t_dv) > 3) continue;
             bool cell_taken = false;
             for (uint32_t k = 0u; k < q_len; ++k) {
               if (p1.q_bfs[k].du == t_du && p1.q_bfs[k].dv == t_dv) { cell_taken = true; break; }
@@ -1510,7 +1763,7 @@ static bool assemble_and_index_lattice(
             const float step_len = std::hypot(
                 static_cast<float>(sdu) * cur.e_ux + static_cast<float>(sdv) * cur.e_vx,
                 static_cast<float>(sdu) * cur.e_uy + static_cast<float>(sdv) * cur.e_vy);
-            const float tol2 = (0.31f * step_len) * (0.31f * step_len);
+            const float tol2 = (0.28f * step_len) * (0.28f * step_len);
 
             int best_j = -1;
             float best_d2 = tol2;
@@ -1521,21 +1774,63 @@ static bool assemble_and_index_lattice(
               const float d2 = dx * dx + dy * dy;
               if (d2 < best_d2) { best_d2 = d2; best_j = static_cast<int>(j); }
             }
-            if (best_j >= 0 && q_len < 256u) {
+            if (best_j >= 0 && q_len < 64u) {
               p1.bfs_used[best_j] = 1;
               float n_eux = cur.e_ux, n_euy = cur.e_uy;
               float n_evx = cur.e_vx, n_evy = cur.e_vy;
               if (sdv == 0) {
-                n_eux = 0.55f * cur.e_ux + 0.45f * ((p1.cands[best_j].cx - cx0) / static_cast<float>(sdu));
-                n_euy = 0.55f * cur.e_uy + 0.45f * ((p1.cands[best_j].cy - cy0) / static_cast<float>(sdu));
+                n_eux = 0.50f * cur.e_ux + 0.50f * ((p1.cands[best_j].cx - cx0) / static_cast<float>(sdu));
+                n_euy = 0.50f * cur.e_uy + 0.50f * ((p1.cands[best_j].cy - cy0) / static_cast<float>(sdu));
               } else {
-                n_evx = 0.55f * cur.e_vx + 0.45f * ((p1.cands[best_j].cx - cx0) / static_cast<float>(sdv));
-                n_evy = 0.55f * cur.e_vy + 0.45f * ((p1.cands[best_j].cy - cy0) / static_cast<float>(sdv));
+                n_evx = 0.50f * cur.e_vx + 0.50f * ((p1.cands[best_j].cx - cx0) / static_cast<float>(sdv));
+                n_evy = 0.50f * cur.e_vy + 0.50f * ((p1.cands[best_j].cy - cy0) / static_cast<float>(sdv));
               }
               p1.q_bfs[q_len++] = RelNode{
                   static_cast<uint32_t>(best_j),
                   static_cast<int16_t>(t_du), static_cast<int16_t>(t_dv),
                   n_eux, n_euy, n_evx, n_evy};
+            }
+          }
+        }
+
+        if (q_len < 6u) {
+          for (uint32_t qi = 0u; qi < q_len; ++qi) {
+            const RelNode cur = p1.q_bfs[qi];
+            const float cx0 = p1.cands[cur.cid].cx;
+            const float cy0 = p1.cands[cur.cid].cy;
+            static constexpr int kGapSteps[4][2] = {{2, 0}, {-2, 0}, {0, 2}, {0, -2}};
+            for (int st_i = 0; st_i < 4; ++st_i) {
+              const int sdu = kGapSteps[st_i][0], sdv = kGapSteps[st_i][1];
+              const int t_du = static_cast<int>(cur.du) + sdu;
+              const int t_dv = static_cast<int>(cur.dv) + sdv;
+              if (std::abs(t_du) > 4 || std::abs(t_dv) > 4) continue;
+              bool cell_taken = false;
+              for (uint32_t k = 0u; k < q_len; ++k) {
+                if (p1.q_bfs[k].du == t_du && p1.q_bfs[k].dv == t_dv) { cell_taken = true; break; }
+              }
+              if (cell_taken) continue;
+              const float pred_x = cx0 + static_cast<float>(sdu) * cur.e_ux + static_cast<float>(sdv) * cur.e_vx;
+              const float pred_y = cy0 + static_cast<float>(sdu) * cur.e_uy + static_cast<float>(sdv) * cur.e_vy;
+              const float step_len = std::hypot(
+                  static_cast<float>(sdu) * cur.e_ux + static_cast<float>(sdv) * cur.e_vx,
+                  static_cast<float>(sdu) * cur.e_uy + static_cast<float>(sdv) * cur.e_vy);
+              const float tol2 = (0.24f * step_len) * (0.24f * step_len);
+              int best_j = -1;
+              float best_d2 = tol2;
+              for (uint32_t j = 0u; j < n; ++j) {
+                if (p1.bfs_used[j]) continue;
+                const float dx = p1.cands[j].cx - pred_x;
+                const float dy = p1.cands[j].cy - pred_y;
+                const float d2 = dx * dx + dy * dy;
+                if (d2 < best_d2) { best_d2 = d2; best_j = static_cast<int>(j); }
+              }
+              if (best_j >= 0 && q_len < 64u) {
+                p1.bfs_used[best_j] = 1;
+                p1.q_bfs[q_len++] = RelNode{
+                    static_cast<uint32_t>(best_j),
+                    static_cast<int16_t>(t_du), static_cast<int16_t>(t_dv),
+                    cur.e_ux, cur.e_uy, cur.e_vx, cur.e_vy};
+              }
             }
           }
         }
@@ -1548,6 +1843,7 @@ static bool assemble_and_index_lattice(
         }
         if (max_u == min_u || max_v == min_v) continue;
 
+        bool comp_matched = false;
         for (int rot = 0; rot < 4; ++rot) {
           int r_min_u = 999, r_max_u = -999, r_min_v = 999, r_max_v = -999;
           for (uint32_t i = 0u; i < q_len; ++i) {
@@ -1618,12 +1914,22 @@ static bool assemble_and_index_lattice(
                 best_u0 = u0;
                 best_v0 = v0;
                 best_rot = rot;
+                comp_matched = true;
                 if (norm_corr > 0.78f && valid_nodes >= 8u) found_good_comp = true;
               }
             }
           }
         }
+        if (!comp_matched && q_len >= 12u) {
+          for (uint32_t i = 0u; i < q_len; ++i) {
+            if (std::abs(p1.q_bfs[i].du) <= 2 && std::abs(p1.q_bfs[i].dv) <= 2 && p1.q_bfs[i].cid < 160u) {
+              dead_seed[p1.q_bfs[i].cid] = 1u;
+            }
+          }
+          if (q_len >= 16u) break;
+        }
       }
+      if (dead_seed[s]) break;
     }
     if (best_coord_score > 2.4f && best_comp_len >= 10u) break;
   }
@@ -1666,7 +1972,7 @@ static bool assemble_and_index_lattice(
   project_disp_raw(H_out, 832.0f, 544.0f, h2x, h2y);
   const float fit_tile_px = 0.5f * (std::hypot(h1x - h0x, h1y - h0y) + std::hypot(h2x - h0x, h2y - h0y));
   uint32_t n_in = 0u;
-  const float in_tol = std::max(5.0f, std::min(24.0f, fit_tile_px * 0.22f));
+  const float in_tol = std::max(2.6f, std::min(24.0f, fit_tile_px * 0.18f));
   for (uint32_t i = 0u; i < n_fit; ++i) {
     const IndexedHub &ih = tr.idx_nodes[i];
     float px = 0.0f, py = 0.0f;
@@ -1744,8 +2050,8 @@ static bool assemble_and_index_lattice(
   {
     const float rad_est = std::clamp(out_est_tile * 0.25f, 2.2f, 56.0f);
     const float em      = rad_est * 0.90f + 3.0f;
-    const int search_r  = std::clamp(static_cast<int>(std::ceil(out_est_tile * 0.14f)), 2, 12);
-    const float add_tol = std::max(6.0f, rad_est * 0.65f);
+    const int search_r  = std::clamp(static_cast<int>(std::ceil(out_est_tile * 0.20f)), 2, 16);
+    const float add_tol = std::max(2.6f, rad_est * 0.72f);
     uint32_t n_ref = 0u;
     for (uint32_t hv = 0u; hv < kHubsY && n_ref < 128u; ++hv) {
       for (uint32_t hu = 0u; hu < kHubsX && n_ref < 128u; ++hu) {
@@ -1899,7 +2205,7 @@ static bool decode_hub_beacons_and_fseq(
   }
   if (valid_beacons < 3u) return false;
 
-  const bool lock_ep_win = has_last_fseq && epoch_confirmed;
+  const bool lock_ep_win = has_last_fseq && epoch_confirmed && (valid_beacons >= 16u);
   const uint32_t last_ep = (last_fseq >> 3u) & 511u;
 
   uint32_t best_ep = 0u;
@@ -1954,7 +2260,15 @@ static bool decode_hub_beacons_and_fseq(
     for (int d = -2; d <= 12; ++d) {
       eval_single_ep((last_ep + static_cast<uint32_t>(512 + d)) & 511u);
     }
-    ep_ok = check_ep_snr(snr_lin, 5.2f);
+    float dom_sq = 1e-6f;
+    for (uint32_t i = 0u; i < num_idx; ++i) {
+      if (tr.idx_nodes[i].glare_bad) continue;
+      const float pv = tr.hub_P8[i][dom_r];
+      dom_sq += pv * pv;
+    }
+    const float z_dom = best_coh / std::sqrt(dom_sq);
+    const float min_z_dom = std::min(4.35f, 0.72f * std::sqrt(static_cast<float>(valid_beacons)));
+    ep_ok = (z_dom >= min_z_dom) && check_ep_snr(snr_lin, 5.2f);
   }
   if (!ep_ok) {
     best_coh = -1e9f;
@@ -3055,7 +3369,23 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
   auto *ps_cand = reinterpret_cast<ContinuousV3Persistent *>(receiver->cont_persistent);
   const bool have_live_ps = receiver->continuous_initialized && (ps_cand->magic == kContV3PersistMagic);
   if (have_live_ps && (ps_cand->prev_cam_w != width || ps_cand->prev_cam_h != height)) {
-    ps_cand->tracked_valid = false;
+    const uint64_t lhs = static_cast<uint64_t>(width) * static_cast<uint64_t>(ps_cand->prev_cam_h);
+    const uint64_t rhs = static_cast<uint64_t>(height) * static_cast<uint64_t>(ps_cand->prev_cam_w);
+    const uint64_t tol = 3ULL * static_cast<uint64_t>(std::max({width, height, ps_cand->prev_cam_w, ps_cand->prev_cam_h}));
+    if (ps_cand->tracked_valid && ps_cand->prev_cam_w > 0u && ps_cand->prev_cam_h > 0u &&
+        ((lhs >= rhs) ? (lhs - rhs <= tol) : (rhs - lhs <= tol))) {
+      const double sx = static_cast<double>(width) / static_cast<double>(ps_cand->prev_cam_w);
+      const double sy = static_cast<double>(height) / static_cast<double>(ps_cand->prev_cam_h);
+      ps_cand->H[0] *= sx; ps_cand->H[1] *= sx; ps_cand->H[2] *= sx;
+      ps_cand->H[3] *= sy; ps_cand->H[4] *= sy; ps_cand->H[5] *= sy;
+      for (uint32_t hi = 0u; hi < kNumHubs; ++hi) {
+        ps_cand->hub_res_dx[hi] *= static_cast<float>(sx);
+        ps_cand->hub_res_dy[hi] *= static_cast<float>(sy);
+      }
+      ps_cand->est_px_per_tile *= static_cast<float>(0.5 * (sx + sy));
+    } else {
+      ps_cand->tracked_valid = false;
+    }
     ps_cand->prev_cam_w = width;
     ps_cand->prev_cam_h = height;
   }
@@ -3142,9 +3472,10 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
     if (w8 >= 8u && h8 >= 8u) receiver->kt->pyr_downsample_2x_q12(pyr4, w4, pyr8, w8, h8);
 
     uint32_t num_cands = 0u;
+    uint32_t n_saved_7of8 = 0u;
     detect_bullseyes_on_plane(pyr8, w8, h8, 8.0f, lin_q12, width, height, false, integ_ring32, p1, num_cands);
     const uint32_t n_pyr8 = num_cands;
-    detect_bullseyes_on_plane(pyr4, w4, h4, 4.0f, lin_q12, width, height, false, integ_ring32, p1, num_cands);
+    detect_bullseyes_on_plane(pyr4, w4, h4, 4.0f, lin_q12, width, height, false, integ_ring32, p1, num_cands, false, false, &n_saved_7of8);
     const uint32_t n_pyr4_only = num_cands - n_pyr8;
     const uint32_t n_saved4 = std::min<uint32_t>(n_pyr4_only, 192u);
     if (n_saved4 > 0u) std::memcpy(p1.saved_coarse, p1.cands + n_pyr8, n_saved4 * sizeof(BullCand));
@@ -3157,55 +3488,177 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
     }
 
     if (!lattice_ok) {
-      std::memcpy(p1.cands, p1.saved_coarse, n_saved4 * sizeof(BullCand));
-      num_cands = n_saved4;
-      detect_bullseyes_on_plane(pyr2, w2, h2, 2.0f, lin_q12, width, height, false, integ_ring32, p1, num_cands);
-      const uint32_t n_pyr2_only = num_cands - n_saved4;
-      const uint32_t n_saved2 = std::min<uint32_t>(n_pyr2_only, 192u);
-      if (n_saved2 > 0u) std::memcpy(p1.saved_coarse, p1.cands + n_saved4, n_saved2 * sizeof(BullCand));
+      const uint64_t px_area = static_cast<uint64_t>(width) * static_cast<uint64_t>(height);
+      const bool time_slice_cold = (px_area > 600000ULL);
+      const bool large_frame     = (px_area > 1150000ULL);
+      const uint32_t cold_slot   = (receiver->diag.frames_ingested > 0u)
+          ? ((receiver->diag.frames_ingested - 1u) % 3u)
+          : 0u;
 
-      dedup_candidates(p1, num_cands);
-      if (num_cands >= 4u) {
-        lattice_ok = assemble_and_index_lattice(
-            lin_q12, width, height, num_cands, p1, tr, H_loc, tr.hub_res_dx, tr.hub_res_dy,
-            est_tile_loc, num_idx, reproj_rms);
-      }
+      if (large_frame) {
+        // First try saved 7/8-ray near-misses from pyr4 (~0.10 ms, runs every frame before pyr2!).
+        if (n_saved_7of8 > 0u) {
+          std::memcpy(p1.cands, p1.saved_coarse, n_saved4 * sizeof(BullCand));
+          num_cands = n_saved4;
+          for (uint32_t si_p = 0u; si_p < n_saved_7of8; ++si_p) {
+            const RawPeak &pk = p1.raw_peaks[3840u + si_p];
+            const float sc_f = static_cast<float>(pk.pad);
+            float full_cx = (static_cast<float>(pk.bx) + 0.5f) * sc_f;
+            float full_cy = (static_cast<float>(pk.by) + 0.5f) * sc_f;
+            float full_rad = static_cast<float>(pk.r3) * sc_f;
+            float lb = 0.0f, lw = 0.0f;
+            if (refine_bullseye_fullres(lin_q12, width, height, full_cx, full_cy, full_rad, lb, lw, false, 0, true)) {
+              if (num_cands < 512u) {
+                const float ctr = std::max(0.01f, lw - lb);
+                p1.cands[num_cands++] = BullCand{full_cx, full_cy, full_rad, ctr * ctr * std::sqrt(std::min(full_rad, 24.0f)), lb, lw};
+              }
+            }
+          }
+          if (num_cands > n_saved4) {
+            dedup_candidates(p1, num_cands);
+            if (num_cands >= 4u) {
+              lattice_ok = assemble_and_index_lattice(
+                  lin_q12, width, height, num_cands, p1, tr, H_loc, tr.hub_res_dx, tr.hub_res_dy,
+                  est_tile_loc, num_idx, reproj_rms);
+            }
+          }
+        }
+        if (!lattice_ok) {
+          if (cold_slot == 0u) {
+            // Slot 0: pyr2 normal + saved 7/8-ray fallback (single pyr2 integral pass!)
+            std::memcpy(p1.cands, p1.saved_coarse, n_saved4 * sizeof(BullCand));
+            num_cands = n_saved4;
+            uint32_t n_saved2_7of8 = 0u;
+            detect_bullseyes_on_plane(
+                pyr2, w2, h2, 2.0f, lin_q12, width, height, false,
+                integ_ring32, p1, num_cands, false, false, &n_saved2_7of8);
+            dedup_candidates(p1, num_cands);
+            if (num_cands >= 4u) {
+              lattice_ok = assemble_and_index_lattice(
+                  lin_q12, width, height, num_cands, p1, tr, H_loc, tr.hub_res_dx, tr.hub_res_dy,
+                  est_tile_loc, num_idx, reproj_rms);
+            }
+            if (!lattice_ok && n_saved2_7of8 > 0u) {
+              const uint32_t base_c = std::min<uint32_t>(num_cands, 192u);
+              num_cands = base_c;
+              for (uint32_t si_p = 0u; si_p < n_saved2_7of8; ++si_p) {
+                const RawPeak &pk = p1.raw_peaks[3840u + si_p];
+                const float sc_f = static_cast<float>(pk.pad);
+                float full_cx = (static_cast<float>(pk.bx) + 0.5f) * sc_f;
+                float full_cy = (static_cast<float>(pk.by) + 0.5f) * sc_f;
+                float full_rad = static_cast<float>(pk.r3) * sc_f;
+                float lb = 0.0f, lw = 0.0f;
+                if (refine_bullseye_fullres(lin_q12, width, height, full_cx, full_cy, full_rad, lb, lw, false, 0, true)) {
+                  if (num_cands < 512u) {
+                    const float ctr = std::max(0.01f, lw - lb);
+                    p1.cands[num_cands++] = BullCand{full_cx, full_cy, full_rad, ctr * ctr * std::sqrt(std::min(full_rad, 24.0f)), lb, lw};
+                  }
+                }
+              }
+              if (num_cands > base_c) {
+                dedup_candidates(p1, num_cands);
+                if (num_cands >= 4u) {
+                  lattice_ok = assemble_and_index_lattice(
+                      lin_q12, width, height, num_cands, p1, tr, H_loc, tr.hub_res_dx, tr.hub_res_dy,
+                      est_tile_loc, num_idx, reproj_rms);
+                }
+              }
+            }
+          } else if (cold_slot == 1u) {
+            // Slot 1: blob_fallback on pyr4 (fast low-contrast/defocus coarse scan)
+            num_cands = 0u;
+            detect_bullseyes_on_plane(pyr4, w4, h4, 4.0f, lin_q12, width, height, true, integ_ring32, p1, num_cands);
+            dedup_candidates(p1, num_cands);
+            if (num_cands >= 6u) {
+              lattice_ok = assemble_and_index_lattice(
+                  lin_q12, width, height, num_cands, p1, tr, H_loc, tr.hub_res_dx, tr.hub_res_dy,
+                  est_tile_loc, num_idx, reproj_rms, /*low_contrast_blur=*/true);
+              if (lattice_ok) used_blob_now = true;
+            }
+          } else {
+            // Slot 2: blob_fallback on pyr2 (low-contrast/defocus fine scan)
+            num_cands = 0u;
+            detect_bullseyes_on_plane(pyr2, w2, h2, 2.0f, lin_q12, width, height, true, integ_ring32, p1, num_cands);
+            dedup_candidates(p1, num_cands);
+            if (num_cands >= 6u) {
+              lattice_ok = assemble_and_index_lattice(
+                  lin_q12, width, height, num_cands, p1, tr, H_loc, tr.hub_res_dx, tr.hub_res_dy,
+                  est_tile_loc, num_idx, reproj_rms, /*low_contrast_blur=*/true);
+              if (lattice_ok) used_blob_now = true;
+            }
+          }
+        }
+      } else {
+        std::memcpy(p1.cands, p1.saved_coarse, n_saved4 * sizeof(BullCand));
+        num_cands = n_saved4;
+        detect_bullseyes_on_plane(
+            pyr2, w2, h2, 2.0f, lin_q12, width, height, false,
+            integ_ring32, p1, num_cands, false, false, &n_saved_7of8);
+        const uint32_t n_pyr2_only = num_cands - n_saved4;
+        const uint32_t n_saved2 = std::min<uint32_t>(n_pyr2_only, 192u);
+        if (n_saved2 > 0u) std::memcpy(p1.saved_coarse, p1.cands + n_saved4, n_saved2 * sizeof(BullCand));
 
-      if (!lattice_ok) {
-        std::memcpy(p1.cands, p1.saved_coarse, n_saved2 * sizeof(BullCand));
-        num_cands = n_saved2;
-        detect_bullseyes_on_plane(lin_q12, width, height, 1.0f, lin_q12, width, height, false, integ_ring32, p1, num_cands);
         dedup_candidates(p1, num_cands);
         if (num_cands >= 4u) {
           lattice_ok = assemble_and_index_lattice(
               lin_q12, width, height, num_cands, p1, tr, H_loc, tr.hub_res_dx, tr.hub_res_dy,
               est_tile_loc, num_idx, reproj_rms);
         }
-      }
-    }
 
-    if (!lattice_ok) {
-      num_cands = 0u;
-      detect_bullseyes_on_plane(pyr4, w4, h4, 4.0f, lin_q12, width, height, false, integ_ring32, p1, num_cands, /*allow_7of8_rays=*/true);
-      detect_bullseyes_on_plane(pyr2, w2, h2, 2.0f, lin_q12, width, height, false, integ_ring32, p1, num_cands, /*allow_7of8_rays=*/true);
-      dedup_candidates(p1, num_cands);
-      if (num_cands >= 6u) {
-        lattice_ok = assemble_and_index_lattice(
-            lin_q12, width, height, num_cands, p1, tr, H_loc, tr.hub_res_dx, tr.hub_res_dy,
-            est_tile_loc, num_idx, reproj_rms);
-      }
-    }
+        if (!lattice_ok && (!time_slice_cold || cold_slot == 1u)) {
+          std::memcpy(p1.cands, p1.saved_coarse, n_saved2 * sizeof(BullCand));
+          num_cands = n_saved2;
+          detect_bullseyes_on_plane(
+              lin_q12, width, height, 1.0f, lin_q12, width, height, false,
+              integ_ring32, p1, num_cands);
+          dedup_candidates(p1, num_cands);
+          if (num_cands >= 4u) {
+            lattice_ok = assemble_and_index_lattice(
+                lin_q12, width, height, num_cands, p1, tr, H_loc, tr.hub_res_dx, tr.hub_res_dy,
+                est_tile_loc, num_idx, reproj_rms);
+          }
+        }
 
-    if (!lattice_ok) {
-      num_cands = 0u;
-      detect_bullseyes_on_plane(pyr2, w2, h2, 2.0f, lin_q12, width, height, true, integ_ring32, p1, num_cands);
-      detect_bullseyes_on_plane(lin_q12, width, height, 1.0f, lin_q12, width, height, true, integ_ring32, p1, num_cands);
-      dedup_candidates(p1, num_cands);
-      if (num_cands >= 6u) {
-        lattice_ok = assemble_and_index_lattice(
-            lin_q12, width, height, num_cands, p1, tr, H_loc, tr.hub_res_dx, tr.hub_res_dy,
-            est_tile_loc, num_idx, reproj_rms, /*low_contrast_blur=*/true);
-        if (lattice_ok) used_blob_now = true;
+        if (!lattice_ok && (!time_slice_cold || cold_slot == 0u) && n_saved_7of8 > 0u) {
+          const uint32_t base_c = std::min<uint32_t>(num_cands, 192u);
+          num_cands = base_c;
+          for (uint32_t si_p = 0u; si_p < n_saved_7of8; ++si_p) {
+            const RawPeak &pk = p1.raw_peaks[3840u + si_p];
+            const float sc_f = static_cast<float>(pk.pad);
+            float full_cx = (static_cast<float>(pk.bx) + 0.5f) * sc_f;
+            float full_cy = (static_cast<float>(pk.by) + 0.5f) * sc_f;
+            float full_rad = static_cast<float>(pk.r3) * sc_f;
+            float lb = 0.0f, lw = 0.0f;
+            if (refine_bullseye_fullres(
+                    lin_q12, width, height, full_cx, full_cy, full_rad, lb, lw, false, 0, true)) {
+              if (num_cands < 512u) {
+                const float ctr = std::max(0.01f, lw - lb);
+                p1.cands[num_cands++] = BullCand{full_cx, full_cy, full_rad, ctr * ctr * std::sqrt(std::min(full_rad, 24.0f)), lb, lw};
+              }
+            }
+          }
+          if (num_cands > base_c) {
+            dedup_candidates(p1, num_cands);
+            if (num_cands >= 6u) {
+              lattice_ok = assemble_and_index_lattice(
+                  lin_q12, width, height, num_cands, p1, tr, H_loc, tr.hub_res_dx, tr.hub_res_dy,
+                  est_tile_loc, num_idx, reproj_rms);
+            }
+          }
+        }
+
+        if (!lattice_ok && (!time_slice_cold || cold_slot == 2u)) {
+          num_cands = 0u;
+          detect_bullseyes_on_plane(pyr2, w2, h2, 2.0f, lin_q12, width, height, true, integ_ring32, p1, num_cands);
+          detect_bullseyes_on_plane(lin_q12, width, height, 1.0f, lin_q12, width, height, true, integ_ring32, p1, num_cands);
+          dedup_candidates(p1, num_cands);
+          if (num_cands >= 6u) {
+            lattice_ok = assemble_and_index_lattice(
+                lin_q12, width, height, num_cands, p1, tr, H_loc, tr.hub_res_dx, tr.hub_res_dy,
+                est_tile_loc, num_idx, reproj_rms, /*low_contrast_blur=*/true);
+            if (lattice_ok) used_blob_now = true;
+          }
+        }
       }
     }
 
@@ -3300,12 +3753,12 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
   } else {
     int dq = static_cast<int>((dom_fseq + 4096u - ps.last_fseq) & 4095u);
     if (dq >= 2048) dq -= 4096;
-    if (dq >= -8 && dq <= 96) {
+    if (dq >= -16 && dq <= 1500) {
       ps.last_fseq = dom_fseq;
       if (ps.has_ref_full_fseq) {
         const int ref_q = static_cast<int>(ps.ref_full_fseq & 4095u);
         const int dq_ref = ((static_cast<int>(dom_fseq & 4095u) - ref_q + 2048) & 4095) - 2048;
-        if (dq_ref >= -16 && dq_ref <= 256) {
+        if (dq_ref >= -32 && dq_ref <= 1500) {
           ps.ref_full_fseq = static_cast<uint32_t>(static_cast<int64_t>(ps.ref_full_fseq) + dq_ref);
         }
       }

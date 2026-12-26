@@ -1,5 +1,5 @@
 /*
- * purrfec-airgap (AIRGAP_4.0 v4.0.0) — Dedicated Zero-Copy Optical Fountain Decode Web Worker
+ * purrfec-airgap (AIRGAP_4.0 v4.0.1) — Dedicated Zero-Copy Optical Fountain Decode Web Worker
  * Copyright (c) 2026 Christopher A. Taylor.  All rights reserved.
  * SPDX-License-Identifier: BSD-3-Clause
  *
