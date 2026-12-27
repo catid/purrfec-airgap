@@ -8,7 +8,7 @@ Suppose the receiver reports 520 blocks for a 4 KiB file. Is it safe to save the
 
 ## Send a file between two devices
 
-Open the [sender page](https://purrfec.com/airgap/) and select **Choose File…**, drop a file on the canvas or try **Load Secret Photo**. The app normally loads the sample automatically and shows a still preview. Click **Start Optical Fountain** to advance the pattern.
+Open the [sender page](https://purrfec.com/airgap/) and select **Choose File…**, drop a file on the canvas or try **Load Secret Photo**. The app normally loads the sample automatically and shows a still preview. Check the filename and size under **Payload** before clicking **Start Optical Fountain**. If the sample photo fails to load, the app substitutes a 64 KiB test file named `selftest.bin`.
 
 On the other device, scan the QR code or open [Camera Receiver](https://purrfec.com/airgap/?mode=rx). Press **Start Camera**, grant access and point the camera at the pattern. The QR code contains only the receiver URL, so you can start either device first.
 
@@ -18,7 +18,11 @@ On the other device, scan the QR code or open [Camera Receiver](https://purrfec.
 | Target rate | **30 FPS** | Try 20 for slower capture, or 60 or 120 if the display and camera keep up |
 | View | Most of the pattern in focus | Use **Fullscreen Canvas** to increase the number of camera pixels per tile |
 
-Keep the sender tab visible because the app pauses rendering in a hidden tab. A brief obstruction costs captures, but the receiver keeps its progress while the camera runs. Starting the camera again resets reception.
+Keep the sender tab visible because the app pauses rendering in a hidden tab. **Raw Goodput** estimates the [sender's rendering rate](BENCHMARKS.md#2-how-many-bytes-fit-in-a-refresh) in decimal MB/s. It updates every eight rendered frames using the frames and elapsed time since the latest start or resume. Receiver progress depends on which blocks the camera can read.
+
+**Switching files or display profiles?** Click **Pause Fountain** and **Stop Camera** before switching. Wait for the new preview, check **Payload** and the display setting, then restart the camera with **Start Camera** before starting the fountain. This clears the old receiver state. For a brief obstruction during the same transfer, leave the camera running to keep its progress.
+
+Selecting a file over 32 MiB pauses the sender and shows an error. The previous file stays loaded if there was one. Choose a file within the limit and confirm its name and size before resuming.
 
 After verification the camera stops and **Download Verified File** appears. Recognized images open in a preview. Stop the sender with **Pause Fountain**, or use a [return beacon](#how-can-the-sender-stop-automatically).
 
@@ -57,9 +61,16 @@ The [CLI](../tools/airgap_cli.cpp) writes numbered binary PPM images (`P6`, maxi
 
 The default profile is `universal` and the default extra frame count is four. The count adds to an estimate, so keep disk space in mind for large files.
 
-Use an empty or new directory. `recv` sorts the `.ppm` paths lexically, skips unreadable images and stops on completion or a decoder error. It accepts images up to 4096 × 4096 and writes to the supplied output path, replacing an existing file on success.
+Use a fresh directory for each transfer. `recv` sorts paths with the lowercase extension `.ppm` in lexical order. For images from another program, use the following format.
 
-The manifest allows 15 name bytes. For the sample, the CLI reports `secret-photo.jp` and writes the requested `build/photo.jpg`. The [browser](../web/app.mjs#L129) shortens the sample name to `secretphoto.jpg` to keep the extension.
+- Write a comment-free binary `P6` header with width **160–4,096**, height **120–4,096** and maximum sample value `255`.
+- Put exactly one whitespace separator after `255`. A CRLF pair counts as one. Start the packed RGB bytes immediately afterward, three bytes per pixel. Extra whitespace becomes pixel data.
+
+`recv` skips unreadable or unparseable files, including truncated rasters, zero dimensions and dimensions above 4,096. A complete, parseable image narrower than 160 or shorter than 120 reaches the decoder and **stops the run** with an error. The failure message counts all matching directory entries, including skipped files and any paths the CLI never reached.
+
+On completion, `recv` writes to the supplied output path, replacing an existing file.
+
+The manifest allows 15 name bytes. For the sample, the CLI reports `secret-photo.jp` and writes the requested `build/photo.jpg`. The [browser](../web/app.mjs#L130) shortens the sample name to `secretphoto.jpg` to keep the extension.
 
 AirGap strips directory prefixes, control codes, non-ASCII bytes and selected punctuation, and clears all-dot names. Treat the result as a suggested basename that can be empty.
 
@@ -236,7 +247,7 @@ The default `session_seed` is `0x50555252`. If you explicitly set it to zero on 
 
 The sender's `session_epoch` ranges from 0 to 255 and defaults to zero. The receiver learns the epoch from an accepted bootstrap descriptor and rejects later mismatches.
 
-Setting the receiver field alone doesn't pin the first descriptor. Use `airgap_receiver_reset` before receiving a different file, even if the filename and size match.
+Setting the receiver field alone doesn't pin the first descriptor. Use `airgap_receiver_reset` before changing files or display profiles, even if the filename and size match.
 
 Leave `abi_version`, `struct_size` and `reserved0` as initialized. The [C header](../include/airgap/airgap.h) fixes the configuration at 64 bytes, the public manifest at 72, frame statistics at 136 and diagnostics at 256. The [64-byte wire manifest](../codec_details.md#what-goes-into-the-fountain) has its own layout.
 
@@ -380,7 +391,8 @@ Pass an `airgap_frame_stats_t` pointer as the last argument to `airgap_receiver_
 - `frames_ingested` counts accepted camera calls. `frames_locked` counts captures with both geometry and timing. `corner_mask` marks ten screen regions and `reproj_rms_px` describes the registration fit.
 - `hdr_phases_valid` uses bit 0 for even refreshes and bit 1 for odd. Read only the corresponding `hdr_phase0_fseq` and `hdr_phase1_fseq`. `fseq_delta` subtracts successive dominant 12-bit indices, so it can jump at wraparound.
 - `level_decoded_frame`, `level_decoded_total` and `level_snr_db` use indices 0–4 for `S-1`, `Sfar`, `S0`, `S1` and `S2`. The sixth entry is unused.
-- `level_rejected_total[0]` holds the combined rejection count. The four `band_snr_db` entries all report the collar estimate.
+- `level_snr_db` reports an exponential moving average in dB for each shell. The first sample sets the estimate. Later updates use 35% of the new estimate and 65% of the previous one. An active shell with no new samples keeps its prior value. An inactive shell resets to zero. All four `band_snr_db` entries report the same collar estimate.
+- `level_rejected_total[0]` accumulates rejections across **all shells**, including units with an unconfirmed epoch or incompatible timing. Several candidate tag checks can lead to one rejection. `units_mac_rejected` gives the corresponding count for the current frame.
 - `units_decoded_this_frame` counts inner units, including bootstrap information. `unique_blocks_collected` counts fountain packets that pass the [duplicate filter](../codec_details.md#when-is-the-transfer-complete). One unit can carry two slices, and a large packet needs several slices.
 - Native stage times use microseconds and the WASM build leaves them zero. In the app, **Copy Diagnostics** includes `cam.grabMs`, `cam.wasmMs`, `cam.lockedWasmMs`, `cam.unlockedWasmMs`, `cam.roi`, `worker.active` and `worker.droppedBusyFrames`. The separate moving averages split at four detected anchors.
 

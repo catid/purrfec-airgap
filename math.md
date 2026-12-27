@@ -220,7 +220,7 @@ Suppose each wrong candidate tested has a uniformly random tag relative to the e
 \le L\,2^{-40}.
 ```
 
-For **one list** of at most eight checks, that gives an upper bound of $`2^{-37}`$ under the stated assumption. The receiver can also try a single path, retry a list, test other timing hypotheses and revisit units on later captures. A local `V4ValidationBudget` starts at 64 and is instantiated afresh in several paths.
+For **one list of at most eight checks**, the uniform 40-bit tag assumption gives $`8 \cdot 2^{-40} = 2^{-37}`$ as an upper bound. To bound a longer run, count every wrong candidate checked across single-path attempts, list retries, additional timing hypotheses and later captures in $`L`$. The [decoder](src/airgap_continuous.cpp) creates fresh `V4ValidationBudget` instances in several paths, so the starting budget of 64 applies only to that instance.
 
 The keys ship with the codec and the file's SHA-256 digest travels with the file. These checks address random errors and do not establish the sender's identity.
 

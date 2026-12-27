@@ -103,7 +103,7 @@ typedef struct airgap_config_t {
   uint32_t max_camera_width;   /* Receiver/beacon max camera width in [160..8192] (default: 1920u) */
   uint32_t max_camera_height;  /* Receiver/beacon max camera height in [120..8192] (default: 1080u) */
   uint64_t max_transfer_bytes; /* Max file size in [1..AIRGAP_MAX_TRANSFER_BYTES] (default: 1048576u) */
-  uint32_t session_seed;       /* Wirehair V3 fountain seed (0 -> 0x50555252u) */
+  uint32_t session_seed;       /* Fountain seed (TX: 0 derives odd seed from payload digest; RX: 0/default accepts advertised seed) */
   uint32_t session_epoch;      /* Optional 0..255 epoch tag to reject stale frames across sessions */
   uint32_t flags;              /* Bitwise OR of airgap_config_flags_t (default: AIRGAP_FLAG_NONE) */
   uint32_t reserved0;          /* Must be 0 (explicit 8-byte alignment -> zero implicit padding) */
@@ -142,7 +142,7 @@ typedef struct airgap_beacon_state_t {
   uint32_t rx_locked;                /* 1 when receiver has active 91-bullseye geometric lock */
   uint32_t ack_done;                 /* 1 when full SHA-256 verified transfer is complete */
   uint32_t detected_display_profile; /* Receiver's latched airgap_display_profile_t */
-  uint32_t sha256_tag;               /* 16-bit SHA-256 prefix ((sha256[0] << 8) | sha256[1]) */
+  uint32_t sha256_tag;               /* 16-bit SHA-256 prefix when ack_done is set (low 16 bits of session_seed while locked, else 0) */
   double   measured_px_per_tile;     /* Latest measured camera pixels per 64x64 display tile */
   double   mean_pilot_snr_db;        /* EMA H8 collar pilot SNR (dB) */
 } airgap_beacon_state_t;
@@ -180,7 +180,7 @@ typedef struct airgap_receiver_diagnostics_s {
   double   stair_max_dn;             /* Measured local bullseye bright-ring sRGB DN (0..255) */
   double   glare_pct;                /* Percentage of visible tiles flagged with specular glare */
 
-  double   band_snr_db[4];           /* 4 vertical row-band SNRs (Top..Bottom) */
+  double   band_snr_db[4];           /* 4 copies of the H8 collar pilot SNR estimate (dB) */
   double   level_snr_db[6];          /* Per-shell [S-1, Sfar, S0, S1, S2, 0] SNR (dB) on latest frame */
   uint32_t level_decoded_frame[6];   /* Verified RM-Polar units decoded per shell [0..4] on latest frame */
   uint32_t level_decoded_total[6];   /* Cumulative verified RM-Polar units decoded per shell [0..4] */

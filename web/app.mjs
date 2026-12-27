@@ -64,6 +64,7 @@ let lastBeaconState = null;
 
 let txRunning = false;
 let txFrameSeq = 0;
+let txStartSeq = 0;
 let txNextTickMs = 0;
 let txStartMs = 0;
 let txImageData = null;
@@ -451,20 +452,22 @@ function updateTxModeHud() {
     `91 Bullseyes · 5 Wavelet Shells · ${DISPLAY_PROFILE_NAMES[txActiveProfile] || "Universal"}`;
 }
 
+function pauseTxFountain() {
+  txRunning = false;
+  const btn = el("txToggleBtn");
+  if (btn) btn.textContent = "Start Optical Fountain";
+}
+
 function loadPayloadBytes(bytes, filename) {
-  if (bytes.byteLength <= MAX_TRANSFER_BYTES) {
-    currentPayload = bytes;
-    currentFilename = filename;
-  }
-  if (!airgapMod) return;
+  pauseTxFountain();
   if (bytes.byteLength > MAX_TRANSFER_BYTES) {
-    el("txFileInfo").textContent = `File exceeds 32 MiB limit (${(bytes.byteLength / 1048576).toFixed(1)} MiB)`;
+    const info = el("txFileInfo");
+    if (info) info.textContent = `File exceeds 32 MiB limit (${(bytes.byteLength / 1048576).toFixed(1)} MiB)`;
     return;
   }
-  txRunning = false;
-  el("txToggleBtn").textContent = "Start Optical Fountain";
   currentPayload = bytes;
   currentFilename = filename;
+  if (!airgapMod) return;
   if (sender) {
     sender.destroy();
     sender = null;
@@ -493,6 +496,8 @@ function loadPayloadBytes(bytes, filename) {
 
   const man = sender.manifest();
   txFrameSeq = 0;
+  txStartSeq = 0;
+  txStartMs = 0;
   txNextTickMs = 0;
   el("txFileInfo").textContent = `${man.filename} (${(bytes.byteLength / 1024).toFixed(1)} KiB)`;
   el("txBlocksInfo").textContent = `${man.totalBlocks} × ${man.blockBytes} B`;
@@ -563,15 +568,20 @@ function txLoop(nowMs) {
       pollTxReturnBeacon();
       if (!txRunning) return;
     }
+    if (txStartMs <= 0) {
+      txStartMs = nowMs;
+      txStartSeq = txFrameSeq;
+    }
     const ctx = el("txCanvas").getContext("2d");
     sender.renderFrame(txFrameSeq, txRgbaView, AirgapPixelFormat.RGBA8);
     ctx.putImageData(txImageData, 0, 0);
     txFrameSeq += 1;
 
-    if ((txFrameSeq & 7) === 0) {
+    const framesSinceStart = txFrameSeq - txStartSeq;
+    if (framesSinceStart >= 8 && (framesSinceStart & 7) === 0) {
       const frameBytes = txActiveProfile === AirgapDisplayProfile.FAST_IPS_OLED ? 15762 : 14274;
       const elapsedS = Math.max(0.001, (nowMs - txStartMs) / 1000);
-      const mbps = (txFrameSeq * frameBytes) / (elapsedS * 1e6);
+      const mbps = (framesSinceStart * frameBytes) / (elapsedS * 1e6);
       el("txFrameSeq").textContent = String(txFrameSeq);
       el("txGoodput").textContent = `${mbps.toFixed(2)} MB/s`;
     }
@@ -1024,13 +1034,22 @@ window.addEventListener("hashchange", () => {
   }
 });
 
-el("fileInput").addEventListener("change", async (ev) => {
-  const f = ev.target.files?.[0];
+async function handleSelectedFile(f) {
   if (!f) return;
   const myGen = ++fileLoadGen;
+  pauseTxFountain();
+  if (typeof f.size === "number" && f.size > MAX_TRANSFER_BYTES) {
+    const info = el("txFileInfo");
+    if (info) info.textContent = `File exceeds 32 MiB limit (${(f.size / 1048576).toFixed(1)} MiB)`;
+    return;
+  }
   const buf = new Uint8Array(await f.arrayBuffer());
   if (myGen !== fileLoadGen) return;
   loadPayloadBytes(buf, fitManifestFilename(f.name));
+}
+
+el("fileInput").addEventListener("change", async (ev) => {
+  await handleSelectedFile(ev.target.files?.[0]);
 });
 
 el("demoFileBtn").addEventListener("click", async () => {
@@ -1047,12 +1066,7 @@ dropZone.addEventListener("dragover", (ev) => {
 });
 dropZone.addEventListener("drop", async (ev) => {
   ev.preventDefault();
-  const f = ev.dataTransfer?.files?.[0];
-  if (!f) return;
-  const myGen = ++fileLoadGen;
-  const buf = new Uint8Array(await f.arrayBuffer());
-  if (myGen !== fileLoadGen) return;
-  loadPayloadBytes(buf, fitManifestFilename(f.name));
+  await handleSelectedFile(ev.dataTransfer?.files?.[0]);
 });
 
 el("txBeaconCamBtn").addEventListener("click", async () => {
@@ -1098,6 +1112,7 @@ el("txToggleBtn").addEventListener("click", () => {
   el("txToggleBtn").textContent = txRunning ? "Pause Fountain" : "Start Optical Fountain";
   if (txRunning) {
     txStartMs = performance.now();
+    txStartSeq = txFrameSeq;
     txNextTickMs = 0;
     requestAnimationFrame(txLoop);
   }

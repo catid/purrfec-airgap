@@ -8,10 +8,16 @@ AirGap turns the screen into a continuous, one-way optical fountain. If your cam
 
 ## Try a photo
 
-1. Open the [sender](https://purrfec.com/airgap/) on a computer. Leave **Universal** selected. Use **Load Secret Photo** for the sample JPEG or **Choose File…** for your own file.
+1. Open the [sender](https://purrfec.com/airgap/) on a computer. Leave **Universal** selected. Use **Load Secret Photo** for the sample JPEG or **Choose File…** for your own file. Check the filename and size under **Payload**.
 2. Scan the small QR code with your phone, or open the [receiver](https://purrfec.com/airgap/?mode=rx). Tap **Start Camera** and allow camera access.
 3. Click **Start Optical Fountain** on the computer. Aim the phone at the moving pattern. Start with most of the display in view and hold still while the block count climbs.
 4. When the receiver shows **Verified**, choose **Download Verified File**. Click **Pause Fountain** on the sender.
+
+If the photo fails to load, the app uses a 64 KiB `selftest.bin`. Selecting a file over 32 MiB pauses the sender and rejects the file, leaving any previous file loaded.
+
+Before switching files or display profiles, pause the sender and stop the camera. Check the new selection, then restart the camera and fountain.
+
+Every eight rendered frames, [**Raw Goodput**](docs/BENCHMARKS.md#2-how-many-bytes-fit-in-a-refresh) estimates the sender's average MB/s since the last start or resume. Only the receiver can confirm delivery.
 
 The QR code opens the receiver page, and the moving pattern carries the file. Both devices need the app, but they don't need a network connection to each other. You can also [serve the app locally](docs/USAGE.md#build-the-browser-app).
 
@@ -29,7 +35,9 @@ If your camera misses a block, it can use a later repair from [Wirehair](https:/
 
 ![Simulated goodput rises as tiles become sharper, then falls as the camera crops the display. The right panel compares camera timing, crops, glare and blur.](docs/charts/airgap_graceful_fade.png)
 
-In the simulated phone test with a 30 Hz display, Universal delivered **105.6 KB/s**. A sharp, centered half-screen view delivered **110.9 KB/s**. The visible percentage alone cannot predict a lock.
+Both profiles recovered the sample photo in **all 13 simulated crops**, including five 15% views with no outer corners visible. Initial lock needs enough sharp bullseyes spread across rows and columns. A [1,664 × 144 strip](docs/BENCHMARKS.md#what-if-we-hold-scale-constant) showing only the central row of bullseyes also covers 15% but failed to lock.
+
+With a 37.3 FPS camera and a 30 Hz display, Universal delivered **105.6 KB/s** in the simulated phone test and **110.9 KB/s** in a sharp, centered half-screen view.
 
 The two leftmost points show different outcomes. At 12 pixels per tile a **4 KiB file** finished, while at 16 pixels per tile the receiver made **partial progress** on the photo. See [the full results](docs/BENCHMARKS.md#1-what-does-the-camera-see).
 
@@ -45,15 +53,15 @@ Rates in **KB/s** count only files that passed SHA-256 verification. A dash mean
 | **AirGap Universal** (C++) | 356.62 | 162.10 | 52.44 | 254.73 | 445.78 | 74.30 | 7.47 ms | Yes |
 | **AirGap Universal** (WASM) | 356.62 | 162.10 | 52.44 | 254.73 | 445.78 | 74.30 | 9.54 ms | Yes |
 | [sz3/libcimbar](https://github.com/sz3/libcimbar) Mode B | 222.89 | — | — | — | — | — | 10.70 ms | No |
-| [Muggy86/omd](https://github.com/Muggy86/omd) Wide Color v2 | 38.76 | — | — | 38.76 | 38.76 | — | 32.61 ms | TypeScript |
+| [Muggy86/omd](https://github.com/Muggy86/omd) Wide Color | 38.76 | — | — | 38.76 | 38.76 | — | 32.61 ms | TypeScript |
 | Animated QR Fountain (binary) | 19.17 | — | — | 18.97 | — | — | 3.56 ms | Possible |
 | QR ([txqr](https://github.com/divan/txqr)-style Base64) | 7.65 | — | — | 7.65 | — | — | 3.41 ms | No for txqr |
 
-**p50** is the median decode time for a clean frame on one Zen 5 core. We ran WASM in Node.js/V8, `omd` in Python and both QR formats with `zxing-cpp` and Wirehair.
+**p50** is the median decode time for a clean frame on one Zen 5 core. We ran WASM in Node.js, `omd` in Python and both QR formats with `zxing-cpp` and Wirehair.
 
 `libcimbar` delivered **222.89 KB/s** straight on. With 2D-OFDM, `omd` held **38.76 KB/s** in both the 35° tilt and α = 0.35 blend tests. `zxing-cpp` took just **3.56 ms** per clean binary QR frame at the median.
 
-Both crops hid every corner but left enough of AirGap's 91 interior bullseyes to locate the pattern. Soft-decision `RM-Polar` inner FEC and Wirehair recovered the photo from tiles around the 12% specular glare spot despite σ = 1.8 px blur. When refreshes overlap, dual-phase Turbo-SIC subtracts one signal to read the other.
+Both crops hid every corner but left enough of AirGap's 91 interior bullseyes to locate the pattern. Soft-decision `RM-Polar` inner FEC and Wirehair recovered the photo from tiles around the 12% specular glare spot despite σ = 1.8 px blur. When refreshes overlap, Turbo-SIC subtracts one signal to read the other.
 
 [See all configurations, optical conditions and frame timings](docs/BENCHMARKS.md#comparison-with-open-source-optical-camera-modems)
 

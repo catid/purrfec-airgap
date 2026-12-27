@@ -330,7 +330,7 @@ The receiver reverses whitening and recomputes the tag. For data, the tag input 
 
 The sender uses separate keys for data checks, bootstrap checks and their whitening streams. The keys are built in, so **anyone with the codec can generate valid units**. Use separate encryption for privacy and a trusted signature when the sender's identity matters.
 
-In a random-error model, a wrong candidate matches a uniform 40-bit check with probability `2^-40`. For eight candidate checks the union bound gives at most `8 × 2^-40 = 2^-37`. Count additional attempts, timing hypotheses and later captures separately under the same [mathematical assumptions](math.md#6-what-is-the-false-accept-bound).
+If each wrong candidate's tag is uniform over 40 bits relative to the expected tag, its match probability is `2^-40`. For **one list of up to eight checks**, the union bound gives at most `8 × 2^-40 = 2^-37`. Count checks from single-path attempts, retries, other timing hypotheses and later captures separately under the same [mathematical assumptions](math.md#6-what-is-the-false-accept-bound).
 
 </details>
 
@@ -418,7 +418,9 @@ Wirehair builds intermediate blocks and combines them into repairs. The seed, me
 
 ### Which blocks lit the four patches?
 
-Every eight-byte **slice** has a number that stays fixed when `S-1` repeats. Each frame reserves 2048 numbers starting at `2048 × (t mod 2²¹)`. The sender fills a consecutive prefix with fresh slices and leaves the rest unused.
+Each frame `t` reserves **2,048 addresses for eight-byte slices**, starting at `2048 × (t mod 2²¹)`. The [address calculation](src/kernels/airgap_v4_polar.hpp#L1413) uses 21 bits of the frame number and 11 bits for the offset. The address range repeats after `2^21` frame numbers (2,097,152 frames).
+
+The sender fills a consecutive prefix of the range and leaves the rest unused. `S-1` deliberately reuses the first frame's slice addresses throughout each group of four frames. For example, frames 0 through 3 share the same `S-1` addresses even as the other shells advance.
 
 In Universal frame 0, two slices go to `S-1` and sixteen go to `Sfar`. Of the 195 pairs in `S1`, eleven carry descriptors and the other 184 take two slices each. That puts the first `S2` data word at `2 + 16 + 184 × 2 = 386`.
 

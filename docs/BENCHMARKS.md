@@ -19,7 +19,11 @@ A tile spans 64 × 64 pixels on the display, and **px/tile** measures its width 
 
 Read the two leftmost points with care. At **12 px/tile** the graph shows a completed **4 KiB** file, and at **16 px/tile** it shows the rate of **partial** JPEG recovery. Only a completed file can pass the final hash check.
 
-The reference simulation tried 38 conditions with both sender profiles. Both completed 35, including all 13 views with no outer corner in sight.
+Both profiles completed 35 of the 38 simulated conditions. Each recovered the sample photo in all 13 crops with no outer corners visible, including five 15% views. Initial registration still needs enough sharp landmarks spread across rows and columns.
+
+In this sweep, **Hz** counts updates to the displayed pattern and **FPS** counts camera captures. The defaults are 30 Hz and 37.3 FPS on a panel scanning at 60 Hz. For completed files, compute `KB/s = payload bytes × camera FPS / (1,000 × captures through verification)`. Round the final rate to two decimals, keeping the full precision of the simulated time.
+
+At 30 Hz and 37.3 FPS, the 59,437-byte photo took 21 captures on the simulated IPS phone for **105.57 KB/s**. Universal needed 20 captures in the centered 50% view for **110.85 KB/s**. Using the rounded times of 0.563 s and 0.536 s would change both rates.
 
 The right panel shows selected Universal results for the photo. The [in-tree channel test](#3-what-does-the-channel-test-reproduce) exercises a different set of conditions.
 
@@ -64,6 +68,8 @@ The [CLI crop experiment](USAGE.md#can-i-recover-the-photo-from-a-crop) discards
 
 The native scalar, AVX2 and AVX-512BW receivers and both WebAssembly modules agreed on every count shown and recovered identical bytes. Feeding PPM pixels directly to the decoder isolates the effect of cropping. A real camera also changes the focus, exposure and sampling grid.
 
+Shape matters even at the same scale. A 1,664 × 144 strip also covers 15% of the display. At `y = 376…519` it contains only the hub row of bullseyes. Neither profile locked on that strip in 52 unscaled captures (frames 4 through 55).
+
 ### Does Fast IPS / OLED always help?
 
 At 64.5 px/tile, Fast IPS / OLED needed seven captures to Universal's eight. On the 60 Hz display with a 60 FPS phone it needed 22 to Universal's 21. The extra bits on a sharp tile come with less error correction on some transitions.
@@ -76,7 +82,7 @@ Each result gives **KB/s · captures to completion · FEC time in ms**. These JP
 | Condition | px/tile | Visible | Universal | Fast IPS / OLED |
 | --- | ---: | ---: | ---: | ---: |
 | Medium distance | 22.0 | 100% | 88.68 · 25 · 3.56 | 88.68 · 25 · 3.70 |
-| 1280 × 800, 30 Hz | 45.0 | 100% | 138.56 · 16 · 17.5 | 110.85 · 20 · 16.0 |
+| 1344 × 960 camera, 30 Hz | 45.0 | 100% | 138.56 · 16 · 17.5 | 110.85 · 20 · 16.0 |
 | 1080p desktop | 64.5 | 100% | 277.13 · 8 · 14.2 | 316.71 · 7 · 15.7 |
 | Close crop | 102.1 | 38% | 39.59 · 56 · 3.90 | 43.47 · 51 · 4.44 |
 | Tighter crop | 120.2 | 27% | 22.39 · 99 · 2.08 | 26.39 · 84 · 2.31 |
@@ -88,11 +94,13 @@ At 12 px/tile with the whole display visible, a 4 KiB file plus its 64-byte mani
 <details>
 <summary>Phone timing, panel response and a larger file</summary>
 
-Each result gives **KB/s · captures to completion · FEC time in ms**. Hz refers to the display and FPS to the camera. All transfers passed SHA-256, and only the last row changes the file size.
+Each result gives **KB/s · captures to completion · FEC time in ms**. All transfers passed SHA-256, and only the last row changes the file size.
+
+The run labeled `18FPS` in the log used **18.1 FPS** and **18.1 Hz**. With 17 captures, `59,437 × 18.1 / 17,000` gives **63.28 KB/s**. Exactly 18 FPS would give **62.93 KB/s**.
 
 | Condition | px/tile | Visible | Universal | Fast IPS / OLED |
 | --- | ---: | ---: | ---: | ---: |
-| 1080 × 952, 18 FPS | 30.6 | 100% | 63.28 · 17 · 1.02 | 63.28 · 17 · 0.92 |
+| 1080 × 952, 18.1 Hz, 18.1 FPS | 30.6 | 100% | 63.28 · 17 · 1.02 | 63.28 · 17 · 0.92 |
 | Retina, 30 Hz | 30.6 | 100% | 105.57 · 21 · 1.40 | 105.57 · 21 · 1.29 |
 | IPS, 30 Hz | 30.6 | 100% | 105.57 · 21 · 2.30 | 105.57 · 21 · 1.64 |
 | PenTile OLED, 30 Hz | 30.6 | 100% | 105.57 · 21 · 1.50 | 105.57 · 21 · 1.48 |
@@ -100,7 +108,7 @@ Each result gives **KB/s · captures to completion · FEC time in ms**. Hz refer
 | IPS, 60 Hz, 37.3 FPS | 30.6 | 100% | 92.38 · 24 · 4.90 | 79.18 · 28 · 4.55 |
 | VA LCD, 60 Hz, asynchronous | 30.7 | 100% | 43.47 · 51 · 4.71 | 37.58 · 59 · 6.42 |
 | IPS, 60 Hz, 60 FPS | 30.6 | 100% | 169.82 · 21 · 3.96 | 162.10 · 22 · 3.68 |
-| IPS, 30 Hz, 256 KiB | 30.6 | 100% | 109.87 · 89 · 1.73 | 109.87 · 89 · 1.75 |
+| IPS, 30 Hz, 256 KiB | 30.6 | 100% | 109.86 · 89 · 1.73 | 109.86 · 89 · 1.75 |
 
 </details>
 
@@ -152,7 +160,9 @@ The [renderer](../src/airgap_continuous.cpp) uses `q = frame_seq mod 4096`. Mult
 | Universal | 13,688 B | 14,568 B | 14,274 B |
 | Fast IPS / OLED | 15,176 B | 16,056 B | 15,762 B |
 
-For example, at 60 rendered frames per second the [browser](../web/app.mjs) estimates `14,274 × 60 = 856,440 B/s` for Universal. It updates the reading every eight rendered frames. Only the receiver can measure how much gets through.
+At 60 rendered frames per second the [browser](../web/app.mjs) estimates `14,274 × 60 = 856,440 B/s` for Universal and displays **0.86 MB/s**. Every eight rendered frames it divides the estimated bytes rendered since the last start or resume by the elapsed time over that interval. Only the receiver can measure how much gets through.
+
+Between trials, pause the sender and stop the camera before changing files or display profiles. Check the filename and size under **Payload**, then restart the camera before starting the fountain. A failed sample load substitutes a 64 KiB `selftest.bin`. Selecting a file over 32 MiB pauses the sender and leaves any previous payload loaded.
 
 <details>
 <summary>Count the fresh eight-byte slices instead</summary>
@@ -315,7 +325,7 @@ This arena excludes the application's input pixels, output copy and runtime over
 
 ### Native library
 
-Both x86-64 shared builds export all 22 [C functions](../src/airgap.map). The audited AirGap objects have zero bytes of mutable `.bss`. The native tests check for zero heap allocations on the hot path.
+Both x86-64 shared builds export all 22 [C functions](../src/airgap.map). The audited AirGap objects have zero bytes of mutable `.bss`. Use the [static test build](#7-how-can-i-check-my-build) to check for zero heap allocations on the hot path.
 
 | Release compiler | Largest reported stack frame | Function |
 | --- | ---: | --- |
@@ -347,6 +357,15 @@ cmake --build build --parallel
 ctest --test-dir build --output-on-failure -V
 python3 -B tests/audit_airgap.py --build-dir build --require-shared
 python3 -B scripts/verify_perf_gates.py --self-test --check-source .
+```
+
+For the allocation check, link `airgap_tests` against the static library on Linux without AddressSanitizer. The [linker wrappers](../CMakeLists.txt) intercept allocation calls resolved when the executable is linked. They miss calls already bound inside a shared `.so`.
+
+```bash
+cmake -S . -B build-static -DCMAKE_BUILD_TYPE=Release \
+  -DBUILD_SHARED_LIBS=OFF -DAIRGAP_ENABLE_ZERO_ALLOC_WRAP=ON
+cmake --build build-static --parallel --target airgap_tests
+ctest --test-dir build-static --output-on-failure -R '^airgap_tests'
 ```
 
 [`airgap_tests.cpp`](../tests/airgap_tests.cpp#L895) also exercises eight threads with 100,000 camera inputs and 4,000 return-beacon inputs. None produced a data unit, block, completed file or detected return beacon. A separate check passes each of a million pseudorandom 38-byte arrays to both the data and `Boot142` validators, with zero accepts.
