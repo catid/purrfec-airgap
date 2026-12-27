@@ -99,7 +99,7 @@ For 06, start at [`Challenge.stmt_06_astra_concave_split_q12_bounds_and_variance
 
 ### Why does a projection have a factor of four?
 
-Reflect an eight-sample row by replacing $`x`$ with $`7-x`$. This complements all three index bits. For the Sylvester Walsh row $`w_u(x)=(-1)^{\operatorname{popcount}(u\mathbin{\&}x)}`$, the sign change is $`(-1)^{\operatorname{popcount}(u)}`$.
+Reflect an eight-sample row by replacing $`x`$ with $`7-x`$. This complements all three index bits. For the Sylvester Walsh row $`w_u(x)=(-1)^{\mathrm{popcount}(u\mathbin{\&}x)}`$, the sign change is $`(-1)^{\mathrm{popcount}(u)}`$.
 
 Rows 0, 3, 5 and 6 are even under reflection. Rows 1, 2, 4 and 7 are odd.
 

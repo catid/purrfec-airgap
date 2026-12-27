@@ -22,8 +22,8 @@ The [renderer](src/airgap_continuous.cpp) starts with a signed pattern $`s`$ and
 
 ```math
 \begin{aligned}
-p_s &= \operatorname{round}(4096[s]_{-1}^{1}),\\
-D &= \operatorname{round}(1946[d/0.40]_{0.25}^{1}),\\
+p_s &= \mathrm{round}(4096[s]_{-1}^{1}),\\
+D &= \mathrm{round}(1946[d/0.40]_{0.25}^{1}),\\
 L &= \left[2048+\left\lfloor p_s D /4096\right\rfloor\right]_{48}^{3994}.
 \end{aligned}
 ```
@@ -37,7 +37,7 @@ Hub $`h=13v+u`$ is at $`(64+128u,64+128v)`$ for $`0\le u\lt13`$, $`0\le v\lt7`$.
 Write the low 12 bits of the frame as $`q=8e+r`$. Let $`s_{hk}`$ be the fixed scramble sign of dynamic cell $`k`$, and $`E_{eh}`$ the sign for group $`e`$ at hub $`h`$. The displayed dynamic sign is $`s_{hk}E_{eh}H_{rk}`$, where
 
 ```math
-H_{rk}=(-1)^{\operatorname{popcount}(r\mathbin{\&}k)},
+H_{rk}=(-1)^{\mathrm{popcount}(r\mathbin{\&}k)},
 \qquad HH^\top=8I_8.
 ```
 
@@ -170,7 +170,7 @@ The second mean limits an outlier's influence. With $`b=15`$ for `S2` and $`b=20
 
 ```math
 R=\left\lfloor\frac{128\cdot2^b}{m}\right\rfloor,\qquad
-L'_j=\operatorname{sgn}(L_j)
+L'_j=\mathrm{sgn}(L_j)
 \min\left(448,\left\lfloor\frac{a_jR}{2^b}\right\rfloor\right).
 ```
 
@@ -188,7 +188,7 @@ x^{\rm tx}_p=x_{(93p+17)\bmod224}.
 
 The transform is lower triangular and self-inverse over the binary field. Freezing inputs 224–255 leaves the corresponding outputs zero, so omitting those columns preserves every pairwise Hamming distance. Since $`\gcd(93,224)=1`$, the final permutation preserves distance too.
 
-| Profile | Information bits including check | Smallest $`\operatorname{popcount}(i)`$ for $`i\in I`$ | An index attaining it | Minimum distance |
+| Profile | Information bits including check | Smallest $`\mathrm{popcount}(i)`$ for $`i\in I`$ | An index attaining it | Minimum distance |
 | --- | ---: | ---: | ---: | ---: |
 | `B8` | 104 | 4 | 90 | 16 |
 | `Boot142` | 142 | 3 | 88 | 8 |
@@ -197,9 +197,9 @@ The transform is lower triangular and self-inverse over the binary field. Freezi
 <details>
 <summary>Why does the lightest selected row give the minimum distance?</summary>
 
-Row $`i`$ has weight $`2^{\operatorname{popcount}(i)}`$ by the tensor product. For the lower bound, split a codeword recursively into $`(a\oplus b,b)`$. The smaller transforms produce $`a`$ from selected upper rows and $`b`$ from selected lower rows.
+Row $`i`$ has weight $`2^{\mathrm{popcount}(i)}`$ by the tensor product. For the lower bound, split a codeword recursively into $`(a\oplus b,b)`$. The smaller transforms produce $`a`$ from selected upper rows and $`b`$ from selected lower rows.
 
-If $`a\ne0`$, the triangle inequality gives $`\operatorname{wt}(a\oplus b)+\operatorname{wt}(b)\ge\operatorname{wt}(a)`$. If $`a=0`$, the weight is $`2\operatorname{wt}(b)`$.
+If $`a\ne0`$, the triangle inequality gives $`\mathrm{wt}(a\oplus b)+\mathrm{wt}(b)\ge\mathrm{wt}(a)`$. If $`a=0`$, the weight is $`2\mathrm{wt}(b)`$.
 
 These are exactly the unchanged and doubled row weights at the next level. Induction from a single bit gives the lower bound, and a single lightest row attains it.
 
