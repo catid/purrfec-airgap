@@ -1,8 +1,8 @@
-# AirGap
+# <img src="docs/logo.svg" alt="AirGap logo" width="64" height="64" align="absmiddle"> AirGap
 
-Can a phone recover a file if its camera sees only the middle of your screen and misses the first few frames?
+**How do you send a file from an offline or air-gapped display to your phone's camera without Wi-Fi, Bluetooth, USB, or a return channel?** A large file won't fit in a single static QR code. An animated QR transfer can stall if the camera crops out a corner or misses a frame because of motion blur, glare, or an oblique angle.
 
-**Yes, if the camera can resolve enough of the pattern.** AirGap sends one file at a time as a changing image on a display. A camera can join mid-transfer, collect pieces from the part it sees and check the recovered bytes against the file's SHA-256 digest.
+AirGap turns the screen into a continuous, one-way optical fountain. If your camera can resolve enough of the pattern, it can join mid-transfer even with all four corners out of view. The receiver uses later data to recover from dropped frames without asking for resends, then verifies the finished file with SHA-256.
 
 [Try it in a browser](https://purrfec.com/airgap/) · [Quick Start](#quick-start) · [Usage and API](docs/USAGE.md) · [How the codec works](codec_details.md) · [SIMD and WebAssembly](simd_details.md) · [Benchmarks](docs/BENCHMARKS.md)
 
