@@ -9,7 +9,7 @@ The [sample photo](../web/secret-photo.jpg) is 59,437 bytes. In one simulated ru
 
 That rate counts the file **once**, after the receiver verifies its SHA-256 digest. Display refreshes can repeat information, a capture can mix refreshes and a crop can hide most of the transmitted bits.
 
-[Camera results](#1-what-does-the-camera-see) · [Raw capacity](#2-how-many-bytes-fit-in-a-refresh) · [Channel tests](#3-what-does-the-channel-test-reproduce) · [Tilt and frame jumps](#4-can-the-camera-recover-after-a-pause) · [Latency](#5-what-does-one-frame-cost) · [Memory](#6-how-much-space-does-it-take) · [Run the tests](#7-how-can-i-check-my-build)
+[Camera results](#1-what-does-the-camera-see) · [Raw capacity](#2-how-many-bytes-fit-in-a-refresh) · [Channel tests](#3-what-does-the-channel-test-reproduce) · [Tilt and frame jumps](#4-can-the-camera-recover-after-a-pause) · [Latency](#5-what-does-one-frame-cost) · [Memory](#6-how-much-space-does-it-take) · [Run the tests](#7-how-can-i-check-my-build) · [Modem comparison](#comparison-with-open-source-optical-camera-modems)
 
 ## 1. What does the camera see?
 
@@ -315,7 +315,7 @@ This arena excludes the application's input pixels, output copy and runtime over
 
 ### Native library
 
-Both x86-64 shared builds export 22 of 22 `AIRGAP_4.0` C functions. The audited AirGap objects have zero bytes of mutable `.bss`. The native tests check for zero heap allocations on the hot path.
+Both x86-64 shared builds export all 22 [C functions](../src/airgap.map). The audited AirGap objects have zero bytes of mutable `.bss`. The native tests check for zero heap allocations on the hot path.
 
 | Release compiler | Largest reported stack frame | Function |
 | --- | ---: | --- |
@@ -371,5 +371,131 @@ tsc --noEmit --strict bindings/wasm/airgap.d.ts
 ```
 
 The Node test checks both profiles, scalar and SIMD128 agreement, a return beacon, joining mid-transfer, frame-number rollover, camera geometry and timing. For a browser check, run the [loopback](USAGE.md) and inspect the diagnostics on the device you intend to use.
+
+</details>
+
+## Comparison with Open-Source Optical Camera Modems
+
+All 10 configurations recovered the [same photo](../web/secret-photo.jpg) straight on in a shared **1080p @ 30 Hz** simulation. Only AirGap finished when the camera lost sight of every corner or when specular glare and defocus obscured the pattern. Its Universal C++ and WASM receivers needed the same number of captures in all **6 / 6** conditions.
+
+[Designs and limits](#designs-and-limits) · [Optical channel](#shared-optical-channel) · [Verified goodput](#verified-file-goodput) · [Frame latency](#frame-decode-latency)
+
+### Designs and limits
+
+Browser support describes what you can run on a phone without installing an app. We timed the AirGap browser module in Node.js/V8 and the omd Python receiver on the same Zen 5 core as the native C++ receivers.
+
+| Project and source commit | Code license | Maximum payload | Zero-install browser receiver |
+| --- | --- | --- | --- |
+| [AirGap](https://github.com/catid/purrfec-airgap/tree/9a6a9470) `9a6a9470` | BSD-3-Clause | 32 MiB (33,554,432 B) | Yes, [WASM SIMD128](../bindings/wasm/airgap.mjs) with zero imports |
+| [sz3/libcimbar](https://github.com/sz3/libcimbar/tree/0eee8920) `0eee8920` | MPL-2.0 | 33 MB after zstd compression | No. The web app only encodes. Use Android [cfc](https://github.com/sz3/cfc) or the desktop CLI to receive |
+| [Muggy86/omd](https://github.com/Muggy86/omd/tree/d9029cd3) `d9029cd3` | Apache-2.0 | 1 MiB stream (1,048,576 B) | Yes. The project reports ~2 KB/s in standalone TypeScript. Another mode sends frames to a PC over WebSocket |
+| [divan/txqr](https://github.com/divan/txqr/tree/d92929c2) `d92929c2` | MIT | Memory-bound, typically under 1 MB in practice | No. The [reference reader](https://github.com/divan/txqr-reader) is a native iOS app |
+| Animated QR Fountain | BSD-3-Clause (`qrcode`), Apache-2.0 (`zxing-cpp` and OpenCV) | ~16 MiB with 256 B blocks and Wirehair's 64,000-block limit | Possible with a JS/WASM QR reader. The tests used desktop readers |
+
+| Design | Pattern on the screen | Landmarks needed | Error correction and recovery |
+| --- | --- | --- | --- |
+| AirGap | 1664×960 canvas with 64×64 Haar tiles | Local matches among 91 interior bullseyes with H8 timing collars. No outer corners needed | Soft-decision `RM-Polar` (`B8`/`H16`, Fast-SSCL), 40-bit `SipHash-2-4` checks, dual-phase Turbo-SIC and Wirehair |
+| libcimbar | 1024×1024 matrix of 8×8 icons, 4 bits per icon and 2 per color | 3+1 outer corner anchors | Reed–Solomon `RS(155, 125)` leaves 7,500 B/frame. Wirehair and zstd recover the file |
+| omd | 2D-OFDM with a 256×256 FFT per tile, QPSK/BPSK and 3×3 pilot color equalization | Top ID strip and outer ArUco markers. The layout has 4 markers for a single tile or 6 for the wide pair. A subset can suffice for [alignment](https://github.com/Muggy86/omd/blob/d9029cd3/sounding/tile_common.py) | Reed–Solomon with 48 parity bytes per block and a Soliton LT fountain. The 1880×994 wide format carries 1,400–1,634 B/frame |
+| txqr | Animated Level M QR with a `block/chunkLen/total` header and Base64 data | All 3 QR finder patterns | QR error correction and a Soliton LT fountain via `gofountain` |
+| Animated QR Fountain | `QR-v20-M` with 640 B of binary data or `QR-v14-M` with 256 B encoded as Base64 | All 3 QR finder patterns | QR error correction and a C++ Wirehair fountain |
+
+We inspected `divan/txqr` for the design comparison. The **Animated QR Fountain** tests used `zxing-cpp` or OpenCV to read QR symbols and Wirehair to rebuild the file. The Base64 rows use `txqr`-style framing without running the Go implementation or its iOS app.
+
+### Shared optical channel
+
+This experiment is separate from the [camera sweep](#1-what-does-the-camera-see). Each sender transmitted [`secret-photo.jpg`](../web/secret-photo.jpg), a **59,437 B** pre-compressed JPEG. A completed file had to match the original byte for byte, with SHA-256 digest `2daa2e9df8f73ef201ef3ad46fd3820bb300a5f3da13a01f140af1866a3441e1`.
+
+The shared C++20 simulator centered each native frame at 1:1 scale on a 1920×1080 sRGB display (γ = 2.2). It kept each format's background level, using 16 for AirGap, 128 for omd and 255 for libcimbar and QR.
+
+The simulator projected linear radiance through a 1920×1080 pinhole camera with a 1600 px focal length. It applied a Gaussian point spread function (PSF), the camera response curve and sensor read noise of σ = 1.2 DN. The display ran at 30 Hz and the camera captured at 30 FPS.
+
+| Condition | What the receiver saw |
+| --- | --- |
+| Clean | Centered, 100% visible at 0° with σ = 0.40 px blur |
+| 50% view | Centered crop retaining 50% of the active code area, 0/4 outer corners visible |
+| 15% view | Centered crop retaining 15% of the active code area, 0/4 outer corners visible |
+| Tilt | 35° pitch and 8° yaw, all 4/4 outer corners visible |
+| Blend | Adjacent refreshes mixed in linear radiance with weights 0.65 and 0.35 (α = 0.35) |
+| Glare + blur | A saturated white spot with soft bloom covered 12% of the active area, clear of the corners. Defocus increased to σ = 1.8 px |
+
+The crops use the same fraction of each format's active area, so their pixel dimensions vary by modem. The remaining conditions use the full 1920×1080 camera image.
+
+### Verified file goodput
+
+We counted captures through the first SHA-256 match and converted that count to seconds at 30 FPS. Goodput in **KB/s** is the size of the JPEG in decimal KB (1 KB = 1,000 B) divided by those simulated seconds. We measured [decoder time](#frame-decode-latency) separately.
+
+**0.00 KB/s** means the run ended without a verified file. Runs with no decoded frames stopped after 64 captures. The transfer limits were 300 frames for native AirGap, libcimbar and omd, and 450 frames for QR.
+
+| Receiver | Clean | 50% view | 15% view | Tilt | Blend | Glare + blur | Completed |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| AirGap Fast IPS/OLED (C++) | 445.78 | 178.31 | 57.52 | 297.18 | 445.78 | 74.30 | 6 / 6 |
+| AirGap Universal (C++) | 356.62 | 162.10 | 52.44 | 254.73 | 445.78 | 74.30 | 6 / 6 |
+| AirGap Universal (WASM) | 356.62 | 162.10 | 52.44 | 254.73 | 445.78 | 74.30 | 6 / 6 |
+| libcimbar Mode B | 222.89 | 0.00 | 0.00 | 0.00 | 0.00 | 0.00 | 1 / 6 |
+| libcimbar Mode 4C | 222.89 | 0.00 | 0.00 | 0.00 | 0.00 | 0.00 | 1 / 6 |
+| omd Wide Color v2 | 38.76 | 0.00 | 0.00 | 38.76 | 38.76 | 0.00 | 3 / 6 |
+| omd Wide Color Live2 | 37.94 | 0.00 | 0.00 | 37.94 | 37.94 | 0.00 | 3 / 6 |
+| QR binary · zxing-cpp | 19.17 | 0.00 | 0.00 | 18.97 | 0.00 | 0.00 | 2 / 6 |
+| QR Base64 · zxing-cpp | 7.65 | 0.00 | 0.00 | 7.65 | 0.00 | 0.00 | 2 / 6 |
+| QR Base64 · OpenCV | 6.51 | 0.00 | 0.00 | 7.46 | 0.00 | 0.00 | 2 / 6 |
+
+Under glare, the QR readers still decoded **12.2% to 24.2%** of individual frames. Even after 450 captures (15 s), none had enough blocks to reconstruct the JPEG. AirGap discarded damaged tiles and recovered the file from the remaining verified blocks in **24 captures**.
+
+<details>
+<summary>Captures, transfer time and frame decode rate for all 60 results</summary>
+
+The top line gives **captures to completion (simulated seconds)**. A dash means the receiver did not finish. The bottom line gives **frames decoded / frames evaluated (percentage)**.
+
+The timing loop continued for at least 64 active frames, resetting receivers after short transfers. A decoded frame contributed data or a decoded unit, which need not be a new fountain block.
+
+| Receiver | Clean | 50% view | 15% view | Tilt | Blend | Glare + blur |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| AirGap Fast IPS/OLED (C++) | 4 (0.1333 s)<br>64/64 (100%) | 10 (0.3333 s)<br>64/64 (100%) | 31 (1.0333 s)<br>64/64 (100%) | 6 (0.2 s)<br>64/64 (100%) | 4 (0.1333 s)<br>64/64 (100%) | 24 (0.8 s)<br>64/64 (100%) |
+| AirGap Universal (C++) | 5 (0.1667 s)<br>64/64 (100%) | 11 (0.3667 s)<br>64/64 (100%) | 34 (1.1333 s)<br>64/64 (100%) | 7 (0.2333 s)<br>64/64 (100%) | 4 (0.1333 s)<br>64/64 (100%) | 24 (0.8 s)<br>64/64 (100%) |
+| AirGap Universal (WASM) | 5 (0.1667 s)<br>64/64 (100%) | 11 (0.3667 s)<br>64/64 (100%) | 34 (1.1333 s)<br>64/64 (100%) | 7 (0.2333 s)<br>64/64 (100%) | 4 (0.1333 s)<br>64/64 (100%) | 24 (0.8 s)<br>64/64 (100%) |
+| libcimbar Mode B | 8 (0.2667 s)<br>64/64 (100%) | —<br>0/64 (0%) | —<br>0/64 (0%) | —<br>0/64 (0%) | —<br>0/64 (0%) | —<br>0/64 (0%) |
+| libcimbar Mode 4C | 8 (0.2667 s)<br>64/64 (100%) | —<br>0/64 (0%) | —<br>0/64 (0%) | —<br>0/64 (0%) | —<br>0/64 (0%) | —<br>0/64 (0%) |
+| omd Wide Color v2 | 46 (1.5333 s)<br>64/64 (100%) | —<br>0/64 (0%) | —<br>0/64 (0%) | 46 (1.5333 s)<br>64/64 (100%) | 46 (1.5333 s)<br>64/64 (100%) | —<br>0/64 (0%) |
+| omd Wide Color Live2 | 47 (1.5667 s)<br>64/64 (100%) | —<br>0/64 (0%) | —<br>0/64 (0%) | 47 (1.5667 s)<br>64/64 (100%) | 47 (1.5667 s)<br>64/64 (100%) | —<br>0/64 (0%) |
+| QR binary · zxing-cpp | 93 (3.1 s)<br>93/93 (100%) | —<br>0/64 (0%) | —<br>0/64 (0%) | 94 (3.1333 s)<br>93/94 (98.9%) | —<br>0/64 (0%) | —<br>55/450 (12.2%) |
+| QR Base64 · zxing-cpp | 233 (7.7667 s)<br>233/233 (100%) | —<br>0/64 (0%) | —<br>0/64 (0%) | 233 (7.7667 s)<br>233/233 (100%) | —<br>0/64 (0%) | —<br>102/450 (22.7%) |
+| QR Base64 · OpenCV | 274 (9.1333 s)<br>233/274 (85.0%) | —<br>0/64 (0%) | —<br>0/64 (0%) | 239 (7.9667 s)<br>233/239 (97.5%) | —<br>0/64 (0%) | —<br>109/450 (24.2%) |
+
+</details>
+
+Both libcimbar modes finished the clean transfer in **8 captures** at **222.89 KB/s**. With its ArUco markers still visible, omd's 2D-OFDM held **38.76 KB/s** in the clean, tilt and blend tests with Wide Color v2.
+
+AirGap uses [interior bullseyes](../codec_details.md#can-one-bullseye-give-you-an-address) to locate the visible tiles. Its soft inner decoder weighs the confidence of each reading, so Wirehair can use good blocks around an obstruction. In the blend test, [dual-phase Turbo-SIC](../codec_details.md#which-interference-can-we-subtract) subtracted the decoded signal of one refresh to read the other, letting Universal finish in **4 captures** instead of the clean view's **5**.
+
+### Frame decode latency
+
+Each cell gives **p50 / p95 in ms per frame** on one pinned Zen 5 core. *Italics* mark runs without a verified file. A fast rejection can take less time than a successful decode.
+
+| Receiver | Clean | 50% view | 15% view | Tilt | Blend | Glare + blur |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| AirGap Fast IPS/OLED (C++) | 7.76 / 9.88 | 3.05 / 5.24 | 0.97 / 2.37 | 16.45 / 19.57 | 21.36 / 23.95 | 19.28 / 19.93 |
+| AirGap Universal (C++) | 7.47 / 9.59 | 2.98 / 5.14 | 0.94 / 1.02 | 16.31 / 18.89 | 20.49 / 24.12 | 19.36 / 20.52 |
+| AirGap Universal (WASM) | 9.54 / 21.70 | 4.05 / 14.10 | 1.25 / 9.21 | 20.10 / 30.21 | 25.56 / 34.33 | 22.24 / 31.53 |
+| libcimbar Mode B | 10.70 / 10.82 | *0.48 / 0.49* | *0.22 / 0.22* | *1.59 / 1.64* | *10.03 / 10.76* | *1.41 / 1.53* |
+| libcimbar Mode 4C | 10.07 / 10.73 | *0.44 / 0.46* | *0.20 / 0.21* | *1.61 / 1.64* | *10.30 / 10.81* | *1.47 / 1.51* |
+| omd Wide Color v2 | 32.61 / 33.75 | *12.41 / 13.11* | *3.60 / 3.76* | 27.07 / 28.65 | 30.58 / 32.30 | *21.11 / 22.14* |
+| omd Wide Color Live2 | 33.60 / 34.96 | *12.88 / 13.51* | *3.76 / 3.98* | 28.28 / 29.43 | 32.30 / 33.47 | *21.27 / 22.29* |
+| QR binary · zxing-cpp | 3.56 / 3.85 | *0.71 / 0.77* | *0.18 / 0.20* | 3.42 / 3.73 | *3.87 / 4.46* | *3.87 / 4.47* |
+| QR Base64 · zxing-cpp | 3.41 / 3.71 | *0.52 / 0.57* | *0.13 / 0.16* | 3.17 / 3.43 | *3.77 / 4.28* | *3.48 / 4.03* |
+| QR Base64 · OpenCV | 57.96 / 62.44 | *7.16 / 14.65* | *3.21 / 4.59* | 50.41 / 53.41 | *54.05 / 56.72* | *58.38 / 63.76* |
+
+At 30 FPS the single-thread budget is **33.3 ms/frame**. AirGap's WASM receiver met that budget at the median in every condition, but its blend p95 reached **34.33 ms**.
+
+The reader matters for QR. On clean frames, `zxing-cpp` took **3.56 ms** for binary and **3.41 ms** for Base64 at the median. OpenCV took **57.96 ms** for the same Base64 format, so its simulated goodput assumes a capture rate this single thread could not sustain.
+
+<details>
+<summary>Machine, runtimes and timing boundaries</summary>
+
+- **CPU and OS.** AMD Ryzen Threadripper PRO 9985WX (Zen 5), Linux `6.8.0-155-generic` x86_64. Each run used `taskset -c 16` (1T), `cv::setNumThreads(1)`, `OMP_NUM_THREADS=1` and `OPENBLAS_NUM_THREADS=1`.
+- **Native receivers.** GCC 13.3.0 with `-O3`, C++20 AVX-512BW for AirGap and C++17 with OpenCV 4.6.0 for libcimbar.
+- **Browser module.** Node.js v22.18.0 with V8 ran the freestanding WASM SIMD128 receiver on simulated camera frames. These timings exclude phone camera capture and browser rendering.
+- **Other receivers.** Python 3.12.11, OpenCV 4.13.0 and NumPy ran omd. The QR readers used `zxing-cpp` or OpenCV's `QRCodeDetector`.
+- **Timing.** Each run timed at least 64 active decode attempts in memory. The timed loop excluded optical simulation and disk image I/O.
 
 </details>

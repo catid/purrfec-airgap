@@ -1,6 +1,6 @@
 # <img src="docs/logo.svg" alt="AirGap logo" width="64" height="64" align="absmiddle"> AirGap
 
-**How do you send a file from an offline or air-gapped display to your phone's camera without Wi-Fi, Bluetooth, USB, or a return channel?** A large file won't fit in a single static QR code. An animated QR transfer can stall if the camera crops out a corner or misses a frame because of motion blur, glare, or an oblique angle.
+**How do you send a file from an offline or air-gapped display to your phone's camera without Wi-Fi, Bluetooth, USB, or a return channel?** A large file won't fit in a single static QR code. Animated QR with fountain coding can tolerate missed frames, but the camera still needs to see the QR finder patterns.
 
 AirGap turns the screen into a continuous, one-way optical fountain. If your camera can resolve enough of the pattern, it can join mid-transfer even with all four corners out of view. The receiver uses later data to recover from dropped frames without asking for resends, then verifies the finished file with SHA-256.
 
@@ -32,6 +32,30 @@ If your camera misses a block, it can use a later repair from [Wirehair](https:/
 In the simulated phone test with a 30 Hz display, Universal delivered **105.6 KB/s**. A sharp, centered half-screen view delivered **110.9 KB/s**. The visible percentage alone cannot predict a lock.
 
 The two leftmost points show different outcomes. At 12 pixels per tile a **4 KiB file** finished, while at 16 pixels per tile the receiver made **partial progress** on the photo. See [the full results](docs/BENCHMARKS.md#1-what-does-the-camera-see).
+
+## How AirGap Compares
+
+Each modem sent the same 59,437 B JPEG through a simulated **1080p @ 30 Hz** camera channel. AirGap recovered it in **6 / 6** conditions. Its [zero-install browser receiver](https://purrfec.com/airgap/?mode=rx) matched the Universal C++ capture counts, including **34 captures** with only the center **15%** in view.
+
+Rates in **KB/s** count only files that passed SHA-256 verification. A dash means the transfer didn't finish.
+
+| Modem | Clean | 50% view | 15% view | 35° tilt | Blend | Glare + blur | p50 | Browser RX |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| **AirGap Fast IPS/OLED** (C++) | 445.78 | 178.31 | 57.52 | 297.18 | 445.78 | 74.30 | 7.76 ms | Yes |
+| **AirGap Universal** (C++) | 356.62 | 162.10 | 52.44 | 254.73 | 445.78 | 74.30 | 7.47 ms | Yes |
+| **AirGap Universal** (WASM) | 356.62 | 162.10 | 52.44 | 254.73 | 445.78 | 74.30 | 9.54 ms | Yes |
+| [sz3/libcimbar](https://github.com/sz3/libcimbar) Mode B | 222.89 | — | — | — | — | — | 10.70 ms | No |
+| [Muggy86/omd](https://github.com/Muggy86/omd) Wide Color v2 | 38.76 | — | — | 38.76 | 38.76 | — | 32.61 ms | TypeScript |
+| Animated QR Fountain (binary) | 19.17 | — | — | 18.97 | — | — | 3.56 ms | Possible |
+| QR ([txqr](https://github.com/divan/txqr)-style Base64) | 7.65 | — | — | 7.65 | — | — | 3.41 ms | No for txqr |
+
+**p50** is the median decode time for a clean frame on one Zen 5 core. We ran WASM in Node.js/V8, `omd` in Python and both QR formats with `zxing-cpp` and Wirehair.
+
+`libcimbar` delivered **222.89 KB/s** straight on. With 2D-OFDM, `omd` held **38.76 KB/s** in both the 35° tilt and α = 0.35 blend tests. `zxing-cpp` took just **3.56 ms** per clean binary QR frame at the median.
+
+Both crops hid every corner but left enough of AirGap's 91 interior bullseyes to locate the pattern. Soft-decision `RM-Polar` inner FEC and Wirehair recovered the photo from tiles around the 12% specular glare spot despite σ = 1.8 px blur. When refreshes overlap, dual-phase Turbo-SIC subtracts one signal to read the other.
+
+[See all configurations, optical conditions and frame timings](docs/BENCHMARKS.md#comparison-with-open-source-optical-camera-modems)
 
 ## Quick Start
 
