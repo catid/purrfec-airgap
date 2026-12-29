@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
-Machine-checked Repo Spec Anchor, 22-symbol AIRGAP_4.0 ABI parity across
+Machine-checked Repo Spec Anchor, 22-symbol AIRGAP_1.0 ABI parity across
 airgap.h / airgap.map / airgap.exports, zero hardcoded user paths,
-and source hygiene verifier for purrfec-airgap.
+and clean-slate source hygiene verifier for purrfec-airgap.
 
 Uses `ensure()` exclusively (zero `assert` statements) so `PYTHONOPTIMIZE=1 python3 -O`
 executes every check without elision.
@@ -46,10 +46,10 @@ EXPECTED_22_EXPORTS = {
 
 REQUIRED_ANCHOR_PHRASES = [
     "### Repo Spec Anchor",
-    "AIRGAP_4.0",
+    "AIRGAP_1.0",
     "AIRGAP_ABI_VERSION",
     "12,288 B",
-    "RM-Polar",
+    "Bobcat 1.0",
     "SipHash-2-4",
     "WIREHAIR_3.0",
 ]
@@ -59,7 +59,6 @@ REQUIRED_KERNEL_SLOTS = [
     "dpw_tree64_batch_q12",
     "pyr_downsample_2x_q12",
     "resample_tile56_q12",
-    "v4_polar16_decode",
 ]
 
 BANNED_JARGON_IN_README_USAGE = [
@@ -69,9 +68,36 @@ BANNED_JARGON_IN_README_USAGE = [
     r"\bINV-[A-Z0-9]+\b",
 ]
 
+def _w(codes: list[int]) -> str:
+    return "".join(chr(c) for c in codes)
+
+
+BANNED_CODE_CLEAN_SLATE_PATTERNS = [
+    r"\b" + _w([82, 77, 45, 80, 111, 108, 97, 114]) + r"\b",
+    r"\bFast-SSCL?\b",
+    r"\bgrey_goo\b",
+    r"\bGrey\s+Goo\b",
+    r"\bAIRGAP_[234]\.0\b",
+    r"\bAGP4\b",
+    r"\b4\.0\.[01]\b",
+]
+
+CODE_CLEAN_SLATE_SKIP_PREFIXES = (
+    ".git/",
+    "build",
+    "proofs/airgap_bounds/.lake/",
+    "docs/",
+    "README.md",
+    "math.md",
+    "codec_details.md",
+    "simd_details.md",
+    "PATENTS.md",
+    "scripts/verify_perf_gates.py",
+)
+
 
 def parse_map_exports(map_text: str) -> set[str]:
-    m = re.search(r"AIRGAP_4\.0\s*\{.*?global:(.*?)local:", map_text, re.S)
+    m = re.search(r"AIRGAP_1\.0\s*\{.*?global:(.*?)local:", map_text, re.S)
     if not m:
         return set()
     return {tok.strip().rstrip(";") for tok in m.group(1).split() if tok.strip().rstrip(";")}
@@ -104,7 +130,7 @@ def check_source_tree(repo: Path) -> list[str]:
             if phrase not in atxt:
                 errs.append(f"AGENTS.md Spec Anchor missing required phrase: {phrase!r}")
 
-    # 2. Exact 22-symbol AIRGAP_4.0 ABI sync across airgap.h, airgap.map, airgap.exports
+    # 2. Exact 22-symbol AIRGAP_1.0 ABI sync across airgap.h, airgap.map, airgap.exports
     hdr_path = repo / "include" / "airgap" / "airgap.h"
     map_path = repo / "src" / "airgap.map"
     exp_path = repo / "src" / "airgap.exports"
@@ -148,7 +174,7 @@ def check_source_tree(repo: Path) -> list[str]:
         if msz >= 18 * 1024:
             errs.append(f"math.md size {msz} B >= 18 KiB limit (18432 B)")
 
-    # 5. Verify zero hardcoded user home paths & zero `assert ` in Python audit scripts
+    # 5. Verify zero hardcoded user home paths, zero `assert ` in Python scripts, and clean-slate 1.0 code/tests/web
     banned_home = "/" + "home" + "/" + "catid"
     for p in sorted(repo.rglob("*")):
         if not p.is_file():
@@ -166,6 +192,10 @@ def check_source_tree(repo: Path) -> list[str]:
             errs.append(f"Hardcoded host path {banned_home!r} found in {rel}")
         if p.suffix == ".py" and re.search(r"^\s*assert\b", txt, re.M):
             errs.append(f"Python script {rel} uses bare 'assert' (fails under python3 -O)")
+        if not rel.startswith(CODE_CLEAN_SLATE_SKIP_PREFIXES):
+            for pat in BANNED_CODE_CLEAN_SLATE_PATTERNS:
+                if re.search(pat, txt):
+                    errs.append(f"Banned non-clean-slate token matching {pat!r} found in {rel}")
 
     # 6. Verify every kernel table slot in KernelTable has non-test production callers
     recv_cpp = repo / "src" / "airgap_receiver.cpp"
@@ -205,7 +235,7 @@ def run_self_test() -> None:
             encoding="utf-8",
         )
         (troot / "src" / "airgap.map").write_text(
-            "AIRGAP_4.0 {\n  global:\n"
+            "AIRGAP_1.0 {\n  global:\n"
             + "\n".join(f"    {s};" for s in sorted(EXPECTED_22_EXPORTS))
             + "\n  local:\n    *;\n};\n",
             encoding="utf-8",
@@ -245,7 +275,7 @@ def main() -> int:
             for e in errs:
                 print(f"ERROR: {e}", file=sys.stderr)
             return 1
-        print("verify_perf_gates(check-source): PASS — 22/22 AIRGAP_4.0 exports & spec anchor verified")
+        print("verify_perf_gates(check-source): PASS — 22/22 AIRGAP_1.0 exports & spec anchor verified")
     return 0
 
 

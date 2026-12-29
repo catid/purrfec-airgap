@@ -1,4 +1,4 @@
-AIRGAP_4.0 {
+AIRGAP_1.0 {
   global:
     airgap_abi_version;
     airgap_active_backend;

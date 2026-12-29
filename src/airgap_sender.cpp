@@ -1,5 +1,5 @@
 /*
- * purrfec-airgap (AIRGAP_4.0) — Zero-Allocation Pure-Continuous Optical Sender & Return-Beacon Controller
+ * purrfec-airgap (AIRGAP_1.0) — Zero-Allocation Pure-Continuous Optical Sender & Return-Beacon Controller
  * Copyright (c) 2026 Christopher A. Taylor.  All rights reserved.
  * SPDX-License-Identifier: BSD-3-Clause
  */
@@ -213,10 +213,10 @@ airgap_status_t airgap_sender_init(
 
   uint8_t *fmsg = base + L.off_msg;
   std::memset(fmsg, 0, L.padded_fbytes);
-  fmsg[0] = 'A'; fmsg[1] = 'G'; fmsg[2] = 'P'; fmsg[3] = '4';
+  fmsg[0] = 'A'; fmsg[1] = 'G'; fmsg[2] = 'P'; fmsg[3] = '1';
   airgap::internal::write_le32(
       fmsg + 4u,
-      (4u) | ((cfg_snap.display_profile & 0xFFu) << 8u) | ((cfg_snap.session_epoch & 0xFFu) << 16u));
+      (1u) | ((cfg_snap.display_profile & 0xFFu) << 8u) | ((cfg_snap.session_epoch & 0xFFu) << 16u));
   airgap::internal::write_le64(fmsg + 8u, payload_bytes);
   std::memcpy(fmsg + 16u, s->manifest.sha256, 32u);
   std::memcpy(fmsg + 48u, s->manifest.filename, 16u);

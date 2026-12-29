@@ -1,4 +1,33 @@
-# How AirGap reads a moving display
+# AirGap 1.0.0 · Optical modem architecture and worked examples
+
+## Architecture and core innovations
+
+AirGap 1.0 is a zero-allocation, zero-`.bss`, `-fno-exceptions -fno-rtti -fno-lto` one-way optical camera-display modem (`AIRGAP_1.0`, `22` C99 exports in [`include/airgap/airgap.h`](include/airgap/airgap.h), `0` heap allocations on the frame path, `≤ 4,248 B` per-function stack frame across native toolchains, bit-exact inner/outer FEC across x86-64, `ARMv8.0-A` NEON, and freestanding zero-import WebAssembly). It maps an arbitrary file (`0 B .. 32 MiB`) onto a continuous `1664 × 960` linear-radiance 2D Haar wavelet stream synchronized solely from interior landmarks, pairs two-stage **[`Bobcat 1.0`](https://github.com/catid/bobcat)** ([Zenodo DOI 10.5281/zenodo.25764168](https://doi.org/10.5281/zenodo.25764168)) soft-decision Zero-Tail inner decoding (`32 KiB` L1 workspace) with 40-bit keyed `SipHash-2-4` verify-then-commit gating, and reconstructs the `SHA-256`-verified payload through **[`Wirehair`](https://github.com/catid/wirehair)** (`WHV3K002`) rateless fountain coding from arbitrary partial crops, inter-refresh camera blends, VA-LCD persistence, and optical defocus.
+
+```mermaid
+flowchart LR
+    Cam["Camera Frame (sRGB -> Q12 Linear)"] --> Reg["91-Hub Lattice + 728-Chip Defocus + Median-DLT Prune"]
+    Reg --> H8["Local 3x3 H8 Collar Timing (w_-1, w_0, w_+1, nu_h)"]
+    H8 --> Haar["Adaptive Q12 Tile Resample + 64x64 5-Shell Haar Split"]
+    Haar --> MRC["3-Tap Wiener LLR + Temporal MRC + Turbo-SIC"]
+    MRC --> BC1["Bobcat 1.0 Stage 1: O(N) Strict Clean Greedy (B=1, 0 Tokens)"]
+    BC1 -->|"Residual Errors"| BC2["Winsorized-L1 Q4 + Bobcat 1.0 Stage 2: 32 KiB L1 IDA* (B=8)"]
+    BC1 -->|"40-bit SipHash-2-4 OK"| WH["Mod-46 Slice LUT -> Wirehair Fountain + SHA-256"]
+    BC2 -->|"40-bit SipHash-2-4 OK"| WH
+```
+
+| Subsystem | Mathematical / Algorithmic Mechanism | Memory & Complexity | Primary Source Anchors |
+| :--- | :--- | :--- | :--- |
+| **1. `26×15` Tile Lattice, `91` `H8` Hubs & Outlier-Pruned Homography** | `1664×960` canvas (`390` `64×64` tiles); `13×7 = 91` interior `32×32` bullseyes (`56` usable `8×8` data cells/tile) with `8` static reference cells + `8` dynamic `H8` Walsh-Hadamard collar cells (`q = 8e + r mod 4096`); multi-scale `Q12` integral-box scan + BFS patch growth (`0/4` outer corners needed); `728`-chip static-collar correlation matcher (`≤ 600×360` heavy defocus); median-relative DLT outlier pruner (`thr = max(2.6, 2.8·med + 0.75)` px) before `13×7` bilinear residual diffusion; Heckbert projective-adjugate partial-crop viewfinder map | Pyramid + peak arena overlaid with steady-state tile/FEC buffers (`4.61 MiB` total RX arena at `1080×768 @ 64 KiB`) | [`build_lattice_tables`](src/airgap_continuous.cpp#L140-L235), [`find_bullseye_candidates`](src/airgap_continuous.cpp#L962-L1290), [`prune_homography_outliers`](src/airgap_continuous.cpp#L1350-L1425), [`assemble_and_index_lattice`](src/airgap_continuous.cpp#L1732-L2215), [`heavy_defocus`](src/airgap_continuous.cpp#L3116-L3430), [`guidance.mjs`](web/guidance.mjs#L13-L90) |
+| **2. Local Rolling-Shutter `H8` Timing & 5-Shell Haar Radiance** | Per-hub `3×3` smoothed `H8` correlation estimates 3-tap exposure weights `(w_{-1}, w_0, w_{+1})` and local noise `ν_h` from the 5 non-adjacent Hadamard rows; superposes 5 zero-mean-nested `Q12` linear-light shells (`S-1` 4-frame DC bands, `Sfar`/`S0` `q mod 3` coarse cells, `S1` `≥ 21 px/tile` quadrant diagonals, `S2` `≥ 42.5 px/tile` `2×2` patch modes `D_{q mod 2}` + checkerboard `C`); `UNIVERSAL` alternates `H16`/`B8` on `S2 Sub1` (`28 B/tile`) against `18 ms` VA-LCD tails, `FAST_IPS_OLED` runs dual-`H16` (`32 B/tile`) | `O(91)` collar correlation (`14`-group tracked window or `512`-group cold search with Cauchy–Schwarz coherence `z`); `6`-level `64×64` integer Haar tree (`4,095` zero-mean modes) | [`local_timing`](src/airgap_continuous.cpp#L2423-L2480), [`render_continuous_frame`](src/airgap_continuous.cpp#L2940-L3114), [`airgap_kernels.hpp`](src/kernels/airgap_kernels.hpp#L16-L68) |
+| **3. Wiener MRC, Cross-Shell / Temporal Turbo-SIC & Winsorized-L1 `Q4`** | Weights each sample by `2 A w_self / max(10⁻⁴, σ² + (A w_interf)²)` and accumulates across captures (`int16_t` `±30,000` on `S-1..S1`, `int8_t` `±127` on `S2`); subtracts re-encoded 28-byte BPSK signs (`slot.tx_bits`) across overlapping exposures (`Sfar ↔ S0`, `S1` neighbor refreshes, `S2 Sub1` forward & ghost checkerboards); two-pass Winsorized-L1 (`3 × mean_0` cap, `Q20`/`Q15` reciprocal, `⌊5 L'/8⌋` clamp to `[-127, +127]`) prevents glare spikes from compressing `Q4` dynamic range | `999,952 B` persistent multi-frame MRC/SIC ring (`307 × 4 × 484 B` coarse + `780 × 2 × 260 B` `S2`); `O(224)` integer calibration (`0` per-bit divisions) | [`wiener_llr_weight_exact`](src/airgap_continuous.cpp#L2573-L2579), [`prep_bobcat_llr_q4_i16`](src/airgap_inner_fec.hpp#L183-L250), [`turbo_sic`](src/airgap_continuous.cpp#L4565-L4845) |
+| **4. Two-Stage `Bobcat 1.0` Zero-Tail Inner FEC & 40-Bit `SipHash-2-4` VTC** | `224`-bit `Bobcat 1.0` (`-DBOBCAT_SLIM_ZT=ON`) Zero-Tail `v = 11` (`2,048`-state, `(04325₈, 06747₈)` with unpunctured weight-9 `g₁`, stride `139 mod 224`) profiles `B8 (224,104, r=6)`, `Boot142 (224,142, r=6)`, `H16 (224,168, r=7)`. **Stage 1:** `O(N)` strict zero-disagreement `BOBCAT_FLAG_GREEDY_ONLY` (`B = 1`, `0` tokens, direct `llr_q4` sign pack into `tx_bits`). **Stage 2:** token-governed (`cost = 20`, `10`-token single-check refund) `BOBCAT_EFFORT_FAST` + `BOBCAT_FLAG_LOW_RAM_32K` (`B = 8`, Griewank `int8_t` half-gap `Cap = 511` + Fano + `64`-syndrome `IDA*`). Callback unwhitens (`"AG1W"`/`"AG1B"`) and checks 40-bit `"AG1M"` `SipHash-2-4` (`P_FA ≤ 2⁻³⁷` per list-8); `q mod 8`-invariant `Boot142` & split `BootFar-A/B` enable zero-epoch-search mid-stream join | Single shared `33,792 B` [`InnerFecWorkspace`](src/airgap_inner_fec.hpp#L172-L180) (`32,768 B` Bobcat L1 arena); per-frame Stage-2 pools `8,000` (`S-1..S0`), `12,000/4,500` (`S1`), `36,000` (`S2`) | [`airgap_inner_fec.hpp`](src/airgap_inner_fec.hpp#L30-L542), [`stage_converged_i16`](src/airgap_continuous.cpp#L4075-L4199), [`stage_converged_s2_224`](src/airgap_continuous.cpp#L4201-L4318) |
+| **5. Gap-Free `mod-46` Fountain Schedule, `Wirehair` & Return ACK** | `consteval` `CompactSliceLut` (`mod-2 / mod-23 / mod-46` CRT counting `s2_crt_a46`) maps surviving data units gap-free to 8-byte slice IDs `(fseq21 << 11) + off`, packed into `B ∈ {8..1024}`-byte `Wirehair` (`WHV3K002`) fountain blocks (`K ≤ 32,776`) over `[64 B "AGP1" manifest || payload]` with `262,144`-bit + `4,096`-ring dedup and whole-file `SHA-256` gate; optional dual-bullseye `8×8` differential Manchester return card (`32b` status + `32b` `"AG1BCNRETURNMAC!"` `SipHash-2-4`, 16-way 4-weakest-bit soft Chase) stops TX automatically | `O(1)` slice lookup (`static_assert`-verified across all 32 schedule states); `< 256 B` stack on `airgap_beacon_render` | [`CompactSliceLut`](src/airgap_inner_fec.hpp#L606-L792), [`airgap_sender.cpp`](src/airgap_sender.cpp#L189-L235), [`airgap_receiver.cpp`](src/airgap_receiver.cpp#L187-L260), [`airgap_common.cpp`](src/airgap_common.cpp#L59-L619) |
+
+> [!TIP]
+> The sections below walk through the same mechanics step by step with small numerical examples; skip them if the summary above is already clear.
+
+---
 
 Suppose the shutter opens halfway through one image and closes halfway through the next. Can you recover anything from that blend?
 
@@ -41,20 +70,20 @@ Suppose error correction elsewhere in frame 0 recovers its checker sign as `+1`.
 <details>
 <summary>Where are those four numbers in the Quick Start images?</summary>
 
-With Universal and the supplied JPEG, start at pixel `(76, 16)`, counting from zero at the top left. Read one color channel at that point, two pixels to the right, two down and two along both axes. Each patch is a solid gray.
+With Universal and the supplied JPEG, start at pixel `(124, 20)`, counting from zero at the top left. Read one color channel at that point, two pixels to the right, two down and two along both axes. Each patch is a solid gray.
 
 | PPM | a | b | c | d |
 | --- | ---: | ---: | ---: | ---: |
-| `frame_00000.ppm` | 179 | 165 | 150 | 165 |
-| `frame_00001.ppm` | 150 | 179 | 165 | 165 |
+| `frame_00000.ppm` | 149 | 132 | 111 | 132 |
+| `frame_00001.ppm` | 111 | 149 | 132 | 132 |
 
-Convert each value `g` to `round(4096 × (g / 255)^2.2)`. The levels 150, 165 and 179 become 1275, 1572 and 1880. Average the two rows in that space to get `(1577.5, 1726, 1423.5, 1572)`.
+Convert each value `g` to `round(4096 × (g / 255)^2.2)`. The levels 111, 132 and 149 become 657, 963 and 1257. Average the two rows in that space to get `(957, 1110, 810, 963)`.
 
-Divide the three differences by `2 × 1946 × 0.155`, including the default display swing and the fine-layer amplitude. You get roughly `+0.511`, `−0.492` and `0`. Averaging the original bytes would model the wrong part of the camera pipeline.
+Divide the three differences by `2 × 1946 × 0.155`, including the default display swing and the fine-layer amplitude. You get roughly `+0.487`, `−0.507` and `0`. Averaging the original bytes would model the wrong part of the camera pipeline.
 
-Tile 1 starts at `(64, 0)`. Within it, `(12, 16)` is in cell column 1, row 2. The [cell order](#how-do-the-layers-fit-in-one-brightness-value) puts that cell at index 17, just after the 16 cells in the first two rows.
+Tile 1 starts at `(64, 0)`. Within it, `(60, 20)` is in cell column 7, row 2. The [cell order](#how-do-the-layers-fit-in-one-brightness-value) puts that cell at index 29.
 
-Our square is its upper-right quadrant, number 1. That gives position `4 × 17 + 1 = 69` in both of the tile's finest codewords. We'll [follow those bytes](#which-blocks-lit-the-four-patches) back to the JPEG.
+Our square is its lower-right quadrant, number 3. That gives position `4 × 29 + 3 = 119` in both of the tile's finest codewords. We'll [follow those bytes](#which-blocks-lit-the-four-patches) back to the JPEG.
 
 </details>
 
@@ -135,7 +164,7 @@ For each tile, the receiver takes timing from a nearby reliable hub and estimate
 <details>
 <summary>Why might a 75% / 25% exposure read as 76% / 24%?</summary>
 
-The [local timing estimator](src/airgap_continuous.cpp#L2295) gives the hub itself twice the weight of each of its eight immediate neighbors. Imagine all nine see the same noiseless blend. The signed scores in receiver units are `0.96 × 0.75 = 0.72` and `0.96 × 0.25 = 0.24`.
+The [local timing estimator](src/airgap_continuous.cpp#L2424) gives the hub itself twice the weight of each of its eight immediate neighbors. Imagine all nine see the same noiseless blend. The signed scores in receiver units are `0.96 × 0.75 = 0.72` and `0.96 × 0.25 = 0.24`.
 
 The receiver estimates noise from the five rows outside the main frame and its two neighbors. It uses a minimum noise estimate of 0.035 and subtracts 45% of that estimate from each neighboring frame's score, stopping at zero. This discourages a small fluctuation from looking like a second exposure.
 
@@ -285,56 +314,48 @@ The ordinary readings become ±56 and the outlier becomes 448. Zeros stay zero. 
 
 ## 6. How do 224 signs become bytes?
 
-AirGap uses a hybrid Reed–Muller and polar code, `RM-Polar`. Of its 256 input positions, some hold information and the rest are **frozen** at zero. Each profile chooses a fixed set of positions and transmits 224 coded signs.
+AirGap encodes every inner unit with [`Bobcat 1.0`](https://github.com/catid/bobcat), a punctured Zero-Tail convolutional code with an inner cyclic redundancy check (CRC). Each profile packs its payload and 40-bit `SipHash-2-4` tag into `k` message bits and emits **224 coded signs**.
 
-| Profile | Information before the check | With the 40-bit check | What fits |
-| --- | ---: | ---: | --- |
-| `B8` | 64 bits | 104 bits | One eight-byte slice or half of a split descriptor with its label |
-| `Boot142` | 102 bits | 142 bits | One transfer descriptor |
-| `H16` | 128 bits | 168 bits | Two consecutive eight-byte slices |
+| Profile | Payload before the tag | With the 40-bit tag (`k`) | Inner CRC (`r`) | Trellis steps (`k + r + 11`) | What fits |
+| --- | ---: | ---: | ---: | ---: | --- |
+| `B8` | 64 bits | 104 bits | 6 bits | 121 | One eight-byte slice or half of a split descriptor with its label |
+| `Boot142` | 102 bits | 142 bits | 6 bits | 159 | One complete transfer descriptor |
+| `H16` | 128 bits | 168 bits | 7 bits | 186 | Two consecutive eight-byte slices |
 
-The sender appends the low 40 bits of a keyed `SipHash-2-4` result. It then whitens the information and check bits by XORing them with a reproducible bit stream. Whitening helps keep a file full of identical bytes from producing the same visual pattern everywhere.
+The sender appends the low 40 bits of a keyed `SipHash-2-4` tag (`"AG1M"`), then XOR-whitens all `k` bits with a counter stream (`"AG1W"` for data, `"AG1B"` for descriptors). Whitening prevents a file full of zeros or repeated headers from drawing static visual stripes on the display.
 
-### What does the polar transform do?
+### What does the Zero-Tail convolutional encoder do?
 
-Start with four bits `(a, b, c, d)`. For each pair, XOR the right bit into the left. Repeat with pairs two positions apart.
+Bobcat first appends `r` inner CRC bits (initialized to zero) so the decoder can reject almost all wrong trellis paths before running `SipHash-2-4`. It then feeds the `k + r` bits, followed by **11 zero bits**, through an 11-bit shift register (`2,048` states). The 11 trailing zeros return the register to state zero at the end of the block.
+
+At each step `t`, two tap masks (`04325` and `06747` in octal) XOR subsets of the current bit and the 11 memory bits to emit two parity legs:
 
 ```text
-Input             a              b       c       d
-Distance 1        a⊕b            b       c⊕d     d
-Distance 2        a⊕b⊕c⊕d        b⊕d     c⊕d     d
+Leg 0 (04325_8)   boundary-tapered puncturing drops 2T − 224 outputs
+Leg 1 (06747_8)   weight-9 anchor leg, kept on all T steps
 ```
 
-With `(0, 1, 1, 0)` this gives `(0, 1, 1, 0)`. Change just `d` to 1 and the result becomes `(1, 0, 0, 1)`. That one input bit affects every output.
+Keeping all `T` outputs of the weight-9 anchor leg preserves strong local error detection even at `H16`'s rate `168 / 224 = 3/4`. The `224` surviving bits are interleaved across the unit at wire positions `(139 × j) mod 224` (`gcd(139, 224) = 1`) so a localized specular reflection spreads across distant trellis steps instead of erasing consecutive transitions. Bit `0` renders as `+1` and bit `1` renders as `−1`.
 
-The choice of information positions determines how far a change spreads. AirGap fills them in increasing order, least significant bit first within each whitened byte. It then applies the transform at distances 1, 2, 4, …, 128.
+### How does the two-stage decoder stay fast on clean frames?
 
-The last 32 inputs are frozen. Since the transform only adds from right to left, the last 32 outputs are zero too. Leaving them off is **tail shortening**.
+Running a 2,048-state list trellis on all `780` `S2` units of a sharp frame would waste budget on units that already have zero bit errors. AirGap therefore decodes each unit in two stages inside a single `32,768 B` L1-resident scratch buffer:
 
-Displayed position `p` reads output `(93p + 17) mod 224`. A zero becomes +1 and a one becomes −1.
-
-The receiver undoes this permutation and inserts strong positive scores of 4096 for the known tail. A missed sign elsewhere gets a score of zero.
-
-### How does the decoder choose among plausible answers?
-
-First it tries a single path through the code tree, using each decision to combine the remaining scores. A run of frozen bits, a run of information bits, a repetition code or a single parity check can be solved as a group. This is fast simplified successive cancellation (**Fast-SSC**).
-
-If the first candidate fails its check, the receiver can retry with up to eight paths (**Fast-SSCL**) when enough reliable signs and retry budget remain. It favors paths that disagree least with reliable observations. A wrong decision early in one path may still be corrected on another.
-
-Suppose a check requires an even number of ones but the hard decisions are `1 0 1 1`. If the magnitudes are `80 70 3 45`, the cheapest way to fix the parity is to flip the third bit. A list can also keep alternatives in case that locally cheap choice is wrong.
+1. **Stage 1 (`BOBCAT_FLAG_GREEDY_ONLY`, 1 check, 0 escalation tokens):** Quantizes nonzero observations to `±80` in `Q4` and runs Bobcat's `O(N)` strict zero-disagreement shift-register solver. Because leg `1` and unpunctured leg-`0` positions determine the register trajectory directly, a clean unit resolves in a single linear pass with zero trellis memory traffic—and packs its 28-byte re-encoded BPSK signs directly from the `llr_q4` sign bits for Turbo-SIC.
+2. **Stage 2 (`BOBCAT_EFFORT_FAST` + `BOBCAT_FLAG_LOW_RAM_32K`, up to 8 checks):** If Stage 1 rejects and the shell's escalation token pool has `20` tokens available (`8,000` for `S-1..S0`, `12,000` or `4,500` for `S1`, `36,000` for `S2`), AirGap calibrates Winsorized-L1 `Q4` LLRs and invokes Bobcat's compact L1 solver. Bobcat probes a sequential Fano (1963) walk on high-reliability blocks, or builds a Griewank-checkpointed `0x80`-biased `int8_t` half-gap detour graph (`Cap = 511`) and enumerates up to **8 inner-CRC-valid candidates** in non-decreasing metric order via `64`-syndrome min-plus Korf `IDA*`. When the first candidate passes `SipHash-2-4` (`verify_calls ≤ 1`), `10` tokens are refunded to the shell pool.
 
 <details>
 <summary>What exactly does a successful check establish?</summary>
 
-The receiver reverses whitening and recomputes the tag. For data, the tag input includes the payload, its bit length, a domain label, the eight-bit session epoch, the canonical 12-bit frame number, the shell, the word index and the inner profile. The canonical frame for `S-1` is the start of its four-frame group.
+Inside Bobcat's `verify_cb`, the receiver reverses `"AG1W"` (or `"AG1B"`) whitening and recomputes the 40-bit `"AG1M"` `SipHash-2-4` tag. For data, the tag context binds the payload, its bit length, domain `0x10`, the eight-bit session epoch, the canonical 12-bit frame number, the shell, the unit index and the inner profile (`B8` or `H16`). The canonical frame for `S-1` is the start of its four-frame group.
 
-The sender uses separate keys for data checks, bootstrap checks and their whitening streams. The keys are built in, so **anyone with the codec can generate valid units**. Use separate encryption for privacy and a trusted signature when the sender's identity matters.
+The four subkeys are derived at compile time from `"AG1PUBKEY2026V1!"`, so **anyone with the codec can generate valid units**. Encrypt confidential files before sending and use a digital signature when sender identity matters.
 
-If each wrong candidate's tag is uniform over 40 bits relative to the expected tag, its match probability is `2^-40`. For **one list of up to eight checks**, the union bound gives at most `8 × 2^-40 = 2^-37`. Count checks from single-path attempts, retries, other timing hypotheses and later captures separately under the same [mathematical assumptions](math.md#6-what-is-the-false-accept-bound).
+If each wrong candidate's tag is uniform over 40 bits relative to the expected tag, its match probability is `2^-40`. For **one Stage-2 list of up to eight checks**, the union bound gives at most `8 × 2^-40 = 2^-37`. Count checks from Stage-1 probes, Stage-2 escalations, other timing hypotheses and later captures separately under the [false-accept model](math.md#6-what-is-the-false-accept-bound).
 
 </details>
 
-[Information masks and checks](src/kernels/airgap_v4_polar.hpp) · [Encoding and decoding the display](src/airgap_continuous.cpp)
+[Inner framing and slice tables](src/airgap_inner_fec.hpp) · [Two-stage decoding and SIC](src/airgap_continuous.cpp#L4075-L4318)
 
 ## 7. How can you start in the middle?
 
@@ -385,8 +406,8 @@ The sender starts with a 64-byte manifest followed by the exact file bytes. All 
 
 | Byte offsets | Contents |
 | --- | --- |
-| 0–3 | ASCII `AGP4` |
-| 4–7 | Format byte `4`, display profile, session epoch, zero |
+| 0–3 | ASCII `AGP1` |
+| 4–7 | Format byte `1`, display profile, session epoch, zero |
 | 8–15 | File length, excluding the manifest |
 | 16–47 | SHA-256 of the file bytes |
 | 48–63 | Sanitized name, at most 15 bytes plus a terminating zero |
@@ -418,13 +439,13 @@ Wirehair builds intermediate blocks and combines them into repairs. The seed, me
 
 ### Which blocks lit the four patches?
 
-Each frame `t` reserves **2,048 addresses for eight-byte slices**, starting at `2048 × (t mod 2²¹)`. The [address calculation](src/kernels/airgap_v4_polar.hpp#L1413) uses 21 bits of the frame number and 11 bits for the offset. The address range repeats after `2^21` frame numbers (2,097,152 frames).
+Each frame `t` reserves **2,048 addresses for eight-byte slices**, starting at `2048 × (t mod 2²¹)`. The [address calculation](src/airgap_inner_fec.hpp#L781-L792) uses 21 bits of the frame number and 11 bits for the offset. The address range repeats after `2^21` frame numbers (2,097,152 frames).
 
 The sender fills a consecutive prefix of the range and leaves the rest unused. `S-1` deliberately reuses the first frame's slice addresses throughout each group of four frames. For example, frames 0 through 3 share the same `S-1` addresses even as the other shells advance.
 
 In Universal frame 0, two slices go to `S-1` and sixteen go to `Sfar`. Of the 195 pairs in `S1`, eleven carry descriptors and the other 184 take two slices each. That puts the first `S2` data word at `2 + 16 + 184 × 2 = 386`.
 
-Tile 0 has a descriptor in `Sub0`, so tile 1 gets that first data word. Here are the actual slices for the [four patches](#1-read-two-signs-by-hand). Each row produces a whole codeword, and the example reads sign 69 of each.
+Tile 0 has a descriptor in `Sub0`, so tile 1 gets that first data word. Here are the actual slices for the [four patches](#1-read-two-signs-by-hand). Each row produces a whole codeword, and the example reads sign 119 of each.
 
 | Frame | Tile 1 word | Slice numbers | First eight bytes, hex |
 | --- | --- | --- | --- |
@@ -470,19 +491,19 @@ AirGap checks the reconstructed manifest, length, profile and session epoch, the
 <details>
 <summary>What does the sender see when the photo arrives?</summary>
 
-The receiver can draw a [return card](src/airgap_common.cpp#L531) with two bullseyes and an 8 × 8 array of bits between them. Each bit is a pair of patches. A brighter left patch means one, a brighter right patch means zero.
+The receiver can draw a [return card](src/airgap_common.cpp#L532-L619) with two bullseyes and an 8 × 8 array of bits between them. Each bit is a pair of patches. A brighter left patch means one, a brighter right patch means zero.
 
-Start at the top left and read across each row, least significant bit first. The first four rows form a status word. For the sample JPEG with Universal and the default seed, the word changes from `0x5252a514` while locked and receiving to `0x2daaa534` on completion.
+Start at the top left and read across each row, least significant bit first. The first four rows form a status word. For the sample JPEG with Universal and the default seed, the word changes from `0x5252a511` while locked and receiving to `0x2daaa531` on completion.
 
 | Bits | Meaning | Completed photo |
 | --- | --- | --- |
-| 0–3 | Format | `4` |
+| 0–3 | Format | `1` |
 | 4, 5 | Locked, done | `1, 1` |
 | 6–7 | Display profile | `0` for Universal |
 | 8–15 | Fixed marker | `0xa5` |
 | 16–31 | Short identifier | First two digest bytes `2d aa` |
 
-Before completion the identifier is zero until the fountain starts, then the low 16 bits of the seed. The last four rows hold a 32-bit `SipHash-2-4` check of the status word. The [reader](src/airgap_common.cpp#L386) can try all 16 assignments to the four least certain bits.
+Before completion the identifier is zero until the fountain starts, then the low 16 bits of the seed. The last four rows hold a 32-bit `SipHash-2-4` check of the status word (`"AG1BCNRETURNMAC!"`). The [reader](src/airgap_common.cpp#L197-L465) can try all 16 assignments to the four least certain bits.
 
 The file receiver checks the full digest. The sender sees only the short identifier, so the return card is a stop signal with limited protection against a mistaken match.
 

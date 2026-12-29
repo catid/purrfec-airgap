@@ -1,5 +1,5 @@
 /*
- * purrfec-airgap (AIRGAP_4.0) — Internal Shared Helpers, Filename Sanitizer & Arena Structures
+ * purrfec-airgap (AIRGAP_1.0) — Internal Shared Helpers, Filename Sanitizer & Arena Structures
  * Copyright (c) 2026 Christopher A. Taylor.  All rights reserved.
  * SPDX-License-Identifier: BSD-3-Clause
  */
@@ -8,8 +8,8 @@
 #define PURRFEC_AIRGAP_INTERNAL_HPP
 
 #include "airgap/airgap.h"
+#include "airgap_inner_fec.hpp"
 #include "kernels/airgap_kernels.hpp"
-#include "kernels/airgap_v4_polar.hpp"
 #include "wirehair/wirehair_v3.h"
 
 #include <cmath>

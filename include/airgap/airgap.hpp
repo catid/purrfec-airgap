@@ -1,5 +1,5 @@
 /*
- * purrfec-airgap (AIRGAP_4.0) — Header-Only C++20 Wrapper Over Strict C99 ABI
+ * purrfec-airgap (AIRGAP_1.0) — Header-Only C++20 Wrapper Over Strict C99 ABI
  * Copyright (c) 2026 Christopher A. Taylor.  All rights reserved.
  * SPDX-License-Identifier: BSD-3-Clause
  */

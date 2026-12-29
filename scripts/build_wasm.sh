@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# purrfec-airgap (AIRGAP_4.0) — Freestanding Zero-Import Pure-Continuous WebAssembly Builder
+# purrfec-airgap (AIRGAP_1.0) — Freestanding Zero-Import Pure-Continuous WebAssembly Builder
 # Builds:
-#   <out_dir>/purrfec_airgap_simd128.wasm  (W3C WebAssembly SIMD128, ~163 KiB Brotli, 0 imports)
-#   <out_dir>/purrfec_airgap_scalar.wasm   (Portable wasm32 scalar fallback, ~133 KiB Brotli, 0 imports)
+#   <out_dir>/purrfec_airgap_simd128.wasm  (W3C WebAssembly SIMD128, <= 220 KiB Brotli, 0 imports)
+#   <out_dir>/purrfec_airgap_scalar.wasm   (Portable wasm32 scalar fallback, <= 180 KiB Brotli, 0 imports)
 #
 # Usage: scripts/build_wasm.sh [out_dir]
 set -euo pipefail
@@ -24,6 +24,18 @@ else
   exit 1
 fi
 WIREHAIR_DIR="$(cd "${WIREHAIR_DIR}" && pwd)"
+
+if [[ -n "${AIRGAP_BOBCAT_DIR:-}" ]]; then
+  BOBCAT_DIR="${AIRGAP_BOBCAT_DIR}"
+elif [[ -d "${REPO_ROOT}/../bobcat" ]]; then
+  BOBCAT_DIR="${REPO_ROOT}/../bobcat"
+elif [[ -d "${REPO_ROOT}/build/_deps/bobcat-src" ]]; then
+  BOBCAT_DIR="${REPO_ROOT}/build/_deps/bobcat-src"
+else
+  echo "ERROR: BOBCAT_DIR not found (set AIRGAP_BOBCAT_DIR or run CMake FetchContent first)." >&2
+  exit 1
+fi
+BOBCAT_DIR="$(cd "${BOBCAT_DIR}" && pwd)"
 
 if [[ -z "${WASI_SYSROOT:-}" ]]; then
   if [[ -n "${WASI_SDK_PATH:-}" && -d "${WASI_SDK_PATH}/share/wasi-sysroot" ]]; then
@@ -171,9 +183,12 @@ build_variant() {
 
   local wirehair_defs=(-DWIREHAIR_STATIC)
   local airgap_defs=(-DAIRGAP_STATIC)
+  local airgap_inc=(-I"${REPO_ROOT}/include" -I"${REPO_ROOT}/src" -I"${WIREHAIR_DIR}/include" -I"${BOBCAT_DIR}/include")
+  local bobcat_defs=(-DBOBCAT_BUILDING -DBOBCAT_STATIC -DBOBCAT_SLIM_ZT=1 -DBOBCAT_HAS_WASM32=1 -DBOBCAT_HAS_TU_TARGET_FLAGS=1)
   if [[ "${mode}" == "simd128" ]]; then
     wirehair_defs+=(-DWH3_BUILD_WASM_SIMD128=1)
     airgap_defs+=(-DAIRGAP_HAS_WASM_SIMD128=1)
+    bobcat_defs+=(-DBOBCAT_HAS_FEC_WASM_SIMD128=1)
   fi
 
   local pids=()
@@ -202,22 +217,42 @@ build_variant() {
       -c "${WIREHAIR_DIR}/codec/v3/kernels/wh3_kernels_wasm_simd128.cpp" -o "${objdir}/wh3_simd128.o"
   fi
 
-  # 3. purrfec-airgap Pure-Continuous AIRGAP_4.0 (5 scalar + 1 SIMD128 TUs)
+  # 3. Bobcat 1.0 slim <= 32 KiB L1 Zero-Tail inner FEC
+  local bc_api_flags=("${COMMON_FLAGS[@]}")
+  if [[ "${mode}" == "simd128" ]]; then
+    bc_api_flags=("${HOT_FLAGS[@]}")
+  fi
+  run_bg "${CLANGXX_BIN}" "${bc_api_flags[@]}" -std=c++20 -fno-rtti -mno-simd128 \
+    "${bobcat_defs[@]}" -I"${BOBCAT_DIR}/include" -I"${BOBCAT_DIR}/src/fec" \
+    -c "${BOBCAT_DIR}/src/fec/api.cpp" -o "${objdir}/bc_api.o"
+  if [[ "${mode}" == "simd128" ]]; then
+    run_bg "${CLANGXX_BIN}" "${HOT_FLAGS[@]}" -std=c++20 -fno-rtti -msimd128 \
+      "${bobcat_defs[@]}" -I"${BOBCAT_DIR}/include" -I"${BOBCAT_DIR}/src/fec" \
+      -x c++ -c "${BOBCAT_DIR}/src/fec/bobcat_fec_wasm_simd128.inl" -o "${objdir}/bc_simd128.o"
+  else
+    run_bg "${CLANGXX_BIN}" "${COMMON_FLAGS[@]}" -std=c++20 -fno-rtti -mno-simd128 \
+      "${bobcat_defs[@]}" -I"${BOBCAT_DIR}/include" -I"${BOBCAT_DIR}/src/fec" \
+      -c "${BOBCAT_DIR}/src/fec/bobcat_fec_scalar.cpp" -o "${objdir}/bc_scalar.o"
+  fi
+
+  # 4. purrfec-airgap Pure-Continuous AIRGAP_1.0 (5 scalar + 1 SIMD128 TUs)
   for au in airgap_common airgap_sender; do
     run_bg "${CLANGXX_BIN}" "${COMMON_FLAGS[@]}" -std=c++20 -fno-rtti -mno-simd128 \
-      "${airgap_defs[@]}" \
-      -I"${REPO_ROOT}/include" -I"${REPO_ROOT}/src" -I"${WIREHAIR_DIR}/include" \
+      "${airgap_defs[@]}" "${airgap_inc[@]}" \
       -c "${REPO_ROOT}/src/${au}.cpp" -o "${objdir}/airgap_${au//\//_}.o"
   done
+  local ag_hot_flags=("${HOT_FLAGS[@]}")
+  if [[ "${mode}" == "scalar" ]]; then
+    ag_hot_flags=("${COMMON_FLAGS[@]}")
+  fi
   for au in airgap_receiver airgap_continuous kernels/airgap_kernels_scalar; do
-    run_bg "${CLANGXX_BIN}" "${HOT_FLAGS[@]}" -std=c++20 -fno-rtti -mno-simd128 \
-      "${airgap_defs[@]}" \
-      -I"${REPO_ROOT}/include" -I"${REPO_ROOT}/src" -I"${WIREHAIR_DIR}/include" \
+    run_bg "${CLANGXX_BIN}" "${ag_hot_flags[@]}" -std=c++20 -fno-rtti -mno-simd128 \
+      "${airgap_defs[@]}" "${airgap_inc[@]}" \
       -c "${REPO_ROOT}/src/${au}.cpp" -o "${objdir}/airgap_${au//\//_}.o"
   done
   if [[ "${mode}" == "simd128" ]]; then
     run_bg "${CLANGXX_BIN}" "${HOT_FLAGS[@]}" -std=c++20 -fno-rtti -msimd128 \
-      "${airgap_defs[@]}" -I"${REPO_ROOT}/include" -I"${REPO_ROOT}/src" \
+      "${airgap_defs[@]}" "${airgap_inc[@]}" \
       -c "${REPO_ROOT}/src/kernels/airgap_kernels_wasm_simd128.cpp" -o "${objdir}/airgap_k_wasm_simd128.o"
   fi
 

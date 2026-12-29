@@ -1,12 +1,10 @@
 /*
- * purrfec-airgap (AIRGAP_4.0) — Baseline Portable Scalar DSP Kernels & Dispatch
+ * purrfec-airgap (AIRGAP_1.0) — Baseline Portable Scalar DSP Kernels & Dispatch
  * Copyright (c) 2026 Christopher A. Taylor.  All rights reserved.
  * SPDX-License-Identifier: BSD-3-Clause
  */
 
 #include "airgap_kernels.hpp"
-#include "airgap_dpw_common.hpp"
-#include "airgap_v4_polar.hpp"
 
 namespace airgap::kernels {
 namespace {
@@ -115,7 +113,6 @@ static const KernelTable kScalarTable = {
     &dpw_tree64_batch_scalar,
     &pyr_down2x_q12_scalar,
     &resample_tile56_q12_scalar,
-    &airgap::v4inner::v4_polar16_decode_impl,
 };
 
 #if defined(AIRGAP_HAS_AVX2)

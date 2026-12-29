@@ -1,10 +1,10 @@
 /*
- * purrfec-airgap (AIRGAP_4.0) — Zero-Dependency ESM Wrapper for Freestanding Pure-Continuous WASM
+ * purrfec-airgap (AIRGAP_1.0) — Zero-Dependency ESM Wrapper for Freestanding Pure-Continuous WASM
  * Copyright (c) 2026 Christopher A. Taylor.  All rights reserved.
  * SPDX-License-Identifier: BSD-3-Clause
  */
 
-export const AIRGAP_ABI_VERSION = 4;
+export const AIRGAP_ABI_VERSION = 1;
 export const AIRGAP_DEFAULT_WIDTH = 1664;
 export const AIRGAP_DEFAULT_HEIGHT = 960;
 export const AIRGAP_TILES_TOTAL = 390;
@@ -664,7 +664,7 @@ export class AirgapModule {
     }
     for (const name of REQUIRED_EXPORTS) {
       if (!(name in instance.exports)) {
-        throw new Error(`Missing required AIRGAP_4.0 WASM export: ${name}`);
+        throw new Error(`Missing required AIRGAP_1.0 WASM export: ${name}`);
       }
     }
     this.exports = instance.exports;

@@ -1,11 +1,11 @@
 /*
- * purrfec-airgap (AIRGAP_4.0) — Unit, Hostile ABI, Cross-ISA Parity, Zero-Alloc & 100k Fuzz Suite
+ * purrfec-airgap (AIRGAP_1.0) — Unit, Hostile ABI, Cross-ISA Parity, Zero-Alloc & 100k Fuzz Suite
  * Copyright (c) 2026 Christopher A. Taylor.  All rights reserved.
  * SPDX-License-Identifier: BSD-3-Clause
  */
 
 #include "airgap/airgap.hpp"
-#include "../src/kernels/airgap_v4_polar.hpp"
+#include "../src/airgap_inner_fec.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -130,9 +130,9 @@ static uint64_t next_rng(uint64_t &s) noexcept {
 
 // 1. ABI Layout, Hostile Config & Round-6 Workspace-Overlap / Pre-Check Clobber Suite
 static void test_abi_and_hostile_contracts() {
-  CHECK(airgap_abi_version() == 4u);
+  CHECK(airgap_abi_version() == 1u);
   CHECK(airgap_abi_version() == AIRGAP_ABI_VERSION);
-  CHECK(std::strcmp(airgap_version_string(), "4.0.1") == 0);
+  CHECK(std::strcmp(airgap_version_string(), "1.0.0") == 0);
   airgap_config_init(nullptr); // Safe no-op on nullptr
 
   const uint32_t mask = airgap_available_backends();
@@ -296,7 +296,7 @@ static void test_abi_and_hostile_contracts() {
           AIRGAP_ERR_INVALID_ARG);
     CHECK(airgap_receiver_copy_payload(rx, dummy_img.data(), dummy_img.size(), &out_b) == AIRGAP_NEED_MORE);
   }
-  std::printf("  [PASS] ABI v4 Layout, Hostile Configs, NaN/Inf & R6 Overlap/Non-Clobber Contracts\n");
+  std::printf("  [PASS] ABI v1 Layout, Hostile Configs, NaN/Inf & R6 Overlap/Non-Clobber Contracts\n");
 }
 
 // 2. [R6-AIR-01] Filename Sanitization Across Path Traversal, Drive Prefixes, ANSI CSI/OSC & Control Bytes
@@ -871,6 +871,162 @@ static void test_tilted_portrait_1080x1920_and_fseq_jump() {
   }
 }
 
+// 5c. Close-Up Mobile 768x768 15.9% Partial-Crop Regression (Static fseq=0 + Streaming 7,438 Blocks)
+static void test_closeup_768_partial_crop_static_and_streaming() {
+  constexpr uint32_t cam_w = 768u, cam_h = 768u;
+  constexpr size_t kSecretPhotoBytes = 59437u; // 59,437 B + 64 B manifest = 59,501 B -> exact 7,438 x 8 B blocks!
+  std::vector<uint8_t> payload(kSecretPhotoBytes);
+  uint64_t rng = 0x43524F5037363831ULL;
+  for (auto &b : payload) b = static_cast<uint8_t>(next_rng(rng) & 0xFFu);
+
+  airgap_config_t scfg = airgap::default_config(AIRGAP_DISPLAY_UNIVERSAL, AIRGAP_BACKEND_AUTO);
+  scfg.max_transfer_bytes = 131072u;
+  size_t sws_n = 0u;
+  CHECK(airgap_sender_workspace_size(&scfg, payload.size(), &sws_n) == AIRGAP_OK);
+  AlignedBuf sws(sws_n);
+  airgap::SenderView sender;
+  CHECK(sender.init(scfg, payload, "secretphoto.jpg", sws.span()) == AIRGAP_OK);
+
+  airgap_manifest_t sman{};
+  CHECK(sender.manifest(sman) == AIRGAP_OK);
+  CHECK(sman.total_blocks == 7438u && sman.block_bytes == 8u);
+
+  airgap_config_t rcfg_auto = airgap::default_config(AIRGAP_DISPLAY_UNIVERSAL, AIRGAP_BACKEND_AUTO);
+  rcfg_auto.max_camera_width = cam_w;
+  rcfg_auto.max_camera_height = cam_h;
+  rcfg_auto.max_transfer_bytes = 131072u;
+  size_t rws_n = 0u;
+  CHECK(airgap_receiver_workspace_size(&rcfg_auto, &rws_n) == AIRGAP_OK);
+  AlignedBuf rws_auto(rws_n), rws_scal(rws_n);
+  airgap::ReceiverView rx_auto, rx_scal;
+  CHECK(rx_auto.init(rcfg_auto, rws_auto.span()) == AIRGAP_OK);
+  airgap_config_t rcfg_scal = rcfg_auto;
+  rcfg_scal.backend = AIRGAP_BACKEND_SCALAR;
+  CHECK(rx_scal.init(rcfg_scal, rws_scal.span()) == AIRGAP_OK);
+
+  std::vector<uint8_t> tx_gray(static_cast<size_t>(AIRGAP_DEFAULT_WIDTH) * AIRGAP_DEFAULT_HEIGHT, 0u);
+  std::vector<uint8_t> cam_rgba(static_cast<size_t>(cam_w) * cam_h * 4u, 255u);
+  std::vector<uint8_t> dark_rgba(cam_rgba.size(), 16u);
+  std::vector<uint8_t> rec(payload.size());
+
+  auto sample_view = [&](float ox, float oy, float rot_rad, float px_per_tile) {
+    const int dw = static_cast<int>(AIRGAP_DEFAULT_WIDTH);
+    const int dh = static_cast<int>(AIRGAP_DEFAULT_HEIGHT);
+    const float scale = 64.0f / px_per_tile;
+    const float cr = std::cos(rot_rad), sr = std::sin(rot_rad);
+    const float gain = (225.0f - 30.0f) / (252.0f - 28.0f);
+    for (uint32_t v = 0u; v < cam_h; ++v) {
+      const float dv = static_cast<float>(v) - 383.5f;
+      for (uint32_t u = 0u; u < cam_w; ++u) {
+        const float du = static_cast<float>(u) - 383.5f;
+        const float sx = ox + scale * (cr * du - sr * dv);
+        const float sy = oy + scale * (sr * du + cr * dv);
+        float dn = 24.0f;
+        if (sx >= -0.5f && sy >= -0.5f && sx <= static_cast<float>(dw) - 0.5f && sy <= static_cast<float>(dh) - 0.5f) {
+          const float cx = std::clamp(sx, 0.0f, static_cast<float>(dw - 1));
+          const float cy = std::clamp(sy, 0.0f, static_cast<float>(dh - 1));
+          const int x0 = static_cast<int>(cx), y0 = static_cast<int>(cy);
+          const int x1 = std::min(x0 + 1, dw - 1), y1 = std::min(y0 + 1, dh - 1);
+          const float fx = cx - static_cast<float>(x0), fy = cy - static_cast<float>(y0);
+          const float raw_dn =
+              (1.0f - fy) * ((1.0f - fx) * tx_gray[static_cast<size_t>(y0) * dw + x0] + fx * tx_gray[static_cast<size_t>(y0) * dw + x1]) +
+                      fy  * ((1.0f - fx) * tx_gray[static_cast<size_t>(y1) * dw + x0] + fx * tx_gray[static_cast<size_t>(y1) * dw + x1]);
+          dn = 30.0f + (raw_dn - 28.0f) * gain;
+        }
+        const uint8_t q = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(dn)), 0, 255));
+        const size_t idx = (static_cast<size_t>(v) * cam_w + u) * 4u;
+        cam_rgba[idx + 0u] = q;
+        cam_rgba[idx + 1u] = q;
+        cam_rgba[idx + 2u] = q;
+        cam_rgba[idx + 3u] = 255u;
+      }
+    }
+  };
+
+  // Part A: Static paused fseq = 0 under exact top-right 16-bullseye / ~64-tile (~16%) crop (cornerMask == 546, hdrBotOk == 0)
+  {
+    ZeroAllocScope no_alloc;
+    CHECK(sender.render_frame(0u, AIRGAP_PIXFMT_GRAY8, tx_gray, AIRGAP_DEFAULT_WIDTH) == AIRGAP_OK);
+    sample_view(1438.0f, 240.0f, 0.02f, 83.5f);
+    airgap_frame_stats_t st{};
+    for (uint32_t rep = 0u; rep < 10u; ++rep) {
+      CHECK(rx_auto.ingest_frame(AIRGAP_PIXFMT_RGBA8, cam_rgba.data(), cam_w, cam_h, cam_w * 4u, &st) == AIRGAP_NEED_MORE);
+    }
+    airgap_receiver_diagnostics_t dg{};
+    CHECK(rx_auto.diagnostics(dg) == AIRGAP_OK);
+    CHECK(st.anchors_detected == 16u);
+    CHECK(dg.corner_mask == 546u);
+    CHECK(dg.hdr_top_ok == 1u && dg.hdr_mid_ok == 1u && dg.hdr_bot_ok == 0u);
+    CHECK(dg.hdr_phases_valid == 1u && dg.hdr_phase0_fseq == 0u && dg.fseq_delta == 0);
+    CHECK(st.measured_px_per_tile > 80.0 && st.measured_px_per_tile < 87.0);
+    CHECK(dg.reproj_rms_px <= 0.35);
+    CHECK(dg.level_snr_db[2] == 0.0 && dg.level_decoded_total[2] == 0u); // S0 inactive on fseq % 3 == 0!
+    CHECK(st.unique_blocks_collected > 200u && st.unique_blocks_collected <= 1708u);
+    CHECK(dg.level_rejected_total[0] == 0u);
+    const uint32_t per_shell_sum =
+        dg.level_rejected_total[1] + dg.level_rejected_total[2] + dg.level_rejected_total[3] +
+        dg.level_rejected_total[4] + dg.level_rejected_total[5];
+    CHECK(dg.level_rejected_total[0] == per_shell_sum);
+
+    // Lock-loss frame must clear per-frame diagnostics (lock_mode, tiles_visible, corner_mask, hdr_*_ok) cleanly!
+    airgap_frame_stats_t st_dark{};
+    CHECK(rx_auto.ingest_frame(AIRGAP_PIXFMT_RGBA8, dark_rgba.data(), cam_w, cam_h, cam_w * 4u, &st_dark) == AIRGAP_NEED_MORE);
+    CHECK(st_dark.anchors_detected == 0u);
+    CHECK(rx_auto.diagnostics(dg) == AIRGAP_OK);
+    CHECK(dg.lock_mode == AIRGAP_LOCK_NONE && dg.corner_mask == 0u && dg.tiles_visible == 0u && dg.hdr_phases_valid == 0u);
+  }
+
+  // Part B: Streaming fseq = 0..N under the exact same 768x768 15.9% crop (with gentle hand pan & SIMD == Scalar parity)
+  {
+    ZeroAllocScope no_alloc;
+    CHECK(rx_auto.reset() == AIRGAP_OK);
+    CHECK(rx_scal.reset() == AIRGAP_OK);
+    bool done_auto = false, done_scal = false;
+    uint32_t frames_used = 0u;
+    for (uint32_t f = 0u; f < 44u && (!done_auto || !done_scal); ++f) {
+      CHECK(sender.render_frame(f, AIRGAP_PIXFMT_GRAY8, tx_gray, AIRGAP_DEFAULT_WIDTH) == AIRGAP_OK);
+      const float pan_x = 1438.0f - 22.0f * std::sin(static_cast<float>(f) * 0.25f);
+      const float pan_y = 240.0f  + 18.0f * std::cos(static_cast<float>(f) * 0.21f);
+      sample_view(pan_x, pan_y, 0.02f, 83.5f);
+
+      airgap_frame_stats_t st_a{}, st_s{};
+      const airgap_status_t rc_a = rx_auto.ingest_frame(AIRGAP_PIXFMT_RGBA8, cam_rgba.data(), cam_w, cam_h, cam_w * 4u, &st_a);
+      const airgap_status_t rc_s = rx_scal.ingest_frame(AIRGAP_PIXFMT_RGBA8, cam_rgba.data(), cam_w, cam_h, cam_w * 4u, &st_s);
+      CHECK(rc_a == AIRGAP_NEED_MORE || rc_a == AIRGAP_COMPLETE);
+      CHECK(rc_s == rc_a);
+      CHECK(st_a.anchors_detected == st_s.anchors_detected);
+      CHECK(st_a.units_decoded_this_frame == st_s.units_decoded_this_frame);
+      CHECK(st_a.unique_blocks_collected == st_s.unique_blocks_collected);
+
+      airgap_receiver_diagnostics_t dg{};
+      CHECK(rx_auto.diagnostics(dg) == AIRGAP_OK);
+      CHECK(dg.hdr_bot_ok == 0u);
+      if (f > 0u && rc_a == AIRGAP_NEED_MORE) {
+        CHECK(dg.fseq_delta == 1);
+      }
+      const uint32_t per_shell_sum =
+          dg.level_rejected_total[1] + dg.level_rejected_total[2] + dg.level_rejected_total[3] +
+          dg.level_rejected_total[4] + dg.level_rejected_total[5];
+      CHECK(dg.level_rejected_total[0] == per_shell_sum);
+
+      ++frames_used;
+      if (rc_a == AIRGAP_COMPLETE) done_auto = true;
+      if (rc_s == AIRGAP_COMPLETE) done_scal = true;
+    }
+    CHECK(done_auto && done_scal);
+    airgap_receiver_diagnostics_t dg_fin{};
+    CHECK(rx_auto.diagnostics(dg_fin) == AIRGAP_OK);
+    CHECK(dg_fin.level_decoded_total[2] > 180u); // S0 decoded cleanly across fseq % 3 != 0 frames!
+    CHECK(dg_fin.level_rejected_total[0] <= 16u);
+
+    size_t out_n = 0u;
+    CHECK(rx_auto.copy_payload(rec, out_n) == AIRGAP_OK && out_n == payload.size());
+    CHECK(std::memcmp(rec.data(), payload.data(), out_n) == 0);
+    std::printf("  [PASS] Close-Up 768x768 15.9%% Crop (16/91 Bullseyes, 83.5 px/tile, mask=546, 7,438 Blocks in %u Frames): SIMD == Scalar Clean\n",
+                frames_used);
+  }
+}
+
 // Helper: draw synthetic 1:1:3:1:1 adversarial bullseyes into a hostile frame to stress homography/mesh/DSP math
 static void stamp_adversarial_bullseye(
     uint8_t *gray, uint32_t w, uint32_t h, int cx, int cy, int rad, bool inverted) noexcept {
@@ -911,17 +1067,17 @@ static void test_r6_100k_hostile_frames_and_1m_siphash_gate() {
               std::memcpy(cand + k, &w, std::min<size_t>(8u, 38u - static_cast<size_t>(k)));
             }
           }
-          airgap::v4inner::V4ValidationBudget b1{64u}, b2{64u};
+          airgap::inner::ValidationBudget b1{64u}, b2{64u};
           const uint8_t sk = static_cast<uint8_t>(i % 5u);
           const uint16_t uidx = static_cast<uint16_t>(i & 255u);
-          const uint8_t prof_id = (i & 1u) ? airgap::v4inner::kV4ProfH16 : airgap::v4inner::kV4ProfB8;
-          if (airgap::v4inner::v4_verify_data_cand(
+          const uint8_t prof_id = (i & 1u) ? airgap::inner::kProfH16 : airgap::inner::kProfB8;
+          if (airgap::inner::verify_data_cand(
                   prof_id, cand, 0x42u, static_cast<uint16_t>(i & 4095u), sk, uidx, b1, out_pay)) {
             false_accepts.fetch_add(1u, std::memory_order_relaxed);
           }
           uint32_t rfb = 0u, txs = 0u, bfseq = 0u, bdprof = 0u;
           uint8_t bep8 = 0u;
-          if (airgap::v4inner::v4_verify_boot142_cand(
+          if (airgap::inner::verify_boot142_cand(
                   cand, 2u, uidx, static_cast<uint8_t>(i & 7u), b2, rfb, txs, bfseq, bep8, bdprof)) {
             false_accepts.fetch_add(1u, std::memory_order_relaxed);
           }
@@ -1087,14 +1243,15 @@ static void test_r6_100k_hostile_frames_and_1m_siphash_gate() {
 } // namespace
 
 int main() {
-  std::printf("=== purrfec-airgap (AIRGAP_4.0) Unit, Hostile ABI, Cross-ISA & 100k Fuzz Suite ===\n");
+  std::printf("=== purrfec-airgap (AIRGAP_1.0) Unit, Hostile ABI, Cross-ISA & 100k Fuzz Suite ===\n");
   test_abi_and_hostile_contracts();
   test_r6_filename_sanitization();
   test_cross_isa_and_display_profiles();
   test_return_beacon_coldjoin_and_rollover();
   test_closeup_crop_and_live_iphone_lock();
   test_tilted_portrait_1080x1920_and_fseq_jump();
+  test_closeup_768_partial_crop_static_and_streaming();
   test_r6_100k_hostile_frames_and_1m_siphash_gate();
-  std::printf("=== ALL AIRGAP_4.0 UNIT & 104,000-FRAME ADVERSARIAL FUZZ GATES PASSED 100%% ===\n");
+  std::printf("=== ALL AIRGAP_1.0 UNIT & 104,000-FRAME ADVERSARIAL FUZZ GATES PASSED 100%% ===\n");
   return 0;
 }

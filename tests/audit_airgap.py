@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Strict binary, ISA isolation, stack-usage (.su <= 12,288 B), .bss, ABI export,
-and freestanding zero-import WASM auditor for purrfec-airgap (AIRGAP_4.0).
+and freestanding zero-import WASM auditor for purrfec-airgap (AIRGAP_1.0).
 
 Note: Uses `ensure()` exclusively (zero `assert` statements) so execution under
 `PYTHONOPTIMIZE=1 python3 -O` enforces 100% of checks.
@@ -26,7 +26,7 @@ EXP_TEXT = (ROOT / "src" / "airgap.exports").read_text(encoding="utf-8")
 EXPECTED_EXPORTS = set(re.findall(r"\bairgap_[a-z0-9_]+(?=;)", MAP_TEXT))
 ensure(
     len(EXPECTED_EXPORTS) == 22,
-    f"Expected 22 AIRGAP_4.0 exports in src/airgap.map, got {len(EXPECTED_EXPORTS)}",
+    f"Expected 22 AIRGAP_1.0 exports in src/airgap.map, got {len(EXPECTED_EXPORTS)}",
 )
 ensure(
     {"_" + s for s in EXPECTED_EXPORTS} == set(EXP_TEXT.split()),
@@ -121,8 +121,10 @@ def audit_native_build(build_dir: Path, require_shared: bool) -> None:
         f"Stack frame exceeds 12,288 B budget: {max_sz} B in {max_fn}",
     )
 
-    # 3. Zero mutable .bss globals & zero weak executable .text COMDATs in airgap TUs
-    for obj in all_airgap_objs:
+    # 3. Zero mutable .bss globals (AirGap + embedded Bobcat 1.0) & zero weak executable .text COMDATs
+    bc_dir = build_dir / "_deps" / "bobcat-build"
+    dep_objs = sorted(str(p) for p in bc_dir.rglob("*.o")) if bc_dir.is_dir() else []
+    for obj in [*all_airgap_objs, *dep_objs]:
         nm_out = run_cmd([NM, obj])
         for line in nm_out.splitlines():
             toks = line.split()
@@ -135,10 +137,11 @@ def audit_native_build(build_dir: Path, require_shared: bool) -> None:
                 if "airgap_k_" in obj and sym_type in {"W", "w"}:
                     raise RuntimeError(f"Weak .text COMDAT '{sym_name}' leaked in SIMD TU {obj}")
 
-        ensure(
-            "__cxa_throw" not in nm_out and "_ZTI" not in nm_out,
-            f"Exceptions or RTTI symbol leaked in {obj}",
-        )
+        if obj in all_airgap_objs:
+            ensure(
+                "__cxa_throw" not in nm_out and "_ZTI" not in nm_out,
+                f"Exceptions or RTTI symbol leaked in {obj}",
+            )
 
     # 4. Per-TU SIMD ISA isolation & register spill checks
     core_asm = disasm(core_objs)
@@ -197,7 +200,7 @@ def audit_native_build(build_dir: Path, require_shared: bool) -> None:
             f"Shared ELF exports mismatch!\n  extra={sorted(exported - EXPECTED_EXPORTS)}\n  missing={sorted(EXPECTED_EXPORTS - exported)}",
         )
         readelf_v = run_cmd([READELF, "--dyn-syms", "-l", so_path])
-        ensure("AIRGAP_4.0" in readelf_v, "Missing AIRGAP_4.0 symbol version in libairgap.so")
+        ensure("AIRGAP_1.0" in readelf_v, "Missing AIRGAP_1.0 symbol version in libairgap.so")
         aligns = [int(x, 16) for x in re.findall(r"LOAD\s+0x[0-9a-fA-F]+.*?(0x[0-9a-fA-F]+)\s*$", readelf_v, re.M)]
         ensure(aligns and min(aligns) >= 0x4000, f"ELF PT_LOAD align < 16 KiB: {aligns}")
 

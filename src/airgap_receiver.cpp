@@ -1,5 +1,5 @@
 /*
- * purrfec-airgap (AIRGAP_4.0) — Zero-Allocation Pure-Continuous Receiver & Fountain Coordinator
+ * purrfec-airgap (AIRGAP_1.0) — Zero-Allocation Pure-Continuous Receiver & Fountain Coordinator
  * Copyright (c) 2026 Christopher A. Taylor.  All rights reserved.
  * SPDX-License-Identifier: BSD-3-Clause
  */
@@ -243,8 +243,8 @@ bool push_verified_fountain_packets(
       }
       const auto *fmsg = static_cast<const uint8_t *>(msg_view);
       const uint32_t wire_profile = fmsg[5];
-      if (fmsg[0] != 'A' || fmsg[1] != 'G' || fmsg[2] != 'P' || fmsg[3] != '4' ||
-          fmsg[4] != 4u || wire_profile > AIRGAP_DISPLAY_FAST_IPS_OLED || fmsg[7] != 0u) {
+      if (fmsg[0] != 'A' || fmsg[1] != 'G' || fmsg[2] != 'P' || fmsg[3] != '1' ||
+          fmsg[4] != 1u || wire_profile > AIRGAP_DISPLAY_FAST_IPS_OLED || fmsg[7] != 0u) {
         r->corrupt_payload = true;
         return false;
       }

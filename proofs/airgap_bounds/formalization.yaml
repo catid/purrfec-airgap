@@ -5,13 +5,14 @@ project:
   name: "AirgapBounds"
   description: >-
     Complete zero-Mathlib (Init-only) Lean 4 formalization of purrfec-airgap
-    (AIRGAP_1.0 and AIRGAP_2.0 DPW-Tree): reflection-parity 8x8 2D Walsh modulation,
+    (AIRGAP_1.0 DPW-Tree): reflection-parity 8x8 2D Walsh modulation,
     symmetric optical defocus-PSF subspace invariance, F_2^2-graded unknown-quadratic-gamma
     cross-talk immunity, 3-phase cyclic exposure-blend + LCD-ghost separation,
     V_{0,0} even-envelope headroom & Klein-parity closure, concave split rail/energy bounds,
     gamma_c-tube fine-headroom floor, 4,095-DoF 60 Hz DPW-Tree completeness & rolling-tear
-    orthogonality, Klein-parity header pair-straddle invariance, and minimax LP weak duality
-    (all 10 public theorems 01..10).
+    orthogonality, Klein-parity header pair-straddle invariance, minimax LP weak duality,
+    and 1-tap LCD ghost DFE + 5-knot PWL radiometric inverse monotonicity
+    (all 11 public theorems 01..11).
   authors:
     - "Christopher A. Taylor"
   license: "BSD-3-Clause"

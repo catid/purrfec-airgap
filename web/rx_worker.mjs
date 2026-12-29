@@ -1,10 +1,10 @@
 /*
- * purrfec-airgap (AIRGAP_4.0 v4.0.1) — Dedicated Zero-Copy Optical Fountain Decode Web Worker
+ * purrfec-airgap (AIRGAP_1.0) — Dedicated Zero-Copy Optical Fountain Decode Web Worker
  * Copyright (c) 2026 Christopher A. Taylor.  All rights reserved.
  * SPDX-License-Identifier: BSD-3-Clause
  *
  * Runs AirgapReceiver.ingestFrame() off the UI / camera-capture thread using zero-copy
- * Transferable ArrayBuffer ping-pong (zero COOP/COEP or SharedArrayBuffer headers required).
+ * transferable ImageData buffers (zero COOP/COEP or SharedArrayBuffer headers required).
  */
 
 import {
@@ -136,7 +136,7 @@ self.addEventListener("message", async (ev) => {
 
       let manifest = null;
       let payloadBuf = null;
-      const transfers = [buf];
+      const transfers = [];
       if (st.status === AirgapStatus.COMPLETE) {
         manifest = receiver.manifest();
         const copy = receiver.copyPayload();
@@ -150,7 +150,6 @@ self.addEventListener("message", async (ev) => {
         {
           type: "frameResult",
           gen: msg.gen,
-          buf,
           width: w,
           height: h,
           grabMs: msg.grabMs || 0,
@@ -170,10 +169,8 @@ self.addEventListener("message", async (ev) => {
           type: "workerError",
           stage: "frame",
           gen: msg.gen,
-          buf: hasBuf ? buf : null,
           message: err?.message || String(err),
-        },
-        hasBuf ? [buf] : []
+        }
       );
     }
   }

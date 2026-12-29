@@ -31,15 +31,15 @@ If your camera misses a block, it can use a later repair from [Wirehair](https:/
 
 - **Find the patch.** A lattice of 91 bullseyes and their surrounding cells tells the camera where it is on the display and which refreshes it saw. The four outside corners can all be out of view.
 - **Read what is sharp.** AirGap draws coarse and fine patterns together. Moving closer resolves more detail, but moving too close leaves fewer tiles in view.
-- **Keep useful pieces.** The receiver corrects local errors with `RM-Polar`, checks each candidate with `SipHash-2-4` and feeds verified data into the same fountain across captures. A temporary obstruction can pause progress without losing earlier blocks.
+- **Keep useful pieces.** The receiver corrects local errors with [Bobcat 1.0](https://github.com/catid/bobcat) ([Zenodo DOI 10.5281/zenodo.25764168](https://doi.org/10.5281/zenodo.25764168)), checks each candidate with `SipHash-2-4` and feeds verified data into the same fountain across captures. A temporary obstruction can pause progress without losing earlier blocks.
 
 ![Simulated goodput rises as tiles become sharper, then falls as the camera crops the display. The right panel compares camera timing, crops, glare and blur.](docs/charts/airgap_graceful_fade.png)
 
 Both profiles recovered the sample photo in **all 13 simulated crops**, including five 15% views with no outer corners visible. Initial lock needs enough sharp bullseyes spread across rows and columns. A [1,664 × 144 strip](docs/BENCHMARKS.md#what-if-we-hold-scale-constant) showing only the central row of bullseyes also covers 15% but failed to lock.
 
-With a 37.3 FPS camera and a 30 Hz display, Universal delivered **105.6 KB/s** in the simulated phone test and **110.9 KB/s** in a sharp, centered half-screen view.
+With a 37.3 FPS camera and a 30 Hz display, Universal delivered **105.6 KB/s** in the simulated phone test and **116.7 KB/s** in a sharp, centered half-screen view.
 
-The two leftmost points show different outcomes. At 12 pixels per tile a **4 KiB file** finished, while at 16 pixels per tile the receiver made **partial progress** on the photo. See [the full results](docs/BENCHMARKS.md#1-what-does-the-camera-see).
+The two leftmost points show different outcomes. At 12 pixels per tile the receiver made **partial progress** with zero false accepts, while at 16 pixels per tile both profiles **completed the entire 59.4 KB photo** and passed SHA-256 (15.0 KB/s on Universal, 16.1 KB/s on Fast IPS / OLED). See [the full results](docs/BENCHMARKS.md#1-what-does-the-camera-see).
 
 ## How AirGap Compares
 
@@ -49,9 +49,9 @@ Rates in **KB/s** count only files that passed SHA-256 verification. A dash mean
 
 | Modem | Clean | 50% view | 15% view | 35° tilt | Blend | Glare + blur | p50 | Browser RX |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
-| **AirGap Fast IPS/OLED** (C++) | 445.78 | 178.31 | 57.52 | 297.18 | 445.78 | 74.30 | 7.76 ms | Yes |
-| **AirGap Universal** (C++) | 356.62 | 162.10 | 52.44 | 254.73 | 445.78 | 74.30 | 7.47 ms | Yes |
-| **AirGap Universal** (WASM) | 356.62 | 162.10 | 52.44 | 254.73 | 445.78 | 74.30 | 9.54 ms | Yes |
+| **AirGap Fast IPS/OLED** (C++) | 445.78 | 178.31 | 57.52 | 297.18 | 445.78 | 74.30 | 12.54 ms | Yes |
+| **AirGap Universal** (C++) | 356.62 | 162.10 | 52.44 | 254.73 | 445.78 | 74.30 | 12.29 ms | Yes |
+| **AirGap Universal** (WASM) | 356.62 | 162.10 | 52.44 | 254.73 | 445.78 | 74.30 | 26.07 ms | Yes |
 | [sz3/libcimbar](https://github.com/sz3/libcimbar) Mode B | 222.89 | — | — | — | — | — | 10.70 ms | No |
 | [Muggy86/omd](https://github.com/Muggy86/omd) Wide Color | 38.76 | — | — | 38.76 | 38.76 | — | 32.61 ms | TypeScript |
 | Animated QR Fountain (binary) | 19.17 | — | — | 18.97 | — | — | 3.56 ms | Possible |
@@ -61,13 +61,13 @@ Rates in **KB/s** count only files that passed SHA-256 verification. A dash mean
 
 `libcimbar` delivered **222.89 KB/s** straight on. With 2D-OFDM, `omd` held **38.76 KB/s** in both the 35° tilt and α = 0.35 blend tests. `zxing-cpp` took just **3.56 ms** per clean binary QR frame at the median.
 
-Both crops hid every corner but left enough of AirGap's 91 interior bullseyes to locate the pattern. Soft-decision `RM-Polar` inner FEC and Wirehair recovered the photo from tiles around the 12% specular glare spot despite σ = 1.8 px blur. When refreshes overlap, Turbo-SIC subtracts one signal to read the other.
+Both crops hid every corner but left enough of AirGap's 91 interior bullseyes to locate the pattern. Soft-decision [Bobcat 1.0](https://github.com/catid/bobcat) Zero-Tail inner FEC and [Wirehair](https://github.com/catid/wirehair) recovered the photo from tiles around the 12% specular glare spot despite σ = 1.8 px blur. When refreshes overlap, Turbo-SIC subtracts one signal to read the other.
 
 [See all configurations, optical conditions and frame timings](docs/BENCHMARKS.md#comparison-with-open-source-optical-camera-modems)
 
 ## Quick Start
 
-From the repository root, use CMake 3.22 or newer, a C99 compiler and a C++20 compiler. CMake fetches a pinned Wirehair checkout. For an offline build, [point it at local sources](docs/USAGE.md#build-and-link-the-library).
+From the repository root, use CMake 3.22 or newer, a C99 compiler and a C++20 compiler. CMake fetches pinned [Bobcat 1.0](https://github.com/catid/bobcat) (`v1.0.0`, `-DBOBCAT_SLIM_ZT=ON`) and [Wirehair](https://github.com/catid/wirehair) checkouts. For an offline build, [point it at local sources](docs/USAGE.md#build-and-link-the-library).
 
 ```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release

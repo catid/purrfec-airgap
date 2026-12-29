@@ -1,12 +1,10 @@
 /*
- * purrfec-airgap (AIRGAP_4.0) — Strict Baseline ARMv8.0-A NEON 8x8 FWHT & MRC Kernels
+ * purrfec-airgap (AIRGAP_1.0) — Strict Baseline ARMv8.0-A NEON 8x8 FWHT & MRC Kernels
  * Copyright (c) 2026 Christopher A. Taylor.  All rights reserved.
  * SPDX-License-Identifier: BSD-3-Clause
  */
 
 #include "airgap_kernels.hpp"
-#include "airgap_dpw_common.hpp"
-#include "airgap_v4_polar.hpp"
 
 #if defined(AIRGAP_HAS_NEON)
 #include <arm_neon.h>
@@ -124,7 +122,6 @@ static const KernelTable kNeonTable = {
     &dpw_tree64_batch_neon,
     &pyr_down2x_q12_neon,
     &resample_tile56_q12_neon,
-    &airgap::v4inner::v4_polar16_decode_impl,
 };
 
 } // namespace

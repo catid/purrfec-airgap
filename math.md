@@ -4,7 +4,7 @@ A camera sees a checkerboard at equal strength for two refreshes, one saying +1 
 
 **No.** Swapping the signs gives the same observation. In the [worked example](codec_details.md#1-read-two-signs-by-hand) different spatial patterns separate two of the signs, while the other two need evidence from elsewhere.
 
-[Light](#1-what-does-the-camera-measure) · [Time](#2-how-do-the-collars-tell-time) · [Space](#3-which-differences-cancel) · [Soft decisions](#4-how-do-we-weight-a-noisy-observation) · [Code distance](#5-what-does-shortening-preserve) · [Checks](#6-what-is-the-false-accept-bound) · [Fountain](#7-how-many-packets-are-enough) · [Lean](#8-what-does-lean-prove)
+[Light](#1-what-does-the-camera-measure) · [Time](#2-how-do-the-collars-tell-time) · [Space](#3-which-differences-cancel) · [Soft decisions](#4-how-do-we-weight-a-noisy-observation) · [Inner code](#5-how-does-zero-tail-inner-coding-work) · [Checks](#6-what-is-the-false-accept-bound) · [Fountain](#7-how-many-packets-are-enough) · [Lean](#8-what-does-lean-prove)
 
 ## 1. What does the camera measure?
 
@@ -79,7 +79,7 @@ The diagnostic `fseq_delta` reports a direct subtraction of indices, so it can j
 
 ### How do three scores become exposure weights?
 
-For each possible local frame $`q`$, [the receiver](src/airgap_continuous.cpp#L2295) averages $`E_{eh}P_{hr}`$ over the usable hubs in a 3 × 3 neighborhood, with double weight at the center. Call this average $`c(q)`$. Pick the best local frame $`q_m`$ among the global winner and its two neighbors.
+For each possible local frame $`q`$, [the receiver](src/airgap_continuous.cpp#L2424) averages $`E_{eh}P_{hr}`$ over the usable hubs in a 3 × 3 neighborhood, with double weight at the center. Call this average $`c(q)`$. Pick the best local frame $`q_m`$ among the global winner and its two neighbors.
 
 Let $`J_h`$ be the five rows outside the local triplet. Use the hub's own row scores to estimate noise and the smoothed scores for the weights.
 
@@ -142,7 +142,7 @@ AirGap approximates $`V`$ by $`\max(10^{-4},\sigma^2+(Ai)^2)`$, where $`w`$ is t
 <details>
 <summary>Which amplitudes and noise scales enter the Wiener weight?</summary>
 
-Let $`\nu`$ be the interpolated tile noise above. The [decoder](src/airgap_continuous.cpp#L4163) uses the following values for the main observation. The noise multipliers are empirical.
+Let $`\nu`$ be the interpolated tile noise above. The [decoder](src/airgap_continuous.cpp#L4411) uses the following values for the main observation. The noise multipliers are empirical.
 
 | Shell | $`A`$ | $`\sigma`$ |
 | --- | ---: | ---: |
@@ -171,47 +171,41 @@ The second mean limits an outlier's influence. With $`b=15`$ for `S2` and $`b=20
 ```math
 R=\left\lfloor\frac{128\cdot2^b}{m}\right\rfloor,\qquad
 L'_j=\mathrm{sgn}(L_j)
-\min\left(448,\left\lfloor\frac{a_jR}{2^b}\right\rfloor\right).
+\min\left(448,\left\lfloor\frac{a_jR}{2^b}\right\rfloor\right),\qquad
+q_j=\left[\left\lfloor\frac{5L'_j}{8}\right\rfloor\right]_{-127}^{127}.
 ```
 
-The numerator uses the original magnitude. Truncating before restoring the sign keeps the map odd. After calibration these are relative decoder scores.
+The numerator uses the original magnitude. Truncating before restoring the sign keeps $`L'_j`$ odd, and the arithmetic shift $`\lfloor 5L'_j/8\rfloor`$ maps the calibrated scores into signed 8-bit `Q4` inputs for [`Bobcat 1.0`](src/airgap_inner_fec.hpp#L183-L250).
 
-## 5. What does shortening preserve?
+## 5. How does Zero-Tail inner coding work?
 
-The [inner encoder](src/kernels/airgap_v4_polar.hpp) places information in a fixed row set $`I`$ of a binary transform. With the code's index order,
+The [inner framing engine](src/airgap_inner_fec.hpp#L152-L267) delegates all three 224-sign profiles to [`Bobcat 1.0`](https://github.com/catid/bobcat) ([Zenodo DOI 10.5281/zenodo.25764168](https://doi.org/10.5281/zenodo.25764168)). For $`k`$ whitened message-plus-tag bits, Bobcat appends a homogeneous ($`\mathrm{crc\_init}=0`$) $`r`$-bit inner cyclic redundancy check and $`v=11`$ zero tail bits, giving $`T=k+r+11`$ trellis steps across $`2^{11}=2{,}048`$ states with rate-$`1/2`$ generators $`(g_0,g_1)=(04325_8,06747_8)`$.
 
 ```math
-G_{256}=\begin{pmatrix}1&0\\1&1\end{pmatrix}^{\otimes 8},
-\qquad x=uG_{256}\pmod2,\qquad
-x^{\rm tx}_p=x_{(93p+17)\bmod224}.
+T=k+r+11,\qquad
+D=2T-224,\qquad
+p(j)=139j\bmod224,\qquad
+x_{p(j)}=(-1)^{c_j}.
 ```
 
-The transform is lower triangular and self-inverse over the binary field. Freezing inputs 224–255 leaves the corresponding outputs zero, so omitting those columns preserves every pairwise Hamming distance. Since $`\gcd(93,224)=1`$, the final permutation preserves distance too.
+Weight-9 leg $`g_1`$ stays unpunctured on every step, while boundary-tapered puncturing drops $`D`$ outputs from leg $`g_0`$. Because $`\gcd(139,224)=1`$, the coprime stride distributes surviving legs across all 224 tile positions before mapping bits $`c_j\in\{0,1\}`$ to displayed BPSK signs $`+1,-1`$.
 
-| Profile | Information bits including check | Smallest $`\mathrm{popcount}(i)`$ for $`i\in I`$ | An index attaining it | Minimum distance |
-| --- | ---: | ---: | ---: | ---: |
-| `B8` | 104 | 4 | 90 | 16 |
-| `Boot142` | 142 | 3 | 88 | 8 |
-| `H16` | 168 | 3 | 44 | 8 |
+| Profile | Payload + `SipHash-2-4` ($`k`$) | Inner CRC ($`r`$, polynomial) | Trellis steps ($`T`$) | Deleted $`g_0`$ legs ($`D`$) | Stride |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `B8` | $`64+40=104`$ | $`6`$ (`0x6f`) | 121 | 18 | 139 |
+| `Boot142` | $`102+40=142`$ | $`6`$ (`0x6f`) | 159 | 94 | 139 |
+| `H16` | $`128+40=168`$ | $`7`$ (`0xc5`) | 186 | 148 | 139 |
 
-<details>
-<summary>Why does the lightest selected row give the minimum distance?</summary>
+Each `S2` tile carries **two independent 224-sign codewords** (`Sub0` and `Sub1`). Decoding runs in two stages inside one 64-byte-aligned `32,768 B` workspace ([`InnerFecWorkspace`](src/airgap_inner_fec.hpp#L172-L180)):
 
-Row $`i`$ has weight $`2^{\mathrm{popcount}(i)}`$ by the tensor product. For the lower bound, split a codeword recursively into $`(a\oplus b,b)`$. The smaller transforms produce $`a`$ from selected upper rows and $`b`$ from selected lower rows.
-
-If $`a\ne0`$, the triangle inequality gives $`\mathrm{wt}(a\oplus b)+\mathrm{wt}(b)\ge\mathrm{wt}(a)`$. If $`a=0`$, the weight is $`2\mathrm{wt}(b)`$.
-
-These are exactly the unchanged and doubled row weights at the next level. Induction from a single bit gives the lower bound, and a single lightest row attains it.
-
-</details>
-
-These distances describe the linear codes before imposing the tag relation. They give no guarantee that a limited list decoder will find the nearest word for an arbitrary pattern of soft errors. Each `S2` tile uses **two separate 224-sign codes**.
+1. **Stage 1 (`BOBCAT_FLAG_GREEDY_ONLY`, $`B=1`$):** Runs Bobcat's $`O(N)`$ strict zero-disagreement shift-register check on sign-quantized $`\pm80`$ `Q4` readings (`0` escalation tokens). Any cost-0 trajectory closing the $`v=11`$ zero tail and $`r`$-bit inner CRC is unique maximum-likelihood on the surviving coordinates.
+2. **Stage 2 (`BOBCAT_EFFORT_FAST` + `BOBCAT_FLAG_LOW_RAM_32K`, $`B=8`$):** On residual errors with sufficient token budget, calibrates Winsorized-$`L_1`$ `Q4` readings $`q_j`$ and runs Bobcat's L1-resident Griewank-checkpointed `int8_t` half-gap detour builder (`Cap = 511`), Fano shortcut and $`64`$-syndrome min-plus Korf `IDA*` list search, invoking the 40-bit `SipHash-2-4` callback on at most eight inner-CRC-valid candidates.
 
 ## 6. What is the false-accept bound?
 
-For data, the sender appends the low 40 bits of `SipHash-2-4` on a 20-byte `AG4M` context header followed by the payload. The context includes the domain, session epoch, canonical frame index, shell, unit, profile and bit count. The data whitening stream uses a separate key and 12-byte `AG4W` counter inputs.
+From the public 16-byte master key `"AG1PUBKEY2026V1!"`, `consteval` `SipHash-2-4` derivation (`"AG1K"`) produces four disjoint 16-byte subkeys for data tags, data whitening, bootstrap tags and bootstrap whitening ([`src/airgap_inner_fec.hpp#L119-L145`](src/airgap_inner_fec.hpp#L119-L145)). For data, the sender appends the low 40 bits of `SipHash-2-4` over a 20-byte `AG1M` context header followed by the payload, binding the domain, session epoch, canonical 12-bit frame index, shell, unit, profile and bit count, then XOR-whitens all $`k`$ bits with an `AG1W` counter stream.
 
-Bootstrap checks and whitening use separate domains and keys. Their context needs only the canonical low three timing bits, shell and unit for placement. A `Boot142` descriptor carries the full counter, while two `B8` halves describe the start of an eight-frame group.
+Bootstrap checks and `AG1B` whitening bind only the canonical low three timing bits, shell and unit so they verify before the epoch or upper frame counter is known. A `Boot142` descriptor carries the full 102-bit session tuple, while two `B8` halves (`BootFar-A`, `BootFar-B`) split it across the start of an eight-frame group.
 
 Suppose each wrong candidate tested has a uniformly random tag relative to the expected value. For $`L`$ such checks, a union bound needs no independence between events.
 
@@ -220,7 +214,7 @@ Suppose each wrong candidate tested has a uniformly random tag relative to the e
 \le L\,2^{-40}.
 ```
 
-For **one list of at most eight checks**, the uniform 40-bit tag assumption gives $`8 \cdot 2^{-40} = 2^{-37}`$ as an upper bound. To bound a longer run, count every wrong candidate checked across single-path attempts, list retries, additional timing hypotheses and later captures in $`L`$. The [decoder](src/airgap_continuous.cpp) creates fresh `V4ValidationBudget` instances in several paths, so the starting budget of 64 applies only to that instance.
+For **one Stage-2 list of at most eight checks**, the uniform 40-bit tag assumption gives $`8 \cdot 2^{-40} = 2^{-37}`$ as an upper bound. To bound a longer run, count every wrong candidate checked across Stage-1 greedy probes, Stage-2 list escalations, additional timing hypotheses and later captures in $`L`$. The [decoder](src/airgap_continuous.cpp#L4091) instantiates a fresh `ValidationBudget` (capped at 64 checks) per decode attempt, so 64 bounds a single instance rather than an entire session.
 
 The keys ship with the codec and the file's SHA-256 digest travels with the file. These checks address random errors and do not establish the sender's identity.
 
@@ -256,6 +250,6 @@ The [Lean 4 package](proofs/airgap_bounds/README.md) checks integer models. In t
 | 10 | `minimax_lp_weak_duality_q24` | Feasible finite integer row and column bounds with equal positive total weight imply `v ≤ u`. |
 | 11 | `lcd_ghosting_dfe_and_pwl5_monotonic_inversion` | A known previous contribution cancels in the model. Differential pilots isolate its coefficient times a known factor. The five-knot inverse is bounded, monotone and exact at the knots. |
 
-In particular, the three-class model in 04 and the header in 09 are useful examples of separation by symmetry. The running codec uses the shell schedule and collars above. Camera lock, error rates, throughput, `RM-Polar` decoding and Wirehair recovery lie outside these eleven proofs.
+In particular, the three-class model in 04 and the header in 09 are useful examples of separation by symmetry. The running codec uses the shell schedule and collars above. Camera lock, error rates, throughput, Bobcat trellis decoding and Wirehair fountain recovery lie outside these eleven proofs.
 
 [AirGap](README.md) · [Codec details](codec_details.md) · [SIMD details](simd_details.md) · [Benchmarks](docs/BENCHMARKS.md)

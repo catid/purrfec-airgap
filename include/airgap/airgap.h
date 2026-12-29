@@ -1,5 +1,5 @@
 /*
- * purrfec-airgap (AIRGAP_4.0) — Camera-Artifact-Proof Self-Synchronizing Optical File Transfer
+ * purrfec-airgap (AIRGAP_1.0) — Camera-Artifact-Proof Self-Synchronizing Optical File Transfer
  * Copyright (c) 2026 Christopher A. Taylor.  All rights reserved.
  * SPDX-License-Identifier: BSD-3-Clause
  */
@@ -10,10 +10,10 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define AIRGAP_VERSION_MAJOR        4
+#define AIRGAP_VERSION_MAJOR        1
 #define AIRGAP_VERSION_MINOR        0
-#define AIRGAP_VERSION_PATCH        1
-#define AIRGAP_ABI_VERSION          4u
+#define AIRGAP_VERSION_PATCH        0
+#define AIRGAP_ABI_VERSION          1u
 #define AIRGAP_WORKSPACE_ALIGN      64u
 
 #define AIRGAP_DEFAULT_WIDTH        1664u
@@ -94,7 +94,7 @@ typedef enum airgap_lock_mode_e {
 } airgap_lock_mode_t;
 
 typedef struct airgap_config_t {
-  uint32_t abi_version;        /* AIRGAP_ABI_VERSION (4u) */
+  uint32_t abi_version;        /* AIRGAP_ABI_VERSION (1u) */
   uint32_t struct_size;        /* sizeof(airgap_config_t) (64u) */
   uint32_t display_profile;    /* airgap_display_profile_t (default: AIRGAP_DISPLAY_UNIVERSAL; ignored on RX) */
   uint32_t backend;            /* airgap_backend_t (default: AIRGAP_BACKEND_AUTO) */
@@ -123,7 +123,7 @@ typedef struct airgap_manifest_t {
 typedef struct airgap_frame_stats_t {
   uint32_t anchors_detected;         /* Visible bullseyes detected on frame (0..91) */
   uint32_t tiles_visible;            /* In-frame unglared 64x64 tiles (0..390) */
-  uint32_t units_decoded_this_frame; /* Verified RM-Polar units decoded this frame */
+  uint32_t units_decoded_this_frame; /* Verified Bobcat inner units decoded this frame */
   uint32_t units_mrc_combined;       /* Units combined across refreshes via temporal Wiener MRC */
   uint32_t units_sic_assisted;       /* Units recovered via cross-shell / temporal Turbo-SIC */
   uint32_t units_mac_rejected;       /* Candidate list paths rejected by 40-bit SipHash-2-4 MAC */
@@ -182,13 +182,13 @@ typedef struct airgap_receiver_diagnostics_s {
 
   double   band_snr_db[4];           /* 4 copies of the H8 collar pilot SNR estimate (dB) */
   double   level_snr_db[6];          /* Per-shell [S-1, Sfar, S0, S1, S2, 0] SNR (dB) on latest frame */
-  uint32_t level_decoded_frame[6];   /* Verified RM-Polar units decoded per shell [0..4] on latest frame */
-  uint32_t level_decoded_total[6];   /* Cumulative verified RM-Polar units decoded per shell [0..4] */
-  uint32_t level_rejected_total[6];  /* Cumulative SipHash-2-4 rejections ([0] = total) */
+  uint32_t level_decoded_frame[6];   /* Verified Bobcat inner units decoded per shell [0..4] on latest frame */
+  uint32_t level_decoded_total[6];   /* Cumulative verified Bobcat inner units decoded per shell [0..4] */
+  uint32_t level_rejected_total[6];  /* Cumulative SipHash-2-4 rejections ([0] = total, [1..5] = S-1..S2) */
 
   uint32_t registration_us;          /* Native bullseye lattice registration time (us; 0 on WASM) */
   uint32_t resample_dpw_us;          /* Native linearize + tile resample + Haar transform time (us) */
-  uint32_t fec_decode_us;            /* Native RM-Polar + SipHash-2-4 + Wirehair V3 decode time (us) */
+  uint32_t fec_decode_us;            /* Native Bobcat + SipHash-2-4 + Wirehair V3 decode time (us) */
   uint32_t frames_ingested;          /* Total camera frames passed to airgap_receiver_ingest_frame */
   uint32_t frames_locked;            /* Total camera frames achieving geometric + phase lock */
   uint32_t reserved0;                /* Explicit 8-byte struct tail alignment -> exact 256 B */

@@ -1,5 +1,5 @@
 /*
- * purrfec-airgap (AIRGAP_4.0 v4.0.1) — Node V8 Bit-Exact SIMD128 == Scalar & Hostile Contract Suite
+ * purrfec-airgap (AIRGAP_1.0) — Node V8 Bit-Exact SIMD128 == Scalar & Hostile Contract Suite
  * Copyright (c) 2026 Christopher A. Taylor.  All rights reserved.
  * SPDX-License-Identifier: BSD-3-Clause
  */
@@ -23,6 +23,13 @@ import {
   sanitizeManifestFilename,
   loadAirgapWasm,
 } from "./airgap.mjs";
+import {
+  buildInverseDisplayHomography,
+  projectViewportOntoDisplay,
+  StuckSenderTracker,
+  VideoFramePacer,
+  computeReceiverGuidance,
+} from "../../web/guidance.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "../..");
@@ -101,12 +108,12 @@ async function main() {
   const modSimd = await loadAirgapWasm(simdBytes);
   const modScal = await loadAirgapWasm(scalBytes);
 
-  ensure(AIRGAP_ABI_VERSION === 4, "AIRGAP_ABI_VERSION != 4");
+  ensure(AIRGAP_ABI_VERSION === 1, "AIRGAP_ABI_VERSION != 1");
   ensure(AIRGAP_MAX_TRANSFER_BYTES === 33554432, "AIRGAP_MAX_TRANSFER_BYTES != 32 MiB");
   ensure(modSimd.abiVersion() === AIRGAP_ABI_VERSION, "SIMD ABI version mismatch");
   ensure(modScal.abiVersion() === AIRGAP_ABI_VERSION, "Scalar ABI version mismatch");
-  ensure(modSimd.versionString() === "4.0.1", `Version string mismatch: ${modSimd.versionString()}`);
-  ensure(modScal.versionString() === "4.0.1", `Scalar version string mismatch: ${modScal.versionString()}`);
+  ensure(modSimd.versionString() === "1.0.0", `Version string mismatch: ${modSimd.versionString()}`);
+  ensure(modScal.versionString() === "1.0.0", `Scalar version string mismatch: ${modScal.versionString()}`);
   ensure(modSimd.activeBackend(AirgapBackend.AUTO) === AirgapBackend.WASM_SIMD128, "Expected WASM_SIMD128 active");
   ensure(modScal.activeBackend(AirgapBackend.AUTO) === AirgapBackend.SCALAR, "Expected SCALAR active");
   ensure(modSimd.backendAvailable(AirgapBackend.WASM_SIMD128) === true, "Expected SIMD128 available");
@@ -842,7 +849,182 @@ async function main() {
     }
   }
 
-  console.log("test_node.mjs: ALL AIRGAP_4.0 WASM SIMD128 == SCALAR & HOSTILE CONTRACT GATES PASSED");
+  // 7. Close-Up 768x768 15.9% Partial-Crop WASM E2E (secret-photo.jpg, 7,438 blocks) + Web Guidance / Pacer Unit Tests
+  {
+    // 7a. Pure JS guidance, homography inverse, stuck-sender detector, and 120Hz VSync / 30fps camera pacer tests
+    const camW = 768, camH = 768;
+    // Display (1664x960) zoomed in at 83.5 px/tile so camera sees top-right ~[1145..1734] x [-50..539]:
+    // projected display corners in camera px:
+    const scaleCamPerDisp = 83.5 / 64.0;
+    const oxDisp = 1438.0, oyDisp = 240.0;
+    const proj = (X, Y) => [383.5 + (X - oxDisp) * scaleCamPerDisp, 383.5 + (Y - oyDisp) * scaleCamPerDisp];
+    const [x0, y0] = proj(0, 0);
+    const [x1, y1] = proj(1664, 0);
+    const [x2, y2] = proj(1664, 960);
+    const [x3, y3] = proj(0, 960);
+    const cornersXY = new Float64Array([x0, y0, x1, y1, x2, y2, x3, y3]);
+
+    const inv = buildInverseDisplayHomography(cornersXY);
+    ensure(typeof inv === "function", "Expected valid inverse display homography");
+    const cUv = inv(383.5, 383.5);
+    ensure(cUv && Math.abs(cUv.u - oxDisp / 1664.0) < 1e-4 && Math.abs(cUv.v - oyDisp / 960.0) < 1e-4,
+           `Inverse homography center mismatch: ${JSON.stringify(cUv)}`);
+
+    const mockDiag = {
+      cornerMask: 546,
+      tilesVisible: 62,
+      tilesTotal: 390,
+      tilesCropped: 328,
+      tilesGlared: 0,
+      hdrTopOk: true,
+      hdrMidOk: true,
+      hdrBotOk: false,
+      hdrPhasesValid: 1,
+      hdrPhase0Fseq: 0,
+      hdrPhase1Fseq: 1,
+      fseqDelta: 0,
+      stairMinDn: 30,
+      stairMaxDn: 225,
+      glarePct: 0,
+    };
+    const mockSt = {
+      anchorsDetected: 16,
+      uniqueBlocksCollected: 1684,
+      blocksNeeded: 7438,
+      transferComplete: false,
+      measuredPxPerTile: 83.5,
+      cornersXY,
+    };
+    const vp = projectViewportOntoDisplay(cornersXY, camW, camH, mockDiag);
+    ensure(vp && vp.centerUv.u > 0.80 && vp.centerUv.v < 0.30, `Unexpected viewport projection: ${JSON.stringify(vp)}`);
+
+    const tracker = new StuckSenderTracker({ thresholdMs: 2000, minLockedFrames: 8 });
+    let sInfo = null;
+    for (let i = 0; i < 10; i++) {
+      sInfo = tracker.update(mockSt, mockDiag, i * 250); // reaches 2250 ms at i=9
+    }
+    ensure(sInfo && sInfo.isStuck && sInfo.stuckFseq === 0, `Expected stuck sender on frame #0, got ${JSON.stringify(sInfo)}`);
+    const gAlert = computeReceiverGuidance(mockSt, mockDiag, sInfo, 0, vp);
+    ensure(gAlert.level === "alert" && gAlert.pillText.includes("paused on frame #0"),
+           `Expected stuck sender alert pill, got ${JSON.stringify(gAlert)}`);
+
+    // Once sender starts streaming (fseqDelta = +1, hdrPhase1Fseq = 1, pv = 2), stuck warning clears immediately
+    // and zoomed-in guidance ("Move back / zoom out" + Aim left / down) activates!
+    const liveDiag = { ...mockDiag, hdrPhasesValid: 2, hdrPhase1Fseq: 1, fseqDelta: 1 };
+    const sLive = tracker.update(mockSt, liveDiag, 2600);
+    ensure(!sLive.isStuck, "Expected stuck state to clear immediately when fseq advances");
+    const gZoom = computeReceiverGuidance(mockSt, liveDiag, sLive, 0, vp);
+    ensure(gZoom.level === "warn" && gZoom.pillText.includes("Move back / zoom out") &&
+           gZoom.arrows.left === true && gZoom.arrows.down === true,
+           `Expected zoom-out + left/down aim guidance, got ${JSON.stringify(gZoom)}`);
+
+    // VideoFramePacer: 120 Hz VSync (8.33 ms) over 30 fps camera (33.33 ms) with 16.5 ms worker turnaround
+    // MUST produce exact 30 grabs/s, 0 duplicate grabs, and 0 fake busy drops!
+    const pacer = new VideoFramePacer();
+    const fakeVideo = { currentTime: 0.0 };
+    let grabs = 0, drops = 0, busyUntilMs = -1;
+    for (let tick = 0; tick < 120; tick++) {
+      const nowMs = tick * (1000 / 120);
+      fakeVideo.currentTime = Math.floor(nowMs / (1000 / 30)) * (1 / 30);
+      const isBusy = nowMs < busyUntilMs;
+      const res = pacer.poll(fakeVideo, nowMs, isBusy);
+      drops += res.droppedDelta;
+      if (res.shouldGrab) {
+        grabs += 1;
+        busyUntilMs = nowMs + 16.5; // grabMs (10.2) + wasmMs (6.2)
+      }
+    }
+    ensure(grabs === 30 && drops === 0, `Expected 30 grabs & 0 fake busy drops at 120Hz/30fps, got grabs=${grabs}, drops=${drops}`);
+
+    // Overloaded worker (75 ms > 2 camera periods): MUST count real overwritten camera frames accurately!
+    pacer.reset();
+    fakeVideo.currentTime = 0;
+    let slowDrops = 0;
+    // Frame 1 arrives at t=33.3 ms -> grabbed, worker busy until t=115 ms
+    fakeVideo.currentTime = 0.0333;
+    ensure(pacer.poll(fakeVideo, 34, false).shouldGrab === true, "Expected frame 1 grab");
+    // Frame 2 arrives at t=66.7 ms while worker busy -> latched pending (0 drops yet)
+    fakeVideo.currentTime = 0.0667;
+    const p2 = pacer.poll(fakeVideo, 67, true);
+    ensure(!p2.shouldGrab && p2.droppedDelta === 0, "Frame 2 should latch pending without drop");
+    // Frame 3 arrives at t=100.0 ms while worker STILL busy -> overwrites unconsumed Frame 2 -> 1 real drop!
+    fakeVideo.currentTime = 0.1000;
+    const p3 = pacer.poll(fakeVideo, 101, true);
+    slowDrops += p3.droppedDelta;
+    ensure(!p3.shouldGrab && slowDrops === 1, `Expected 1 real overwritten-frame drop, got ${slowDrops}`);
+
+    // 7b. WASM SIMD128 == Scalar E2E recovery of actual web/secret-photo.jpg (59,437 B, 7,438 blocks) under 768x768 15.9% crop!
+    const secretPhotoPath = path.join(REPO_ROOT, "web/secret-photo.jpg");
+    const photoBytes = new Uint8Array(fs.readFileSync(secretPhotoPath));
+    ensure(photoBytes.byteLength === 59437, `Expected 59437 B secret-photo.jpg, got ${photoBytes.byteLength}`);
+
+    const txPhoto = modSimd.createSender(photoBytes, {
+      displayProfile: AirgapDisplayProfile.UNIVERSAL,
+      filename: "secretphoto.jpg",
+    });
+    const rxPhotoSimd = modSimd.createReceiver({ maxCameraWidth: 768, maxCameraHeight: 768, maxTransferBytes: 131072 });
+    const rxPhotoScal = modScal.createReceiver({ maxCameraWidth: 768, maxCameraHeight: 768, maxTransferBytes: 131072 });
+    const txGray = new Uint8Array(AIRGAP_DEFAULT_WIDTH * AIRGAP_DEFAULT_HEIGHT);
+    const cam768 = new Uint8Array(768 * 768 * 4);
+    const sampleScale = 64.0 / 83.5;
+    const gain = (225.0 - 30.0) / (252.0 - 28.0);
+    const cr = Math.cos(0.02), sr = Math.sin(0.02);
+
+    try {
+      ensure(txPhoto.manifest().totalBlocks === 7438, `Expected 7438 blocks, got ${txPhoto.manifest().totalBlocks}`);
+      let donePS = false, donePC = false, framesUsed = 0;
+      for (let f = 0; f < 40 && (!donePS || !donePC); f++) {
+        txPhoto.renderFrame(f, txGray, AirgapPixelFormat.GRAY8);
+        for (let v = 0; v < 768; v++) {
+          const dv = v - 383.5;
+          for (let u = 0; u < 768; u++) {
+            const du = u - 383.5;
+            const sx = oxDisp + sampleScale * (cr * du - sr * dv);
+            const sy = oyDisp + sampleScale * (sr * du + cr * dv);
+            let dn = 24.0;
+            if (sx >= -0.5 && sy >= -0.5 && sx <= AIRGAP_DEFAULT_WIDTH - 0.5 && sy <= AIRGAP_DEFAULT_HEIGHT - 0.5) {
+              const cx = Math.max(0, Math.min(AIRGAP_DEFAULT_WIDTH - 1, sx));
+              const cy = Math.max(0, Math.min(AIRGAP_DEFAULT_HEIGHT - 1, sy));
+              const ix0 = cx | 0, iy0 = cy | 0;
+              const ix1 = Math.min(ix0 + 1, AIRGAP_DEFAULT_WIDTH - 1);
+              const iy1 = Math.min(iy0 + 1, AIRGAP_DEFAULT_HEIGHT - 1);
+              const fx = cx - ix0, fy = cy - iy0;
+              const rawDn =
+                (1 - fy) * ((1 - fx) * txGray[iy0 * AIRGAP_DEFAULT_WIDTH + ix0] + fx * txGray[iy0 * AIRGAP_DEFAULT_WIDTH + ix1]) +
+                     fy  * ((1 - fx) * txGray[iy1 * AIRGAP_DEFAULT_WIDTH + ix0] + fx * txGray[iy1 * AIRGAP_DEFAULT_WIDTH + ix1]);
+              dn = 30.0 + (rawDn - 28.0) * gain;
+            }
+            const q = Math.max(0, Math.min(255, Math.round(dn)));
+            const o = (v * 768 + u) * 4;
+            cam768[o] = q; cam768[o + 1] = q; cam768[o + 2] = q; cam768[o + 3] = 255;
+          }
+        }
+        const stPS = rxPhotoSimd.ingestFrame(cam768, 768, 768, AirgapPixelFormat.RGBA8);
+        const stPC = rxPhotoScal.ingestFrame(cam768, 768, 768, AirgapPixelFormat.RGBA8);
+        ensure(stPS.status === stPC.status && stPS.anchorsDetected === stPC.anchorsDetected &&
+               stPS.uniqueBlocksCollected === stPC.uniqueBlocksCollected,
+               `Partial-Crop 768x768 WASM SIMD128 != Scalar at f=${f}`);
+        if (f === 0) {
+          const dg0 = rxPhotoSimd.diagnostics();
+          ensure(stPS.anchorsDetected === 16 && dg0.cornerMask === 546 && !dg0.hdrBotOk,
+                 `Expected 16 anchors & mask=546 on f=0, got anchors=${stPS.anchorsDetected}, mask=${dg0.cornerMask}`);
+        }
+        framesUsed++;
+        if (stPS.status === AirgapStatus.COMPLETE) donePS = true;
+        if (stPC.status === AirgapStatus.COMPLETE) donePC = true;
+      }
+      ensure(donePS && donePC, `Partial-Crop 768x768 WASM failed to complete in ${framesUsed} frames`);
+      ensure(Buffer.compare(rxPhotoSimd.copyPayload(), photoBytes) === 0, "Partial-Crop SIMD128 secret-photo.jpg mismatch");
+      ensure(Buffer.compare(rxPhotoScal.copyPayload(), photoBytes) === 0, "Partial-Crop Scalar secret-photo.jpg mismatch");
+      console.log(`  WASM Close-Up 768x768 15.9% Crop (secret-photo.jpg 7,438 blocks in ${framesUsed} frames + Guidance/Pacer): SIMD128 == Scalar PASS`);
+    } finally {
+      txPhoto.destroy();
+      rxPhotoSimd.destroy();
+      rxPhotoScal.destroy();
+    }
+  }
+
+  console.log("test_node.mjs: ALL AIRGAP_1.0 WASM SIMD128 == SCALAR & HOSTILE CONTRACT GATES PASSED");
 }
 
 main().catch((err) => {

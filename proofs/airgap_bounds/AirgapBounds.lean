@@ -1,7 +1,7 @@
 /-
   AirgapBounds.lean
   Top-level Zero-Mathlib (`Init`-only) formal verification library for `purrfec-airgap`
-  (`AIRGAP_1.0` + `AIRGAP_2.0` `DPW-Tree`, `10/10` theorems).
+  (`AIRGAP_1.0` `DPW-Tree`, `11/11` theorems).
 -/
 
 import AirgapBounds.Defs

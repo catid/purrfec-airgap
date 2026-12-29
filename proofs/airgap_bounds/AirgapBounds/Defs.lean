@@ -216,7 +216,7 @@ def cyclicGrade3 (t : Nat) : ParityGrade :=
   | 1 => (false, true)
   | _ => (true, true)
 
-/-! ### `AIRGAP_2.0` (`DPW-Tree`) Scale-Continuous `64x64` Super-Cell & `Q12` Definitions -/
+/-! ### `AIRGAP_1.0` (`DPW-Tree`) Scale-Continuous `64x64` Super-Cell & `Q12` Definitions -/
 
 /-- Exact finite integer range sum `sum_{k = 0}^{n - 1} g(k)`. -/
 def sumRange : Nat → (Nat → Int) → Int
@@ -379,7 +379,7 @@ def dpwModeNormSq (m : DpwModeIdx) : Int :=
 /-- `80 x 64` border metadata bit cell (`Z^{80x64}`) for Klein-parity `(t_even, t_odd)` sync. -/
 abbrev HeaderCell := Fin 80 → Fin 64 → Int
 
-/-- Antipolar bit sign (`true |-> +1`, `false |-> -1`). -/
+/-- Antipodal bit sign (`true |-> +1`, `false |-> -1`). -/
 def bitSign (b : Bool) : Int :=
   if b then 1 else -1
 

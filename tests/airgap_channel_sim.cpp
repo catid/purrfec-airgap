@@ -1,5 +1,5 @@
 /*
- * purrfec-airgap (AIRGAP_4.0) — 12-Scenario Ray-Traced Optical Channel Torture & 64/64 Blind Matrix Suite
+ * purrfec-airgap (AIRGAP_1.0) — 12-Scenario Ray-Traced Optical Channel Torture & 64/64 Blind Matrix Suite
  * Copyright (c) 2026 Christopher A. Taylor.  All rights reserved.
  * SPDX-License-Identifier: BSD-3-Clause
  */
@@ -1080,7 +1080,7 @@ static void run_scenario_12_continuous_64_condition_blind_matrix() {
 } // namespace
 
 int main() {
-  std::printf("=== purrfec-airgap (AIRGAP_4.0) 12-Scenario Ray-Traced Optical Torture & 64/64 Blind Matrix ===\n");
+  std::printf("=== purrfec-airgap (AIRGAP_1.0) 12-Scenario Ray-Traced Optical Torture & 64/64 Blind Matrix ===\n");
 
   const OpticalProfile scenarios[8] = {
       {"Scenario-1: 50/50 Uniform 2-Frame Exposure Blend (Straddle=1)",

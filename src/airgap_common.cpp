@@ -1,5 +1,5 @@
 /*
- * purrfec-airgap (AIRGAP_4.0) — Internal SHA-256, Dual-Bullseye SipHash-2-4 Return Beacon & Core API
+ * purrfec-airgap (AIRGAP_1.0) — Internal SHA-256, Dual-Bullseye SipHash-2-4 Return Beacon & Core API
  * Copyright (c) 2026 Christopher A. Taylor.  All rights reserved.
  * SPDX-License-Identifier: BSD-3-Clause
  */
@@ -56,21 +56,22 @@ static void sha256_transform(uint32_t state[8], const uint8_t block[64]) noexcep
   state[4] += e; state[5] += f; state[6] += g; state[7] += h;
 }
 
+// "AG1BCNRETURNMAC!"
 inline constexpr uint8_t kBeaconSipKey[16] = {
-    0x41, 0x47, 0x34, 0x42, 0x43, 0x4e, 0x52, 0x45,
+    0x41, 0x47, 0x31, 0x42, 0x43, 0x4e, 0x52, 0x45,
     0x54, 0x55, 0x52, 0x4e, 0x4d, 0x41, 0x43, 0x21
 };
 
 static inline uint32_t compute_beacon_mac32(uint32_t w32) noexcept {
   uint8_t msg[4];
   write_le32(msg, w32);
-  return static_cast<uint32_t>(airgap::v4inner::v4_siphash24(kBeaconSipKey, msg, 4u) & 0xFFFFFFFFULL);
+  return static_cast<uint32_t>(airgap::inner::siphash24(kBeaconSipKey, msg, 4u) & 0xFFFFFFFFULL);
 }
 
 static inline uint64_t pack_beacon_word64(
     bool rx_locked, bool ack_done, uint32_t display_profile, uint32_t sha256_tag16_val) noexcept {
   const uint32_t w32 =
-      0x4u |
+      0x1u |
       ((rx_locked ? 1u : 0u) << 4u) |
       ((ack_done ? 1u : 0u) << 5u) |
       (((display_profile != 0u) ? 1u : 0u) << 6u) |
@@ -84,7 +85,7 @@ static inline bool verify_beacon_word64(
     uint64_t word64, bool &out_locked, bool &out_done,
     uint32_t &out_display_profile, uint32_t &out_tag16) noexcept {
   const uint32_t w32 = static_cast<uint32_t>(word64 & 0xFFFFFFFFULL);
-  if ((w32 & 0xFu) != 0x4u) return false;
+  if ((w32 & 0xFu) != 0x1u) return false;
   if (((w32 >> 8u) & 0xFFu) != 0xA5u) return false;
   if (((w32 >> 6u) & 0x3u) > 1u) return false;
   const uint32_t mac32 = static_cast<uint32_t>(word64 >> 32u);
@@ -459,7 +460,7 @@ uint32_t airgap_abi_version(void) {
 }
 
 const char *airgap_version_string(void) {
-  return "4.0.1";
+  return "1.0.0";
 }
 
 const char *airgap_status_string(int status) {

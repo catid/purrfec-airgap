@@ -1,12 +1,10 @@
 /*
- * purrfec-airgap (AIRGAP_4.0) — Isolated AVX2 8x8 FWHT & MRC Kernels
+ * purrfec-airgap (AIRGAP_1.0) — Isolated AVX2 8x8 FWHT & MRC Kernels
  * Copyright (c) 2026 Christopher A. Taylor.  All rights reserved.
  * SPDX-License-Identifier: BSD-3-Clause
  */
 
 #include "airgap_kernels.hpp"
-#include "airgap_dpw_common.hpp"
-#include "airgap_v4_polar.hpp"
 
 #if defined(AIRGAP_HAS_AVX2)
 #include <immintrin.h>
@@ -156,7 +154,6 @@ static const KernelTable kAvx2Table = {
     &dpw_tree64_batch_avx2,
     &pyr_down2x_q12_avx2,
     &resample_tile56_q12_avx2,
-    &airgap::v4inner::v4_polar16_decode_impl,
 };
 
 } // namespace

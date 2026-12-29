@@ -1,10 +1,12 @@
 /*
- * purrfec-airgap (AIRGAP_4.0) — Strict C99 ABI & Zero-Padding Verification TU
+ * purrfec-airgap (AIRGAP_1.0) — Strict C99 ABI & Zero-Padding Verification TU
  * Copyright (c) 2026 Christopher A. Taylor.  All rights reserved.
  * SPDX-License-Identifier: BSD-3-Clause
  */
 
 #include "airgap/airgap.h"
+
+typedef char airgap_abi_check_abi_ver_[(AIRGAP_ABI_VERSION == 1u) ? 1 : -1];
 
 int airgap_abi_layout_anchor(void);
 int airgap_abi_layout_anchor(void) {

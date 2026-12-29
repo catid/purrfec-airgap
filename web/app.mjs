@@ -1,5 +1,5 @@
 /*
- * purrfec-airgap (AIRGAP_4.0 v4.0.1) — Zero-Dependency Offline Browser Any-Crop & Duplex App
+ * purrfec-airgap (AIRGAP_1.0) — Zero-Dependency Offline Browser Any-Crop & Duplex App
  * Copyright (c) 2026 Christopher A. Taylor.  All rights reserved.
  * SPDX-License-Identifier: BSD-3-Clause
  */
@@ -15,6 +15,12 @@ import {
   loadAirgapWasm,
 } from "../bindings/wasm/airgap.mjs";
 import { createQrSvgElement } from "./qr.mjs";
+import {
+  projectViewportOntoDisplay,
+  StuckSenderTracker,
+  VideoFramePacer,
+  computeReceiverGuidance,
+} from "./guidance.mjs";
 
 const SECRET_PHOTO_REL = "./secret-photo.jpg";
 const DISPLAY_PROFILE_NAMES = {
@@ -58,11 +64,10 @@ let rxWorkerFallback = false;
 let rxWorkerBackend = "";
 let rxWorkerError = null;
 let rxWorkerDroppedFrames = 0;
-let rxPool = [];
-let rxPoolByteLen = 0;
 let lastBeaconState = null;
 
 let txRunning = false;
+let txAnimId = null;
 let txFrameSeq = 0;
 let txStartSeq = 0;
 let txNextTickMs = 0;
@@ -96,6 +101,10 @@ let rxBeaconVisible = false;
 let rxBeaconImg = null;
 let rxBeaconView = null;
 let rxDownloadUrl = null;
+let rxAutoDownloadedGen = -1;
+
+const rxStuckTracker = new StuckSenderTracker({ thresholdMs: 2000, minLockedFrames: 8 });
+const rxFramePacer = new VideoFramePacer({ fallbackIntervalMs: 45 });
 
 let fileLoadGen = 0;
 
@@ -179,6 +188,7 @@ function stopCamera(hudText = "Stopped") {
   rxWorkerBusy = false;
   rxRoi = null;
   rxRoiUnlockStreak = 0;
+  rxFramePacer.reset();
   camStream?.getTracks().forEach((t) => t.stop());
   camStream = null;
   el("camStartBtn").disabled = !airgapMod;
@@ -194,26 +204,6 @@ function clearRxImagePreview() {
   }
   el("rxCanvas")?.classList.remove("hidden");
   el("rxOverlay")?.classList.remove("hidden");
-}
-
-function acquireTransferBuffer(byteLen) {
-  if (rxPoolByteLen !== byteLen) {
-    rxPool = [];
-    rxPoolByteLen = byteLen;
-  }
-  while (rxPool.length > 0) {
-    const b = rxPool.pop();
-    if (b instanceof ArrayBuffer && b.byteLength === byteLen) {
-      return b;
-    }
-  }
-  return new ArrayBuffer(byteLen);
-}
-
-function recycleTransferBuffer(buf) {
-  if (buf instanceof ArrayBuffer && buf.byteLength === rxPoolByteLen && rxPool.length < 3) {
-    rxPool.push(buf);
-  }
 }
 
 function handleDecodedCameraFrame(st, diag, bstate, grabMs, wasmMs, camMeta, manifestOverride = null, payloadOverride = null) {
@@ -331,11 +321,8 @@ function initRxWorker(wasmUrl) {
           return;
         }
         if (msg.type === "frameResult") {
-          if (msg.buf instanceof ArrayBuffer) {
-            recycleTransferBuffer(msg.buf);
-          }
-          rxWorkerBusy = false;
           if (!rxRunning || msg.gen !== rxCamGen) return;
+          rxWorkerBusy = false;
           const payloadU8 = msg.payloadBuf instanceof ArrayBuffer ? new Uint8Array(msg.payloadBuf) : null;
           handleDecodedCameraFrame(
             msg.st, msg.diag, msg.feedback, msg.grabMs, msg.wasmMs,
@@ -345,9 +332,7 @@ function initRxWorker(wasmUrl) {
         }
         if (msg.type === "workerError") {
           clearTimeout(timer);
-          if (msg.buf instanceof ArrayBuffer) {
-            recycleTransferBuffer(msg.buf);
-          }
+          if (msg.stage === "frame" && msg.gen !== rxCamGen) return;
           rxWorkerBusy = false;
           rxWorkerError = `${msg.stage || "worker"}: ${msg.message || "unknown error"}`;
           if (msg.stage === "init") {
@@ -452,10 +437,43 @@ function updateTxModeHud() {
     `91 Bullseyes · 5 Wavelet Shells · ${DISPLAY_PROFILE_NAMES[txActiveProfile] || "Universal"}`;
 }
 
+function syncTxRunUi() {
+  const btn = el("txToggleBtn");
+  if (btn) btn.textContent = txRunning ? "Pause Fountain" : "Start Optical Fountain";
+  const pausedOv = el("txPausedOverlay");
+  if (pausedOv) {
+    pausedOv.classList.toggle("hidden", Boolean(txRunning || !sender));
+  }
+  const liveBadge = el("txLiveBadge");
+  if (liveBadge) {
+    liveBadge.classList.toggle("hidden", Boolean(!txRunning || !sender));
+    if (txRunning && sender) {
+      liveBadge.textContent = `● LIVE FOUNTAIN · Frame #${txFrameSeq}`;
+    }
+  }
+}
+
+function startTxFountain() {
+  if (!sender || txRunning) return;
+  txRunning = true;
+  txStartMs = performance.now();
+  txStartSeq = txFrameSeq;
+  txNextTickMs = 0;
+  syncTxRunUi();
+  txAnimId = requestAnimationFrame(txLoop);
+}
+
 function pauseTxFountain() {
   txRunning = false;
-  const btn = el("txToggleBtn");
-  if (btn) btn.textContent = "Start Optical Fountain";
+  if (txAnimId !== null) {
+    cancelAnimationFrame(txAnimId);
+    txAnimId = null;
+  }
+  const canvas = el("txCanvas");
+  if (canvas) {
+    canvas.getContext("2d")?.clearRect(0, 0, canvas.width, canvas.height);
+  }
+  syncTxRunUi();
 }
 
 function loadPayloadBytes(bytes, filename) {
@@ -512,8 +530,8 @@ function loadPayloadBytes(bytes, filename) {
     txImageData = ctx.createImageData(AIRGAP_DEFAULT_WIDTH, AIRGAP_DEFAULT_HEIGHT);
     txRgbaView = new Uint8Array(txImageData.data.buffer, txImageData.data.byteOffset, txImageData.data.byteLength);
   }
-  sender.renderFrame(0, txRgbaView, AirgapPixelFormat.RGBA8);
-  ctx.putImageData(txImageData, 0, 0);
+  ctx.clearRect(0, 0, AIRGAP_DEFAULT_WIDTH, AIRGAP_DEFAULT_HEIGHT);
+  syncTxRunUi();
 }
 
 function pollTxReturnBeacon() {
@@ -536,8 +554,7 @@ function pollTxReturnBeacon() {
   const u8 = new Uint8Array(img.data.buffer, img.data.byteOffset, img.data.byteLength);
   const fb = sender.ingestBeacon(u8, w, h, AirgapPixelFormat.RGBA8);
   if (fb.transferComplete) {
-    txRunning = false;
-    el("txToggleBtn").textContent = "Start Optical Fountain";
+    pauseTxFountain();
     el("txBeaconHud").textContent = `ACK Verified (tag 0x${fb.peerSha256Tag.toString(16)}) · Auto-Stopped`;
     return;
   }
@@ -549,10 +566,11 @@ function pollTxReturnBeacon() {
 }
 
 function txLoop(nowMs) {
+  txAnimId = null;
   if (!txRunning || !sender) return;
   if (document.hidden) {
     txNextTickMs = 0;
-    requestAnimationFrame(txLoop);
+    txAnimId = requestAnimationFrame(txLoop);
     return;
   }
   const targetFps = Number(el("fpsSelect").value) || 30;
@@ -578,6 +596,10 @@ function txLoop(nowMs) {
     txFrameSeq += 1;
 
     const framesSinceStart = txFrameSeq - txStartSeq;
+    if ((framesSinceStart & 3) === 0) {
+      const liveBadge = el("txLiveBadge");
+      if (liveBadge) liveBadge.textContent = `● LIVE FOUNTAIN · Frame #${txFrameSeq}`;
+    }
     if (framesSinceStart >= 8 && (framesSinceStart & 7) === 0) {
       const frameBytes = txActiveProfile === AirgapDisplayProfile.FAST_IPS_OLED ? 15762 : 14274;
       const elapsedS = Math.max(0.001, (nowMs - txStartMs) / 1000);
@@ -586,7 +608,7 @@ function txLoop(nowMs) {
       el("txGoodput").textContent = `${mbps.toFixed(2)} MB/s`;
     }
   }
-  if (txRunning) requestAnimationFrame(txLoop);
+  if (txRunning) txAnimId = requestAnimationFrame(txLoop);
 }
 
 function refreshRxBeaconCanvas() {
@@ -613,9 +635,11 @@ function updateReceiverHud(st, frameW, frameH, diagOverride = null, bstateOverri
   el("rxBlocks").textContent = st.blocksNeeded
     ? `${st.uniqueBlocksCollected} / ${st.blocksNeeded} blocks`
     : `${st.uniqueBlocksCollected} blocks`;
-  const permille = st.blocksNeeded
-    ? Math.min(1000, Math.round((1000 * st.uniqueBlocksCollected) / st.blocksNeeded))
-    : 0;
+  const permille = st.transferComplete
+    ? 1000
+    : (st.blocksNeeded
+        ? Math.min(999, Math.floor((1000 * st.uniqueBlocksCollected) / st.blocksNeeded))
+        : 0);
   el("rxProgress").value = permille;
 
   const diag = diagOverride || (receiver ? receiver.diagnostics() : null);
@@ -631,7 +655,7 @@ function updateReceiverHud(st, frameW, frameH, diagOverride = null, bstateOverri
     : "Universal";
   el("rxGeom").textContent = `${st.anchorsDetected} / 91 · ${visPct.toFixed(0)}% vis`;
   el("rxPresetK1").textContent =
-    `5-Shell RM-Polar (${diag?.activeResampleGrid || 64}×${diag?.activeResampleGrid || 64}) · ${profLabel}`;
+    `5-Shell Bobcat (${diag?.activeResampleGrid || 64}×${diag?.activeResampleGrid || 64}) · ${profLabel}`;
   el("rxScaleHud").textContent = (st.anchorsDetected >= 1 || st.measuredPxPerTile > 4.0)
     ? `${st.measuredPxPerTile.toFixed(1)} px/tile · ${partialCropPct > 0 ? `Crop (${visPct.toFixed(0)}% vis / ${partialCropPct.toFixed(0)}% crop)` : "Full View (100%)"}`
     : "Searching…";
@@ -662,23 +686,36 @@ function updateReceiverHud(st, frameW, frameH, diagOverride = null, bstateOverri
     const shellSnrDb = {};
     const shellDecodedFrame = {};
     const shellDecodedTotal = {};
+    const shellRejectedTotal = {};
+    const hasPerShellRej = (
+      (diag.levelRejectedTotal[1] || 0) +
+      (diag.levelRejectedTotal[2] || 0) +
+      (diag.levelRejectedTotal[3] || 0) +
+      (diag.levelRejectedTotal[4] || 0) +
+      (diag.levelRejectedTotal[5] || 0)
+    ) > 0;
     for (let lv = 0; lv < 5; lv++) {
       const snrVal = diag.levelSnrDb[lv] > 0.05 ? Number(diag.levelSnrDb[lv].toFixed(2)) : 0;
+      const rejVal = hasPerShellRej ? (diag.levelRejectedTotal[lv + 1] >>> 0) : 0;
       el(`dSnr${lv}`).textContent = snrVal > 0 ? snrVal.toFixed(1) : "—";
       el(`dDec${lv}`).textContent = `${diag.levelDecodedFrame[lv]}/${diag.levelDecodedTotal[lv]}`;
-      el(`dRej${lv}`).textContent = String(diag.levelRejectedTotal[lv]);
+      el(`dRej${lv}`).textContent = String(rejVal);
       shellSnrDb[SHELL_KEYS[lv]] = snrVal;
       shellDecodedFrame[SHELL_KEYS[lv]] = diag.levelDecodedFrame[lv];
       shellDecodedTotal[SHELL_KEYS[lv]] = diag.levelDecodedTotal[lv];
+      shellRejectedTotal[SHELL_KEYS[lv]] = rejVal;
     }
 
     lastDiagSnapshot = {
-      version: airgapMod ? airgapMod.versionString() : "4.0.1",
+      version: airgapMod ? airgapMod.versionString() : "1.0.0",
       ts: new Date().toISOString(),
       ua: navigator.userAgent,
       cam: {
         frameW,
         frameH,
+        sourceW: el("camVideo")?.videoWidth || 0,
+        sourceH: el("camVideo")?.videoHeight || 0,
+        scheduling: typeof el("camVideo")?.requestVideoFrameCallback === "function" ? "video" : "animation",
         dynamicMaxAxis: rxUseFullAxis ? MAX_CAMERA_AXIS : ADAPTIVE_AXES[rxAxisIdx],
         roi: rxRoi?.active ? { sx: rxRoi.sx, sy: rxRoi.sy, sw: rxRoi.sw, sh: rxRoi.sh } : null,
         fps: Number(rxEmaFps.toFixed(1)),
@@ -715,6 +752,7 @@ function updateReceiverHud(st, frameW, frameH, diagOverride = null, bstateOverri
         snrDb: shellSnrDb,
         decodedFrame: shellDecodedFrame,
         decodedTotal: shellDecodedTotal,
+        macRejectedByShell: shellRejectedTotal,
         macRejectedTotal: diag.levelRejectedTotal[0],
       },
       channel: {
@@ -734,6 +772,46 @@ function updateReceiverHud(st, frameW, frameH, diagOverride = null, bstateOverri
 
   refreshRxBeaconCanvas();
 
+  const nowMs = performance.now();
+  const stuckInfo = rxStuckTracker.update(st, diag, nowMs);
+  const viewportProj = (st.anchorsDetected >= 3)
+    ? projectViewportOntoDisplay(st.cornersXY, frameW, frameH, diag)
+    : null;
+  const guidance = computeReceiverGuidance(st, diag, stuckInfo, rxZeroLockStreak, viewportProj);
+
+  const gBanner = el("rxGuidanceBanner");
+  const gPill = el("rxGuidancePill");
+  const gSub = el("rxGuidanceSub");
+  if (gBanner && gPill && gSub) {
+    gBanner.classList.remove("hidden", "info", "ok", "warn", "alert");
+    gBanner.classList.add(guidance.level || "info");
+    gPill.textContent = guidance.pillText;
+    gSub.textContent = guidance.subText;
+  }
+  const vfFooter = el("rxViewfinderFooter");
+  const vfProg = el("rxVfProgress");
+  const vfAim = el("rxVfAim");
+  const vfHint = el("rxVfHint");
+  if (vfFooter && vfProg && vfHint) {
+    vfFooter.classList.remove("hidden");
+    vfProg.textContent = guidance.progressLabel;
+    vfHint.textContent = st.transferComplete
+      ? "SHA-256 verified — ready below!"
+      : "Verified preview & download link appear at 100%";
+    if (vfAim) {
+      const ar = guidance?.arrows;
+      const syms = [];
+      if (ar?.left) syms.push("←");
+      if (ar?.right) syms.push("→");
+      if (ar?.up) syms.push("↑");
+      if (ar?.down) syms.push("↓");
+      vfAim.textContent = syms.length ? `Aim ${syms.join(" ")}` : "";
+      vfAim.classList.toggle("hidden", syms.length === 0);
+    }
+  }
+  const saveNote = el("rxAutoSaveNote");
+  if (saveNote) saveNote.textContent = guidance.autoSaveHint;
+
   const ov = el("rxOverlay");
   if (ov.width !== frameW || ov.height !== frameH) {
     ov.width = frameW;
@@ -742,8 +820,10 @@ function updateReceiverHud(st, frameW, frameH, diagOverride = null, bstateOverri
   const octx = ov.getContext("2d");
   octx.clearRect(0, 0, frameW, frameH);
   if (st.anchorsDetected >= 1 || st.measuredPxPerTile > 4.0) {
-    octx.strokeStyle = st.status === AirgapStatus.COMPLETE ? "#22c55e" : "#38bdf8";
-    octx.lineWidth = 4;
+    octx.strokeStyle = st.status === AirgapStatus.COMPLETE
+      ? "#22c55e"
+      : (stuckInfo.isStuck ? "#ef4444" : "#38bdf8");
+    octx.lineWidth = Math.max(3, Math.round(Math.min(frameW, frameH) * 0.005));
     octx.beginPath();
     octx.moveTo(st.cornersXY[0], st.cornersXY[1]);
     for (let c = 1; c < 4; c++) {
@@ -752,11 +832,13 @@ function updateReceiverHud(st, frameW, frameH, diagOverride = null, bstateOverri
     octx.closePath();
     octx.stroke();
   }
+  updateReceiverMiniMap(st, diag, stuckInfo, viewportProj, guidance);
 
   if (st.status === AirgapStatus.COMPLETE) {
     const man = manifestOverride || (receiver ? receiver.manifest() : null);
     const payload = payloadOverride || (receiver ? receiver.copyPayload() : null);
     if (!man || !payload) return;
+    const finishGen = rxCamGen;
     const safeManFn = sanitizeDownloadFilename(man.filename, "");
     const imgMime = detectImageMime(payload, safeManFn);
     const dlName = imgMime
@@ -769,7 +851,8 @@ function updateReceiverHud(st, frameW, frameH, diagOverride = null, bstateOverri
     link.download = dlName;
     el("rxVerifiedLabel").textContent =
       `Verified ${dlName} (${payload.byteLength} B · SHA-256 ${hexShort(man.sha256)})`;
-    el("rxDownloadBox").classList.remove("hidden");
+    const dlBox = el("rxDownloadBox");
+    dlBox.classList.remove("hidden");
     if (camStream || rxRunning) {
       stopCamera(imgMime ? "Complete · Image Decoded" : "Complete");
     } else {
@@ -777,6 +860,8 @@ function updateReceiverHud(st, frameW, frameH, diagOverride = null, bstateOverri
       el("camStartBtn").disabled = !airgapMod;
       el("camStopBtn").disabled = true;
     }
+    gBanner?.classList.add("hidden");
+    vfFooter?.classList.add("hidden");
     if (imgMime) {
       const pimg = el("rxPreviewImg");
       if (pimg) {
@@ -785,6 +870,97 @@ function updateReceiverHud(st, frameW, frameH, diagOverride = null, bstateOverri
         el("rxOverlay")?.classList.add("hidden");
         pimg.classList.remove("hidden");
       }
+    }
+    if (rxAutoDownloadedGen !== finishGen) {
+      rxAutoDownloadedGen = finishGen;
+      try {
+        dlBox.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      } catch {
+        // Ignore if smooth scrollIntoView is unsupported
+      }
+    }
+  }
+}
+
+function updateReceiverMiniMap(st, diag, stuckInfo, viewportProj, guidance) {
+  const mapCnv = el("rxMiniMap");
+  if (!mapCnv) return;
+  const locked = Boolean(st && st.anchorsDetected >= 3 && diag?.lockMode && st.status !== AirgapStatus.COMPLETE);
+  mapCnv.classList.toggle("hidden", !locked);
+  if (!locked) return;
+
+  const mapW = mapCnv.width;
+  const mapH = mapCnv.height;
+  const mctx = mapCnv.getContext("2d");
+  mctx.clearRect(0, 0, mapW, mapH);
+
+  // Full 16:9 sender screen box (26 x 15 tile grid)
+  mctx.fillStyle = "#131d2f";
+  mctx.fillRect(0, 0, mapW, mapH);
+
+  // Scanned 10-region cumulative coverage shading
+  const REG_BOXES = [
+    [0.00, 0.00, 0.20, 0.30],
+    [0.80, 0.00, 1.00, 0.30],
+    [0.80, 0.70, 1.00, 1.00],
+    [0.00, 0.70, 0.20, 1.00],
+    [0.15, 0.28, 0.35, 0.72],
+    [0.65, 0.28, 0.85, 0.72],
+    [0.36, 0.00, 0.64, 0.42],
+    [0.36, 0.58, 0.64, 1.00],
+    [0.15, 0.38, 0.46, 0.62],
+    [0.54, 0.38, 0.85, 0.62],
+  ];
+  const seenMask = stuckInfo?.seenCornerMask || (diag?.cornerMask >>> 0);
+  mctx.fillStyle = "rgba(34, 197, 94, 0.24)";
+  for (let i = 0; i < 10; i++) {
+    if (seenMask & (1 << i)) {
+      const [u0, v0, u1, v1] = REG_BOXES[i];
+      mctx.fillRect(u0 * mapW, v0 * mapH, (u1 - u0) * mapW, (v1 - v0) * mapH);
+    }
+  }
+
+  // 26 x 15 subtle tile cells
+  const cellW = mapW / 26;
+  const cellH = mapH / 15;
+  mctx.fillStyle = "rgba(71, 85, 105, 0.5)";
+  for (let r = 0; r < 15; r++) {
+    for (let c = 0; c < 26; c++) {
+      mctx.fillRect(c * cellW + 0.6, r * cellH + 0.6, Math.max(1, cellW - 1.2), Math.max(1, cellH - 1.2));
+    }
+  }
+
+  // Current camera viewport footprint projected onto 16:9 sender display
+  if (viewportProj && viewportProj.quadUv) {
+    const strokeCol = stuckInfo?.isStuck
+      ? "#ef4444"
+      : (guidance?.level === "ok" ? "#22c55e" : "#67e8f9");
+    mctx.fillStyle = stuckInfo?.isStuck
+      ? "rgba(239, 68, 68, 0.36)"
+      : "rgba(103, 232, 249, 0.42)";
+    mctx.strokeStyle = strokeCol;
+    mctx.lineWidth = 1.8;
+    mctx.beginPath();
+    viewportProj.quadUv.forEach((pt, idx) => {
+      const cu = Math.max(-0.08, Math.min(1.08, pt.u));
+      const cv = Math.max(-0.08, Math.min(1.08, pt.v));
+      const qx = cu * mapW;
+      const qy = cv * mapH;
+      if (idx === 0) mctx.moveTo(qx, qy);
+      else mctx.lineTo(qx, qy);
+    });
+    mctx.closePath();
+    mctx.fill();
+    mctx.stroke();
+  }
+
+  // 13 x 7 bullseye lattice markers
+  mctx.fillStyle = "rgba(226, 232, 240, 0.55)";
+  for (let hv = 0; hv < 7; hv++) {
+    const py = ((64 + 128 * hv) / 960) * mapH;
+    for (let hu = 0; hu < 13; hu++) {
+      const px = ((64 + 128 * hu) / 1664) * mapW;
+      mctx.fillRect(px - 0.7, py - 0.7, 1.4, 1.4);
     }
   }
 }
@@ -857,14 +1033,27 @@ function updateNativeDisplayRoi(st, diag, vw, vh, sx, sy, sw, sh, cw, ch) {
   rxRoi = { active: true, vw, vh, sx: nx0, sy: ny0, sw: Math.min(vw - nx0, nsw), sh: Math.min(vh - ny0, nsh) };
 }
 
+function armVideoFrameCallback(video, gen) {
+  if (!video || typeof video.requestVideoFrameCallback !== "function") return;
+  const onVideoFrame = () => {
+    if (!rxRunning || gen !== rxCamGen) return;
+    rxFramePacer.notifyRvfcFrame();
+    video.requestVideoFrameCallback(onVideoFrame);
+  };
+  video.requestVideoFrameCallback(onVideoFrame);
+}
+
 function rxCameraLoop() {
   if (!rxRunning || !camStream) return;
   try {
     const video = el("camVideo");
     if (video.readyState >= 2 && video.videoWidth > 0 && video.videoHeight > 0) {
       const useWorker = Boolean(rxWorker && rxWorkerReady && !rxWorkerFallback);
-      if (useWorker && rxWorkerBusy) {
-        rxWorkerDroppedFrames += 1;
+      const pace = rxFramePacer.poll(video, performance.now(), useWorker && rxWorkerBusy);
+      if (pace.droppedDelta > 0) {
+        rxWorkerDroppedFrames += pace.droppedDelta;
+      }
+      if (!pace.shouldGrab) {
         if (rxRunning) requestAnimationFrame(rxCameraLoop);
         return;
       }
@@ -901,10 +1090,8 @@ function rxCameraLoop() {
       const camMeta = { vw, vh, sx, sy, sw, sh, cw, ch, useRoi };
 
       if (useWorker) {
-        const byteLen = cw * ch * 4;
-        const buf = acquireTransferBuffer(byteLen);
-        new Uint8Array(buf).set(img.data);
-        rxWorkerBusy = true;
+        // getImageData() returns a fresh ArrayBuffer; transfer ownership directly without an extra JS memcpy.
+        const buf = img.data.buffer;
         rxWorker.postMessage(
           {
             type: "frame",
@@ -917,6 +1104,7 @@ function rxCameraLoop() {
           },
           [buf]
         );
+        rxWorkerBusy = true;
       } else {
         if (!receiver || cw > rxCapW || ch > rxCapH) {
           ensureReceiver(MAX_CAMERA_AXIS, MAX_CAMERA_AXIS);
@@ -1108,22 +1296,40 @@ el("txBeaconCamBtn").addEventListener("click", async () => {
 });
 
 el("txToggleBtn").addEventListener("click", () => {
-  txRunning = !txRunning;
-  el("txToggleBtn").textContent = txRunning ? "Pause Fountain" : "Start Optical Fountain";
   if (txRunning) {
-    txStartMs = performance.now();
-    txStartSeq = txFrameSeq;
-    txNextTickMs = 0;
-    requestAnimationFrame(txLoop);
+    pauseTxFountain();
+  } else {
+    startTxFountain();
+  }
+});
+
+el("txPausedOverlay")?.addEventListener("click", (ev) => {
+  ev.stopPropagation();
+  startTxFountain();
+});
+
+el("txPausedOverlay")?.addEventListener("keydown", (ev) => {
+  if (ev.key === "Enter" || ev.key === " ") {
+    ev.preventDefault();
+    startTxFountain();
+  }
+});
+
+el("txCanvas").addEventListener("click", () => {
+  if (!sender) return;
+  if (txRunning) {
+    pauseTxFountain();
+  } else {
+    startTxFountain();
   }
 });
 
 el("fullscreenBtn").addEventListener("click", () => {
-  const cnv = el("txCanvas");
-  if (cnv.requestFullscreen) {
-    cnv.requestFullscreen();
-  } else if (cnv.webkitRequestFullscreen) {
-    cnv.webkitRequestFullscreen();
+  const wrap = el("dropZone") || el("txCanvas");
+  if (wrap.requestFullscreen) {
+    wrap.requestFullscreen();
+  } else if (wrap.webkitRequestFullscreen) {
+    wrap.webkitRequestFullscreen();
   }
 });
 
@@ -1136,6 +1342,8 @@ el("camStartBtn").addEventListener("click", async () => {
   }
   rxRunning = false;
   rxWorkerBusy = false;
+  rxWorkerDroppedFrames = 0;
+  lastDiagSnapshot = null;
   rxZeroLockStreak = 0;
   rxUseFullAxis = false;
   rxAxisIdx = 0;
@@ -1179,6 +1387,9 @@ el("camStartBtn").addEventListener("click", async () => {
       ensureReceiver(initW, initH);
     }
     el("rxDownloadBox").classList.add("hidden");
+    rxStuckTracker.reset();
+    rxFramePacer.reset();
+    rxWorkerDroppedFrames = 0;
     rxLastFrameMs = 0;
     rxEmaFps = 0;
     rxEmaGrabMs = 0;
@@ -1186,6 +1397,7 @@ el("camStartBtn").addEventListener("click", async () => {
     rxEmaLockedWasmMs = 0;
     rxEmaUnlockedWasmMs = 0;
     rxRunning = true;
+    armVideoFrameCallback(video, myGen);
     requestAnimationFrame(rxCameraLoop);
   } catch (err) {
     if (myGen === rxCamGen) {
@@ -1215,8 +1427,9 @@ el("rxBeaconToggleBtn").addEventListener("click", () => {
 
 el("rxResetBtn").addEventListener("click", () => {
   clearRxImagePreview();
-  ++rxCamGen;
+  if (rxRunning) ++rxCamGen;
   rxWorkerBusy = false;
+  lastDiagSnapshot = null;
   receiver?.reset();
   if (rxWorker && rxWorkerReady) {
     rxWorker.postMessage({ type: "reset" });
@@ -1230,9 +1443,18 @@ el("rxResetBtn").addEventListener("click", () => {
   rxRoiUnlockStreak = 0;
   rxEmaLockedWasmMs = 0;
   rxEmaUnlockedWasmMs = 0;
+  rxWorkerDroppedFrames = 0;
+  rxStuckTracker.reset();
+  rxFramePacer.reset();
   el("rxDownloadBox").classList.add("hidden");
+  el("rxGuidanceBanner")?.classList.add("hidden");
+  el("rxViewfinderFooter")?.classList.add("hidden");
   el("rxProgress").value = 0;
   refreshRxBeaconCanvas();
+});
+
+document.addEventListener("visibilitychange", () => {
+  rxStuckTracker.reset();
 });
 
 el("copyDiagBtn").addEventListener("click", async (ev) => {

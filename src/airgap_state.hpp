@@ -1,5 +1,5 @@
 /*
- * purrfec-airgap (AIRGAP_4.0) — Shared Internal Sender & Receiver Arena Structures
+ * purrfec-airgap (AIRGAP_1.0) — Shared Internal Sender & Receiver Arena Structures
  * Copyright (c) 2026 Christopher A. Taylor.  All rights reserved.
  * SPDX-License-Identifier: BSD-3-Clause
  */
@@ -11,8 +11,8 @@
 
 namespace airgap::internal {
 
-static constexpr uint64_t kSenderMagic   = 0x41495247534E4434ULL; // "AIRGSND4"
-static constexpr uint64_t kReceiverMagic = 0x4149524752435634ULL; // "AIRGRCV4"
+static constexpr uint64_t kSenderMagic   = 0x41495247534E4431ULL; // "AIRGSND1"
+static constexpr uint64_t kReceiverMagic = 0x4149524752435631ULL; // "AIRGRCV1"
 
 bool ensure_receiver_fountain(
     airgap_receiver_t *r,

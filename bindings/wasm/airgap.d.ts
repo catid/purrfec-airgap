@@ -1,10 +1,10 @@
 /*
- * purrfec-airgap (AIRGAP_4.0) — TypeScript Definitions for Zero-Dependency Freestanding WASM
+ * purrfec-airgap (AIRGAP_1.0) — TypeScript Definitions for Zero-Dependency Freestanding WASM
  * Copyright (c) 2026 Christopher A. Taylor.  All rights reserved.
  * SPDX-License-Identifier: BSD-3-Clause
  */
 
-export declare const AIRGAP_ABI_VERSION = 4;
+export declare const AIRGAP_ABI_VERSION = 1;
 export declare const AIRGAP_DEFAULT_WIDTH = 1664;
 export declare const AIRGAP_DEFAULT_HEIGHT = 960;
 export declare const AIRGAP_TILES_TOTAL = 390;

@@ -1,5 +1,5 @@
 /*
- * purrfec-airgap (AIRGAP_4.0) — 91-Bullseye 5-Shell Linear-Radiance Haar Wavelet + RM-Polar Engine
+ * purrfec-airgap (AIRGAP_1.0) — 91-Bullseye 5-Shell Linear-Radiance Haar Wavelet + Bobcat 1.0 Engine
  * Copyright (c) 2026 Christopher A. Taylor.  All rights reserved.
  * SPDX-License-Identifier: BSD-3-Clause
  */
@@ -9,8 +9,6 @@
 #endif
 
 #include "airgap_state.hpp"
-#include "kernels/airgap_dpw_common.hpp"
-#include "kernels/airgap_v4_polar.hpp"
 
 #if !defined(__wasm__)
 #include <chrono>
@@ -291,7 +289,7 @@ static inline float packed_tx_sign(const uint8_t bits28[28], uint32_t idx) noexc
 // ============================================================================
 // Sender Scratch Arena (Zero Allocations, Zero .bss)
 // ============================================================================
-struct ContinuousV3TxScratch {
+struct ContinuousTxScratch {
   int16_t luma_q12[kDispW * kDispH];
   int8_t  sm1_signs[kNumTiles * 2u];
   int8_t  s0_signs[kNumTiles * 56u];
@@ -359,14 +357,14 @@ struct ConvergedUnit {
   uint16_t ring_kind;
   uint16_t unit_idx;
   uint32_t q_fseq;
-  uint8_t  v4_kind;
+  uint8_t  unit_kind;
   uint8_t  verified;
   uint8_t  num_cands;
   uint8_t  pay32[16];
   uint8_t  raw_cands[4][38];
 };
 
-struct ContinuousV3TransientHdr {
+struct ContinuousTransientHdr {
   IndexedHub    idx_nodes[128];
   IndexedHub    clean_nodes[128];
   float         fit_dx[128];
@@ -390,7 +388,7 @@ struct ContinuousV3TransientHdr {
   float         tile_wprev[kNumTiles];
 };
 
-struct ContinuousV3Phase1Scratch {
+struct ContinuousPhase1Scratch {
   RawPeak       raw_peaks[4096];
   BullCand      cands[512];
   BullCand      dedup_tmp[512];
@@ -401,10 +399,10 @@ struct ContinuousV3Phase1Scratch {
   int8_t        bfs_used[512];
 };
 
-struct ContinuousV3Phase2Scratch {
+struct ContinuousPhase2Scratch {
   alignas(64) int16_t dpw_in[4u * 4096u];
   alignas(64) int16_t dpw_modes[4u * 4096u];
-  airgap::v4inner::V4PolarWorkspace polar_ws;
+  airgap::inner::InnerFecWorkspace inner_ws;
   ConvergedUnit conv[1792];
   uint32_t      num_conv;
   int8_t        tile_m16_q7[kNumTiles * 672u];
@@ -414,7 +412,8 @@ struct UnitSlotI16 {
   uint32_t fseq;
   uint8_t  decoded;
   uint8_t  obs_count;
-  uint16_t pad;
+  uint8_t  fail_count;
+  uint8_t  pad;
   uint8_t  tx_bits[28];
   int16_t  llr[224];
 };
@@ -424,7 +423,8 @@ struct UnitSlotI8 {
   uint32_t fseq;
   uint8_t  decoded;
   uint8_t  obs_count;
-  uint16_t pad;
+  uint8_t  fail_count;
+  uint8_t  pad;
   uint8_t  tx_bits[28];
   int8_t   llr[224];
 };
@@ -447,7 +447,7 @@ struct LargeBlockStage {
 static constexpr uint32_t kLargeStageSlots = 32u;
 static constexpr uint32_t kMaxEarlyPkts    = 512u;
 
-struct V4EarlyUnit {
+struct EarlyUnit {
   uint16_t ring_kind;
   uint16_t unit_idx;
   uint32_t q_fseq;
@@ -463,7 +463,7 @@ struct BootFarHalfSlot {
   uint8_t  pad[5];
 };
 
-struct ContinuousV3Persistent {
+struct ContinuousPersistent {
   uint64_t magic;
   bool     tracked_valid;
   bool     last_used_blob;
@@ -494,7 +494,7 @@ struct ContinuousV3Persistent {
   uint8_t  prev_tile_walt_q8[kNumTiles];
 
   uint32_t        num_early;
-  V4EarlyUnit     early_v4[kMaxEarlyPkts];
+  EarlyUnit       early_units[kMaxEarlyPkts];
   BootFarHalfSlot bootfar_ring[4];
 
   UnitSlotI16 sm1_ring[kTotalSm1Slots];
@@ -504,10 +504,10 @@ struct ContinuousV3Persistent {
   UnitSlotI8  s2_ring[kTotalS2Slots];
 };
 
-static constexpr uint64_t kContV3PersistMagic = 0x4147563450455233ULL;
+static constexpr uint64_t kContPersistMagic = 0x4147563150455231ULL;
 
 static inline size_t phase1_pyramid_and_ring_bytes(uint32_t max_w, uint32_t max_h) noexcept {
-  const size_t p1_hdr = align_up_64(sizeof(ContinuousV3Phase1Scratch));
+  const size_t p1_hdr = align_up_64(sizeof(ContinuousPhase1Scratch));
   const size_t w2 = max_w / 2u + 2u, h2 = max_h / 2u + 2u;
   const size_t w4 = max_w / 4u + 2u, h4 = max_h / 4u + 2u;
   const size_t w8 = max_w / 8u + 2u, h8 = max_h / 8u + 2u;
@@ -517,7 +517,7 @@ static inline size_t phase1_pyramid_and_ring_bytes(uint32_t max_w, uint32_t max_
 }
 
 static inline size_t phase2_tile_m16_bytes() noexcept {
-  return align_up_64(sizeof(ContinuousV3Phase2Scratch));
+  return align_up_64(sizeof(ContinuousPhase2Scratch));
 }
 
 // ============================================================================
@@ -964,7 +964,7 @@ static void detect_bullseyes_on_plane(
     const uint16_t *full_lin_q12, uint32_t full_w, uint32_t full_h,
     bool blob_fallback,
     uint32_t *integ_ring32,
-    ContinuousV3Phase1Scratch &p1, uint32_t &io_num_cands,
+    ContinuousPhase1Scratch &p1, uint32_t &io_num_cands,
     bool allow_7of8_rays = false,
     bool fine_si0_only = false,
     uint32_t *io_saved_7of8 = nullptr) noexcept {
@@ -1277,7 +1277,7 @@ static void detect_bullseyes_on_plane(
   }
 }
 
-static void dedup_candidates(ContinuousV3Phase1Scratch &p1, uint32_t &io_num_cands) noexcept {
+static void dedup_candidates(ContinuousPhase1Scratch &p1, uint32_t &io_num_cands) noexcept {
   std::sort(p1.cands, p1.cands + io_num_cands, [](const BullCand &a, const BullCand &b) noexcept {
     if (a.score != b.score) return a.score > b.score;
     if (a.cy != b.cy) return a.cy < b.cy;
@@ -1306,7 +1306,7 @@ static void dedup_candidates(ContinuousV3Phase1Scratch &p1, uint32_t &io_num_can
 }
 
 static void diffuse_hub_residuals(
-    ContinuousV3TransientHdr &tr, uint32_t num_idx,
+    ContinuousTransientHdr &tr, uint32_t num_idx,
     const double H[9], float out_dx[kNumHubs], float out_dy[kNumHubs]) noexcept {
   std::memset(tr.hub_detected, 0, sizeof(tr.hub_detected));
   std::memset(out_dx, 0, kNumHubs * sizeof(float));
@@ -1345,9 +1345,88 @@ static void diffuse_hub_residuals(
   }
 }
 
+// Median-relative tight DLT outlier pruner: removes clipped border / false bullseye matches at close-up scale
+// (e.g., 83.5 px/tile where rad_est*0.72 reaches ~15 px) while preserving smooth radial barrel distortion.
+__attribute__((noinline)) static void prune_homography_outliers(
+    IndexedHub *nodes,
+    float *fdx,
+    float *fdy,
+    float *fcx,
+    float *fcy,
+    uint32_t &io_n,
+    double H[9]) noexcept {
+  if (io_n < 5u || io_n > 128u) return;
+  float err2s[128];
+  float sorted_e[128];
+  double old_mse = 0.0;
+  float max_e2 = 0.0f;
+  for (uint32_t i = 0u; i < io_n; ++i) {
+    const float X = static_cast<float>(64 + 128 * nodes[i].u);
+    const float Y = static_cast<float>(64 + 128 * nodes[i].v);
+    float pu = 0.0f, pv = 0.0f;
+    project_disp_raw(H, X, Y, pu, pv);
+    const float dx = pu - nodes[i].cx, dy = pv - nodes[i].cy;
+    const float e2 = dx * dx + dy * dy;
+    err2s[i] = e2;
+    old_mse += static_cast<double>(e2);
+    if (e2 > max_e2) max_e2 = e2;
+  }
+  if (max_e2 <= 2.6f * 2.6f) return;
+  old_mse /= static_cast<double>(io_n);
+  for (uint32_t i = 0u; i < io_n; ++i) sorted_e[i] = std::sqrt(err2s[i]);
+  const uint32_t mid = io_n >> 1u;
+  std::nth_element(sorted_e, sorted_e + mid, sorted_e + io_n);
+  const float thr = std::max(2.6f, 2.8f * sorted_e[mid] + 0.75f);
+  const float thr2 = thr * thr;
+  if (max_e2 <= thr2) return;
+
+  uint8_t keep_mask[128] = {};
+  uint32_t n_keep = 0u;
+  int min_u = 99, max_u = -99, min_v = 99, max_v = -99;
+  for (uint32_t i = 0u; i < io_n; ++i) {
+    if (err2s[i] <= thr2) {
+      keep_mask[i] = 1u;
+      fdx[n_keep] = static_cast<float>(64 + 128 * nodes[i].u);
+      fdy[n_keep] = static_cast<float>(64 + 128 * nodes[i].v);
+      fcx[n_keep] = nodes[i].cx;
+      fcy[n_keep] = nodes[i].cy;
+      min_u = std::min<int>(min_u, nodes[i].u);
+      max_u = std::max<int>(max_u, nodes[i].u);
+      min_v = std::min<int>(min_v, nodes[i].v);
+      max_v = std::max<int>(max_v, nodes[i].v);
+      ++n_keep;
+    }
+  }
+  if (n_keep < 4u || n_keep == io_n || max_u == min_u || max_v == min_v) return;
+
+  double H_new[9] = {};
+  if (!solve_homography_dlt(fdx, fdy, fcx, fcy, n_keep, H_new)) return;
+
+  double new_mse = 0.0;
+  for (uint32_t i = 0u; i < n_keep; ++i) {
+    float pu = 0.0f, pv = 0.0f;
+    project_disp_raw(H_new, fdx[i], fdy[i], pu, pv);
+    const double dx = static_cast<double>(pu - fcx[i]);
+    const double dy = static_cast<double>(pv - fcy[i]);
+    new_mse += dx * dx + dy * dy;
+  }
+  new_mse /= static_cast<double>(n_keep);
+  if (new_mse < old_mse) {
+    uint32_t w_idx = 0u;
+    for (uint32_t i = 0u; i < io_n; ++i) {
+      if (keep_mask[i]) {
+        if (w_idx != i) nodes[w_idx] = nodes[i];
+        ++w_idx;
+      }
+    }
+    std::memcpy(H, H_new, sizeof(H_new));
+    io_n = n_keep;
+  }
+}
+
 static bool try_lock_tracked_lattice(
     const uint16_t *lin_q12, uint32_t w, uint32_t h,
-    ContinuousV3Persistent &ps, ContinuousV3TransientHdr &tr,
+    ContinuousPersistent &ps, ContinuousTransientHdr &tr,
     uint32_t &out_num_idx, double &out_rms_px) noexcept {
   const float rad_est = std::clamp(ps.est_px_per_tile * 0.25f, 2.2f, 56.0f);
   const int pan_win   = std::clamp(static_cast<int>(std::ceil(ps.est_px_per_tile * 0.42f)), 8, 40);
@@ -1378,7 +1457,7 @@ static bool try_lock_tracked_lattice(
         float tx = pred_x, ty = pred_y;
         float r_tr = rad_est;
         bool ok = false;
-        if (rad_est >= 5.0f && (allow_fast2 != 0 || n_fit >= 4u)) {
+        if (rad_est >= 5.0f && ((allow_fast2 != 0 && (ps.last_num_idx >= 64u || have_shift)) || n_fit >= 4u)) {
           ok = refine_bullseye_fullres(lin_q12, w, h, tx, ty, r_tr, lb, lw, ps.last_used_blob, 2);
         }
         if (!ok) {
@@ -1472,6 +1551,7 @@ static bool try_lock_tracked_lattice(
   }
 
   std::memcpy(tr.idx_nodes, tr.clean_nodes, n_in * sizeof(IndexedHub));
+  prune_homography_outliers(tr.idx_nodes, tr.fit_dx, tr.fit_dy, tr.fit_cx, tr.fit_cy, n_in, H_cand);
   diffuse_hub_residuals(tr, n_in, H_cand, tr.hub_res_dx, tr.hub_res_dy);
 
   auto estimate_tile_px = [&](uint32_t count) noexcept -> float {
@@ -1579,6 +1659,7 @@ static bool try_lock_tracked_lattice(
             std::memcpy(H_cand, H_ext, sizeof(H_cand));
             std::memcpy(tr.idx_nodes, tr.clean_nodes, n_in2 * sizeof(IndexedHub));
             n_in = n_in2;
+            prune_homography_outliers(tr.idx_nodes, tr.fit_dx, tr.fit_dy, tr.fit_cx, tr.fit_cy, n_in, H_cand);
             diffuse_hub_residuals(tr, n_in, H_cand, tr.hub_res_dx, tr.hub_res_dy);
           }
         }
@@ -1636,19 +1717,21 @@ static bool try_lock_tracked_lattice(
   project_disp_mesh(H_cand, tr.hub_res_dx, tr.hub_res_dy, mean_X, mean_Y + 64.0f, p2x, p2y);
   const float est_tile = 0.5f * (std::hypot(p1x - p0x, p1y - p0y) + std::hypot(p2x - p0x, p2y - p0y));
   if (!(est_tile >= 6.0f && est_tile <= 260.0f)) return false;
+  const double cand_rms = std::sqrt(rms_sq / static_cast<double>(n_in));
+  if (est_tile >= 32.0f && n_in <= 36u && cand_rms > 2.6) return false;
 
   std::memcpy(ps.H, H_cand, sizeof(H_cand));
   std::memcpy(ps.hub_res_dx, tr.hub_res_dx, sizeof(ps.hub_res_dx));
   std::memcpy(ps.hub_res_dy, tr.hub_res_dy, sizeof(ps.hub_res_dy));
   ps.est_px_per_tile = est_tile;
   out_num_idx = n_in;
-  out_rms_px  = std::sqrt(rms_sq / static_cast<double>(n_in));
+  out_rms_px  = cand_rms;
   return true;
 }
 
 static bool assemble_and_index_lattice(
     const uint16_t *lin_q12, uint32_t w, uint32_t h,
-    uint32_t num_cands, ContinuousV3Phase1Scratch &p1, ContinuousV3TransientHdr &tr,
+    uint32_t num_cands, ContinuousPhase1Scratch &p1, ContinuousTransientHdr &tr,
     double H_out[9], float res_dx_out[kNumHubs], float res_dy_out[kNumHubs],
     float &out_est_tile, uint32_t &out_num_idx, double &out_rms_px,
     bool low_contrast_blur = false) noexcept {
@@ -2023,6 +2106,7 @@ static bool assemble_and_index_lattice(
     }
   }
   std::memcpy(tr.idx_nodes, tr.clean_nodes, n_in * sizeof(IndexedHub));
+  prune_homography_outliers(tr.idx_nodes, tr.fit_dx, tr.fit_dy, tr.fit_cx, tr.fit_cy, n_in, H_out);
   diffuse_hub_residuals(tr, n_in, H_out, res_dx_out, res_dy_out);
 
   double rms_sq = 0.0;
@@ -2109,6 +2193,7 @@ static bool assemble_and_index_lattice(
       double H_ref[9];
       if (solve_homography_dlt(tr.fit_dx, tr.fit_dy, tr.fit_cx, tr.fit_cy, n_in, H_ref)) {
         std::memcpy(H_out, H_ref, sizeof(H_ref));
+        prune_homography_outliers(tr.idx_nodes, tr.fit_dx, tr.fit_dy, tr.fit_cx, tr.fit_cy, n_in, H_out);
       }
       diffuse_hub_residuals(tr, n_in, H_out, res_dx_out, res_dy_out);
       rms_sq = 0.0;
@@ -2133,7 +2218,7 @@ static bool decode_hub_beacons_and_fseq(
     const uint16_t *lin_q12, uint32_t w, uint32_t h,
     bool has_last_fseq, bool epoch_confirmed, uint32_t last_fseq, bool last_used_blob,
     const double H[9], const float res_dx[kNumHubs], const float res_dy[kNumHubs],
-    ContinuousV3TransientHdr &tr, uint32_t num_idx,
+    ContinuousTransientHdr &tr, uint32_t num_idx,
     uint32_t &out_dom_fseq, float &out_mean_alpha, float &out_mean_beta,
     double &out_collar_snr_db, uint32_t &out_vis_tiles, uint32_t &out_crop_tiles) noexcept {
   std::memset(tr.hub_P8, 0, sizeof(tr.hub_P8));
@@ -2205,7 +2290,7 @@ static bool decode_hub_beacons_and_fseq(
   }
   if (valid_beacons < 3u) return false;
 
-  const bool lock_ep_win = has_last_fseq && epoch_confirmed && (valid_beacons >= 16u);
+  const bool try_ep_win = has_last_fseq && epoch_confirmed && (valid_beacons >= 4u);
   const uint32_t last_ep = (last_fseq >> 3u) & 511u;
 
   uint32_t best_ep = 0u;
@@ -2256,9 +2341,29 @@ static bool decode_hub_beacons_and_fseq(
 
   float snr_lin = 0.0f;
   bool ep_ok = false;
-  if (lock_ep_win) {
-    for (int d = -2; d <= 12; ++d) {
-      eval_single_ep((last_ep + static_cast<uint32_t>(512 + d)) & 511u);
+  if (try_ep_win) {
+    if (valid_beacons < 12u) {
+      // On tiny crops (4..11 beacons), check immediate [-1, +2] epoch neighborhood first; only widen to [-2, +12]
+      // if a candidate outside [-1, +2] is genuinely >= 12% stronger (avoids 5-beacon d=+4/+10 sign-tie jumps).
+      for (int d = -1; d <= 2; ++d) {
+        eval_single_ep((last_ep + static_cast<uint32_t>(512 + d)) & 511u);
+      }
+      const uint32_t near_ep = best_ep;
+      const int near_r = dom_r;
+      const float near_coh = best_coh;
+      for (int d = -2; d <= 12; ++d) {
+        if (d >= -1 && d <= 2) continue;
+        eval_single_ep((last_ep + static_cast<uint32_t>(512 + d)) & 511u);
+      }
+      if (near_coh > 0.0f && best_coh <= near_coh * 1.12f) {
+        best_ep  = near_ep;
+        dom_r    = near_r;
+        best_coh = near_coh;
+      }
+    } else {
+      for (int d = -2; d <= 12; ++d) {
+        eval_single_ep((last_ep + static_cast<uint32_t>(512 + d)) & 511u);
+      }
     }
     float dom_sq = 1e-6f;
     for (uint32_t i = 0u; i < num_idx; ++i) {
@@ -2267,8 +2372,31 @@ static bool decode_hub_beacons_and_fseq(
       dom_sq += pv * pv;
     }
     const float z_dom = best_coh / std::sqrt(dom_sq);
-    const float min_z_dom = std::min(4.35f, 0.72f * std::sqrt(static_cast<float>(valid_beacons)));
-    ep_ok = (z_dom >= min_z_dom) && check_ep_snr(snr_lin, 5.2f);
+    const float min_z_dom = std::min(4.35f, 0.70f * std::sqrt(static_cast<float>(valid_beacons)));
+    const float min_sig = (valid_beacons >= 12u) ? 5.2f : 4.2f;
+    float win_snr_lin = 0.0f;
+    const bool win_ok = (z_dom >= min_z_dom) && check_ep_snr(win_snr_lin, min_sig);
+    if (win_ok && valid_beacons >= 16u) {
+      snr_lin = win_snr_lin;
+      ep_ok = true;
+    } else if (win_ok) {
+      // For small crops (4..15 beacons), 8-bit/12-bit sign vectors collide across 512 epochs:
+      // prefer the cryptographically confirmed local epoch window unless a true jump peak (>1.22x) exists globally.
+      const uint32_t win_ep = best_ep;
+      const int win_r = dom_r;
+      const float win_coh = best_coh;
+      best_coh = -1e9f;
+      for (uint32_t ep = 0u; ep < 512u; ++ep) eval_single_ep(ep);
+      if (best_coh <= win_coh * 1.22f) {
+        best_ep  = win_ep;
+        dom_r    = win_r;
+        best_coh = win_coh;
+        snr_lin  = win_snr_lin;
+        ep_ok    = true;
+      } else {
+        ep_ok = check_ep_snr(snr_lin, 2.85f);
+      }
+    }
   }
   if (!ep_ok) {
     best_coh = -1e9f;
@@ -2473,7 +2601,7 @@ static void resample_visible_tiles(
     const airgap::kernels::KernelTable *kt,
     const uint16_t *lin_q12, uint32_t w, uint32_t h, bool sample_s2,
     const double H[9], const float res_dx[kNumHubs], const float res_dy[kNumHubs],
-    ContinuousV3TransientHdr &tr, ContinuousV3Persistent &ps, ContinuousV3Phase2Scratch &p2,
+    ContinuousTransientHdr &tr, ContinuousPersistent &ps, ContinuousPhase2Scratch &p2,
     uint32_t &io_vis_tiles, uint32_t &out_glared_tiles) noexcept {
   out_glared_tiles = 0u;
   uint32_t dpw_batch_tidx[4];
@@ -2587,6 +2715,7 @@ static inline UnitSlotI16 &get_ring_slot_i16(UnitSlotI16 *ring, uint32_t unit_id
     s.fseq = q12 & 4095u;
     s.decoded = 0u;
     s.obs_count = 0u;
+    s.fail_count = 0u;
     std::memset(s.llr, 0, sizeof(s.llr));
   }
   return s;
@@ -2604,6 +2733,7 @@ static inline UnitSlotI16 &get_sm1_ring_slot_i16(UnitSlotI16 *ring, uint32_t uni
     s.fseq = qb;
     s.decoded = 0u;
     s.obs_count = 0u;
+    s.fail_count = 0u;
     std::memset(s.llr, 0, sizeof(s.llr));
   }
   return s;
@@ -2621,6 +2751,7 @@ static inline UnitSlotI8 &get_s2_ring_slot(UnitSlotI8 *ring, uint32_t unit_idx, 
     s.fseq = q12 & 4095u;
     s.decoded = 0u;
     s.obs_count = 0u;
+    s.fail_count = 0u;
     std::memset(s.llr, 0, sizeof(s.llr));
   }
   return s;
@@ -2637,18 +2768,18 @@ static inline const UnitSlotI8 *find_decoded_s2_slot(const UnitSlotI8 *ring, uin
 // Public Internal Hooks for Sender & Receiver
 // ============================================================================
 size_t continuous_tx_scratch_bytes() noexcept {
-  return sizeof(ContinuousV3TxScratch);
+  return sizeof(ContinuousTxScratch);
 }
 
 size_t continuous_rx_transient_bytes(uint32_t max_cam_w, uint32_t max_cam_h) noexcept {
-  const size_t hdr = align_up_64(sizeof(ContinuousV3TransientHdr));
+  const size_t hdr = align_up_64(sizeof(ContinuousTransientHdr));
   const size_t ph1 = phase1_pyramid_and_ring_bytes(max_cam_w, max_cam_h);
   const size_t ph2 = phase2_tile_m16_bytes();
   return hdr + ((ph1 > ph2) ? ph1 : ph2);
 }
 
 size_t continuous_rx_persistent_bytes(bool support_large_blocks) noexcept {
-  size_t sz = align_up_64(sizeof(ContinuousV3Persistent));
+  size_t sz = align_up_64(sizeof(ContinuousPersistent));
   if (support_large_blocks) {
     sz += align_up_64(static_cast<size_t>(kLargeStageSlots) * sizeof(LargeBlockStage));
   }
@@ -2664,10 +2795,10 @@ __attribute__((noinline)) airgap_status_t render_continuous_frame(
   if (sender == nullptr || sender->cont_scratch == nullptr || pixels_out == nullptr) {
     return AIRGAP_ERR_INVALID_ARG;
   }
-  if (sender->cont_scratch_bytes < sizeof(ContinuousV3TxScratch)) {
+  if (sender->cont_scratch_bytes < sizeof(ContinuousTxScratch)) {
     return AIRGAP_ERR_BUFFER_TOO_SMALL;
   }
-  auto *tx = reinterpret_cast<ContinuousV3TxScratch *>(sender->cont_scratch);
+  auto *tx = reinterpret_cast<ContinuousTxScratch *>(sender->cont_scratch);
   tx->has_cached_wh = false;
 
   const uint32_t bsz = sender->fountain_block_bytes;
@@ -2694,19 +2825,19 @@ __attribute__((noinline)) airgap_status_t render_continuous_frame(
     std::memcpy(dst8, tx->wh_block_buf + slice_i * 8u, 8u);
   };
 
-  auto emit_v4_unit224_at = [&](uint32_t fseq_src, uint32_t shell_kind, uint32_t uidx, int8_t out224[224]) noexcept {
-    using namespace airgap::v4inner;
-    const V4UnitKind uk = v4_classify_unit(fseq_src, shell_kind, uidx, tx_disp_prof);
-    if (uk == V4UnitKind::Boot142) {
-      v4_encode_boot142_bpsk224(
+  auto emit_inner_unit224_at = [&](uint32_t fseq_src, uint32_t shell_kind, uint32_t uidx, int8_t out224[224]) noexcept {
+    using namespace airgap::inner;
+    const UnitKind uk = classify_unit(fseq_src, shell_kind, uidx, tx_disp_prof);
+    if (uk == UnitKind::Boot142) {
+      encode_boot142_bpsk224(
           sender->raw_fountain_bytes, sender->eff_session_seed,
           fseq_src, tx_epoch8, tx_disp_prof, static_cast<uint8_t>(shell_kind),
           static_cast<uint16_t>(uidx), out224);
       return;
     }
-    if (uk == V4UnitKind::BootFarA || uk == V4UnitKind::BootFarB) {
-      const uint8_t half_b = (uk == V4UnitKind::BootFarB) ? 1u : 0u;
-      v4_encode_bootfar_bpsk224(
+    if (uk == UnitKind::BootFarA || uk == UnitKind::BootFarB) {
+      const uint8_t half_b = (uk == UnitKind::BootFarB) ? 1u : 0u;
+      encode_bootfar_bpsk224(
           sender->raw_fountain_bytes, sender->eff_session_seed,
           fseq_src, tx_epoch8, tx_disp_prof, half_b, static_cast<uint8_t>(shell_kind),
           static_cast<uint16_t>(uidx), out224);
@@ -2715,18 +2846,18 @@ __attribute__((noinline)) airgap_status_t render_continuous_frame(
     const uint16_t cq12 = (shell_kind == 4u)
         ? static_cast<uint16_t>((fseq_src & 4095u) & ~3u)
         : static_cast<uint16_t>(fseq_src & 4095u);
-    const uint32_t pid0 = v4_alloc_slice_pid0(fseq_src, shell_kind, uidx, slices_per_blk, tx_disp_prof);
-    if (uk == V4UnitKind::Data8B_B8) {
+    const uint32_t pid0 = alloc_slice_pid0(fseq_src, shell_kind, uidx, slices_per_blk, tx_disp_prof);
+    if (uk == UnitKind::Data8B_B8) {
       uint8_t pay8[8];
       fetch_wh_slice8(pid0, pay8);
-      v4_encode_data_bpsk(kV4ProfB8, pay8, tx_epoch8, cq12,
-                          static_cast<uint8_t>(shell_kind), static_cast<uint16_t>(uidx), out224);
+      encode_data_bpsk(kProfB8, pay8, tx_epoch8, cq12,
+                       static_cast<uint8_t>(shell_kind), static_cast<uint16_t>(uidx), out224);
     } else {
       uint8_t pay16[16];
       fetch_wh_slice8(pid0, pay16);
-      fetch_wh_slice8((pid0 + 1u) % kV4MaxSlicePktId, pay16 + 8u);
-      v4_encode_data_bpsk(kV4ProfH16, pay16, tx_epoch8, cq12,
-                          static_cast<uint8_t>(shell_kind), static_cast<uint16_t>(uidx), out224);
+      fetch_wh_slice8((pid0 + 1u) % kMaxSlicePktId, pay16 + 8u);
+      encode_data_bpsk(kProfH16, pay16, tx_epoch8, cq12,
+                       static_cast<uint8_t>(shell_kind), static_cast<uint16_t>(uidx), out224);
     }
   };
 
@@ -2738,7 +2869,7 @@ __attribute__((noinline)) airgap_status_t render_continuous_frame(
     const uint32_t sm1_fseq = frame_seq & ~3u;
     int8_t sm1_cw[224];
     for (uint32_t uidx = 0u; uidx < 3u; ++uidx) {
-      emit_v4_unit224_at(sm1_fseq, 4u, uidx, sm1_cw);
+      emit_inner_unit224_at(sm1_fseq, 4u, uidx, sm1_cw);
       const uint32_t tx_base = 1u + uidx * 8u;
       for (uint32_t ty = 0u; ty < 14u; ++ty) {
         for (uint32_t dx = 0u; dx < 8u; ++dx) {
@@ -2757,7 +2888,7 @@ __attribute__((noinline)) airgap_status_t render_continuous_frame(
   if (is_far_frame) {
     int8_t cw224[224];
     for (uint32_t q = 0u; q < kNumFarQuads; ++q) {
-      emit_v4_unit224_at(frame_seq, 3u, q, cw224);
+      emit_inner_unit224_at(frame_seq, 3u, q, cw224);
       for (uint32_t ti = 0u; ti < 16u; ++ti) {
         const uint32_t tidx = static_cast<uint32_t>(kLatticeTables.far_quad_ty[q][ti]) * kTilesX +
                               kLatticeTables.far_quad_tx[q][ti];
@@ -2776,7 +2907,7 @@ __attribute__((noinline)) airgap_status_t render_continuous_frame(
     for (uint32_t hv = 0u; hv < kHubsY; ++hv) {
       for (uint32_t hu = 0u; hu < kHubsX; ++hu) {
         const uint32_t hidx = hv * kHubsX + hu;
-        emit_v4_unit224_at(frame_seq, 0u, hidx, cw224);
+        emit_inner_unit224_at(frame_seq, 0u, hidx, cw224);
         for (uint32_t qy = 0u; qy < 2u; ++qy) {
           for (uint32_t qx = 0u; qx < 2u; ++qx) {
             const uint32_t tidx = (hv * 2u + qy) * kTilesX + (hu * 2u + qx);
@@ -2793,7 +2924,7 @@ __attribute__((noinline)) airgap_status_t render_continuous_frame(
       for (uint32_t ty = 0u; ty < kTilesY; ++ty) {
         for (uint32_t d = 0u; d < 13u; ++d) {
           const uint32_t uidx = ty * 13u + d;
-          emit_v4_unit224_at(frame_seq, 1u, uidx, cw224);
+          emit_inner_unit224_at(frame_seq, 1u, uidx, cw224);
           const uint32_t t0 = ty * kTilesX + d * 2u;
           std::memcpy(tx->s1_signs + t0 * 112u, cw224, 112u);
           std::memcpy(tx->s1_signs + (t0 + 1u) * 112u, cw224 + 112u, 112u);
@@ -2803,14 +2934,14 @@ __attribute__((noinline)) airgap_status_t render_continuous_frame(
       uint32_t uidx = 0u;
       for (uint32_t d = 0u; d < 7u; ++d) {
         for (uint32_t tcol = 0u; tcol < kTilesX; ++tcol, ++uidx) {
-          emit_v4_unit224_at(frame_seq, 1u, uidx, cw224);
+          emit_inner_unit224_at(frame_seq, 1u, uidx, cw224);
           const uint32_t t0 = (d * 2u) * kTilesX + tcol;
           std::memcpy(tx->s1_signs + t0 * 112u, cw224, 112u);
           std::memcpy(tx->s1_signs + (t0 + kTilesX) * 112u, cw224 + 112u, 112u);
         }
       }
       for (uint32_t d = 0u; d < 13u; ++d, ++uidx) {
-        emit_v4_unit224_at(frame_seq, 1u, uidx, cw224);
+        emit_inner_unit224_at(frame_seq, 1u, uidx, cw224);
         const uint32_t t0 = 14u * kTilesX + d * 2u;
         std::memcpy(tx->s1_signs + t0 * 112u, cw224, 112u);
         std::memcpy(tx->s1_signs + (t0 + 1u) * 112u, cw224 + 112u, 112u);
@@ -2821,7 +2952,7 @@ __attribute__((noinline)) airgap_status_t render_continuous_frame(
   for (uint32_t tidx = 0u; tidx < kNumTiles; ++tidx) {
     for (uint32_t sub = 0u; sub < 2u; ++sub) {
       const uint32_t uidx = tidx * 2u + sub;
-      emit_v4_unit224_at(frame_seq, 2u, uidx, tx->s2_signs + uidx * 224u);
+      emit_inner_unit224_at(frame_seq, 2u, uidx, tx->s2_signs + uidx * 224u);
     }
   }
 
@@ -2987,7 +3118,7 @@ __attribute__((noinline)) airgap_status_t render_continuous_frame(
 __attribute__((noinline)) static bool acquire_or_track_far_collar_homography(
     const uint16_t *lin_q12, uint32_t w, uint32_t h,
     bool have_seed_H, const double seed_H[9],
-    ContinuousV3TransientHdr &tr,
+    ContinuousTransientHdr &tr,
     double H_out[9], float res_dx_out[kNumHubs], float res_dy_out[kNumHubs],
     float &out_est_tile, uint32_t &out_num_idx, double &out_rms_px) noexcept {
   if (w < 160u || h < 120u || w > 600u || h > 360u) return false;
@@ -3270,12 +3401,12 @@ __attribute__((noinline)) static bool acquire_or_track_far_collar_homography(
 // ============================================================================
 void reset_continuous_receiver(airgap_receiver_t *receiver) noexcept {
   if (receiver == nullptr || receiver->cont_persistent == nullptr ||
-      receiver->cont_persistent_bytes < sizeof(ContinuousV3Persistent)) {
+      receiver->cont_persistent_bytes < sizeof(ContinuousPersistent)) {
     return;
   }
   std::memset(receiver->cont_persistent, 0, receiver->cont_persistent_bytes);
-  auto *ps = reinterpret_cast<ContinuousV3Persistent *>(receiver->cont_persistent);
-  ps->magic = kContV3PersistMagic;
+  auto *ps = reinterpret_cast<ContinuousPersistent *>(receiver->cont_persistent);
+  ps->magic = kContPersistMagic;
   for (uint32_t i = 0u; i < kTotalSm1Slots; ++i) ps->sm1_ring[i].fseq = 0xFFFFFFFFu;
   for (uint32_t i = 0u; i < kTotalFarSlots; ++i) ps->far_ring[i].fseq = 0xFFFFFFFFu;
   for (uint32_t i = 0u; i < kTotalS0Slots;  ++i) ps->s0_ring[i].fseq  = 0xFFFFFFFFu;
@@ -3363,11 +3494,11 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
   };
 
   uint8_t *tr_base = receiver->cont_transient;
-  auto &tr = *reinterpret_cast<ContinuousV3TransientHdr *>(tr_base);
-  uint8_t *overlay_base = tr_base + align_up_64(sizeof(ContinuousV3TransientHdr));
+  auto &tr = *reinterpret_cast<ContinuousTransientHdr *>(tr_base);
+  uint8_t *overlay_base = tr_base + align_up_64(sizeof(ContinuousTransientHdr));
 
-  auto *ps_cand = reinterpret_cast<ContinuousV3Persistent *>(receiver->cont_persistent);
-  const bool have_live_ps = receiver->continuous_initialized && (ps_cand->magic == kContV3PersistMagic);
+  auto *ps_cand = reinterpret_cast<ContinuousPersistent *>(receiver->cont_persistent);
+  const bool have_live_ps = receiver->continuous_initialized && (ps_cand->magic == kContPersistMagic);
   if (have_live_ps && (ps_cand->prev_cam_w != width || ps_cand->prev_cam_h != height)) {
     const uint64_t lhs = static_cast<uint64_t>(width) * static_cast<uint64_t>(ps_cand->prev_cam_h);
     const uint64_t rhs = static_cast<uint64_t>(height) * static_cast<uint64_t>(ps_cand->prev_cam_w);
@@ -3456,8 +3587,8 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
     const uint32_t w4 = w2 >> 1u,    h4 = h2 >> 1u;
     const uint32_t w8 = w4 >> 1u,    h8 = h4 >> 1u;
 
-    auto &p1 = *reinterpret_cast<ContinuousV3Phase1Scratch *>(overlay_base);
-    uint8_t *p1_after = overlay_base + align_up_64(sizeof(ContinuousV3Phase1Scratch));
+    auto &p1 = *reinterpret_cast<ContinuousPhase1Scratch *>(overlay_base);
+    uint8_t *p1_after = overlay_base + align_up_64(sizeof(ContinuousPhase1Scratch));
     auto *pyr2 = reinterpret_cast<uint16_t *>(p1_after);
     auto *pyr4 = pyr2 + static_cast<size_t>(w2 + 2u) * (h2 + 2u);
     auto *pyr8 = pyr4 + static_cast<size_t>(w4 + 2u) * (h4 + 2u);
@@ -3489,7 +3620,8 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
 
     if (!lattice_ok) {
       const uint64_t px_area = static_cast<uint64_t>(width) * static_cast<uint64_t>(height);
-      const bool time_slice_cold = (px_area > 600000ULL);
+      // Include the mobile 768 x 768 (589,824 px) camera tier in the three-frame fallback schedule.
+      const bool time_slice_cold = (px_area >= 768ULL * 768ULL);
       const bool large_frame     = (px_area > 1150000ULL);
       const uint32_t cold_slot   = (receiver->diag.frames_ingested > 0u)
           ? ((receiver->diag.frames_ingested - 1u) % 3u)
@@ -3698,15 +3830,24 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
       std::chrono::duration_cast<std::chrono::microseconds>(t_after_grid - t_start).count());
 #endif
 
-  if (!lattice_ok) {
+  auto lost_lock = [&]() noexcept -> airgap_status_t {
     if (have_live_ps) ps_cand->tracked_valid = false;
+    airgap_receiver_diagnostics_t &dg = receiver->diag;
+    airgap_receiver_diagnostics_t empty{};
+    empty.frames_ingested = dg.frames_ingested;
+    empty.frames_locked   = dg.frames_locked;
+    std::memcpy(empty.level_decoded_total,  dg.level_decoded_total,  sizeof(dg.level_decoded_total));
+    std::memcpy(empty.level_rejected_total, dg.level_rejected_total, sizeof(dg.level_rejected_total));
 #if !defined(__wasm__)
-    receiver->diag.registration_us = grid_us;
+    empty.registration_us = grid_us;
 #endif
+    dg = empty;
     receiver->last_rx_locked = false;
     if (out_stats != nullptr) *out_stats = stats;
     return AIRGAP_NEED_MORE;
-  }
+  };
+
+  if (!lattice_ok) return lost_lock();
 
   uint32_t dom_fseq = 0u;
   float mean_alpha = 0.0f, mean_beta = 0.0f;
@@ -3723,21 +3864,13 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
       tr, num_idx,
       dom_fseq, mean_alpha, mean_beta, collar_snr_db, vis_tiles, crop_tiles);
 
-  if (!hdr_ok) {
-    if (have_live_ps) ps_cand->tracked_valid = false;
-#if !defined(__wasm__)
-    receiver->diag.registration_us = grid_us;
-#endif
-    receiver->last_rx_locked = false;
-    if (out_stats != nullptr) *out_stats = stats;
-    return AIRGAP_NEED_MORE;
-  }
+  if (!hdr_ok) return lost_lock();
 
-  if (!receiver->continuous_initialized || ps_cand->magic != kContV3PersistMagic) {
+  if (!receiver->continuous_initialized || ps_cand->magic != kContPersistMagic) {
     reset_continuous_receiver(receiver);
   }
 
-  ContinuousV3Persistent &ps = *ps_cand;
+  ContinuousPersistent &ps = *ps_cand;
   std::memcpy(ps.H, H_loc, sizeof(H_loc));
   std::memcpy(ps.hub_res_dx, tr.hub_res_dx, sizeof(ps.hub_res_dx));
   std::memcpy(ps.hub_res_dy, tr.hub_res_dy, sizeof(ps.hub_res_dy));
@@ -3771,10 +3904,10 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
                               receiver->cfg.max_transfer_bytes) > 262208ULL;
   auto *large_stage = support_large
       ? reinterpret_cast<LargeBlockStage *>(
-            reinterpret_cast<uint8_t *>(&ps) + align_up_64(sizeof(ContinuousV3Persistent)))
+            reinterpret_cast<uint8_t *>(&ps) + align_up_64(sizeof(ContinuousPersistent)))
       : nullptr;
 
-  auto &p2 = *reinterpret_cast<ContinuousV3Phase2Scratch *>(overlay_base);
+  auto &p2 = *reinterpret_cast<ContinuousPhase2Scratch *>(overlay_base);
   const bool sample_s2 = (est_tile_loc >= 42.5f);
   uint32_t glared_tiles = 0u;
   resample_visible_tiles(
@@ -3792,7 +3925,12 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
   uint32_t mrc_combines = 0u;
   uint32_t sic_cancels  = 0u;
   uint32_t crc_rej      = 0u;
+  uint32_t already_dec_frame = 0u;
   uint32_t dec_per_shell[5] = {};
+  uint32_t rej_per_shell[5] = {};
+  auto shell_diag_idx = [](uint16_t rk) noexcept -> uint32_t {
+    return (rk == 4u) ? 0u : ((rk == 3u) ? 1u : static_cast<uint32_t>(rk + 2u));
+  };
   double   shell_sig2[5] = {};
   double   shell_var2[5] = {};
   uint32_t shell_cnt[5]  = {};
@@ -3807,17 +3945,21 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
     shell_cnt[lv]++;
   };
 
-  // Deterministic per-shell list-escalation compute governor:
-  //   - L=1 Fast-SSC ALWAYS runs on every unit passing Stage-A non-noise gate!
-  //   - Partitioned escalation pools prevent 50/50-blended S0/S1 from starving S2 orthogonal W_01/W_10!
-  int32_t tok_core = 8000;  // Sm1 + Sfar + S0 list-escalation budget
-  int32_t tok_s1   = sample_s2 ? 12000 : 4500; // S1 list-escalation budget (1080x768 has sample_s2==false -> <= 2.95 ms!)
-  int32_t tok_s2   = 36000; // S2 list-escalation budget (S2 only runs @ >=42.5 px/tile; L=1 costs 0 esc tokens!)
+  // Deterministic per-shell Bobcat Stage-2 escalation compute governor:
+  //   - O(N) zero-trellis BOBCAT_FLAG_GREEDY_ONLY Stage 1 ALWAYS runs on every unit passing Stage-A non-noise gate!
+  //   - Partitioned Stage-2 escalation pools prevent 50/50-blended S0/S1 from starving S2 orthogonal W_01/W_10!
+  int32_t tok_core = 8000;  // Sm1 + Sfar + S0 Stage-2 escalation budget
+  int32_t tok_s1   = sample_s2 ? 12000 : 4500; // S1 Stage-2 escalation budget (1080x768 has sample_s2==false)
+  int32_t tok_s2   = 36000; // S2 Stage-2 escalation budget (S2 only runs @ >=42.5 px/tile; Stage 1 costs 0 esc tokens!)
   auto spend_esc_tokens = [&](int32_t cost, uint16_t shell_kind) noexcept -> bool {
     int32_t &pool = (shell_kind == 2u) ? tok_s2 : ((shell_kind == 1u) ? tok_s1 : tok_core);
     if (pool < cost) return false;
     pool -= cost;
     return true;
+  };
+  auto refund_esc_tokens = [&](int32_t refund, uint16_t shell_kind) noexcept {
+    int32_t &pool = (shell_kind == 2u) ? tok_s2 : ((shell_kind == 1u) ? tok_s1 : tok_core);
+    pool += refund;
   };
 
   int frame_q_shift = 0;
@@ -3862,17 +4004,17 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
     return true;
   };
 
-  auto check_and_apply_v4_cand = [&](uint32_t q_raw_unshifted, uint16_t shell_kind, uint16_t uidx,
-                                     airgap::v4inner::V4UnitKind uk, const uint8_t raw_cand[38],
-                                     airgap::v4inner::V4ValidationBudget &budget,
-                                     uint8_t out_pay32[32]) noexcept -> bool {
-    using namespace airgap::v4inner;
+  auto check_and_apply_inner_cand = [&](uint32_t q_raw_unshifted, uint16_t shell_kind, uint16_t uidx,
+                                        airgap::inner::UnitKind uk, const uint8_t raw_cand[38],
+                                        airgap::inner::ValidationBudget &budget,
+                                        uint8_t out_pay32[32]) noexcept -> bool {
+    using namespace airgap::inner;
     const uint32_t q_cand = static_cast<uint32_t>((static_cast<int>(q_raw_unshifted) + frame_q_shift) & 4095);
     if (shell_kind == 4u && (q_raw_unshifted & 3u) != 0u) return false;
-    if (uk == V4UnitKind::Boot142) {
+    if (uk == UnitKind::Boot142) {
       uint32_t rfb = 0u, txs = 0u, bfseq = 0u, bdprof = 0u;
       uint8_t bep8 = 0u;
-      if (!v4_verify_boot142_cand(
+      if (!verify_boot142_cand(
               raw_cand, static_cast<uint8_t>(shell_kind), uidx,
               static_cast<uint8_t>(q_raw_unshifted & 7u), budget, rfb, txs, bfseq, bep8, bdprof)) {
         return false;
@@ -3883,11 +4025,11 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
       }
       return accept_bootstrap_descriptor(rfb, txs, bfseq, bep8, bdprof, q_raw_unshifted);
     }
-    if (uk == V4UnitKind::BootFarA || uk == V4UnitKind::BootFarB) {
-      const uint8_t half_b = (uk == V4UnitKind::BootFarB) ? 1u : 0u;
+    if (uk == UnitKind::BootFarA || uk == UnitKind::BootFarB) {
+      const uint8_t half_b = (uk == UnitKind::BootFarB) ? 1u : 0u;
       uint64_t d51 = 0ULL;
       uint16_t grp12 = 0u;
-      if (!v4_verify_bootfar_cand(
+      if (!verify_bootfar_cand(
               raw_cand, half_b, static_cast<uint8_t>(shell_kind), uidx,
               static_cast<uint8_t>(q_raw_unshifted & 7u), budget, d51, grp12)) {
         return false;
@@ -3907,7 +4049,7 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
       if (bf.valid_mask == 3u) {
         uint32_t rfb = 0u, txs = 0u, bfseq = 0u, bdprof = 0u;
         uint8_t bep8 = 0u;
-        if (v4_assemble_bootfar_pair(
+        if (assemble_bootfar_pair(
                 bf.data51_a, bf.data51_b, grp12,
                 static_cast<uint8_t>(q_raw_unshifted & 7u), rfb, txs, bfseq, bep8, bdprof)) {
           (void)accept_bootstrap_descriptor(rfb, txs, bfseq, bep8, bdprof, q_raw_unshifted);
@@ -3917,11 +4059,11 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
     }
     if (shell_kind == 3u && (q_cand % 3u) != 0u) return false;
     if (shell_kind == 0u && (q_cand % 3u) == 0u) return false;
-    const uint8_t prof = v4_polar_profile_for_kind(uk);
+    const uint8_t prof = profile_for_kind(uk);
     const uint16_t cq12 = (shell_kind == 4u)
         ? static_cast<uint16_t>(q_cand & ~3u)
         : static_cast<uint16_t>(q_cand);
-    if (!v4_verify_data_cand(
+    if (!verify_data_cand(
             prof, raw_cand, frame_cand_ep8, cq12,
             static_cast<uint8_t>(shell_kind), uidx, budget, out_pay32)) {
       return false;
@@ -3932,61 +4074,108 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
 
   auto stage_converged_i16 = [&](UnitSlotI16 &slot, uint16_t shell_kind, uint16_t uidx, uint32_t expected_slot) noexcept -> bool {
     (void)expected_slot;
-    using namespace airgap::v4inner;
+    using namespace airgap::inner;
     if (slot.decoded != 0u) return true;
     uint32_t l1_sum = 0u;
     for (uint32_t b = 0u; b < 224u; ++b) {
-      l1_sum += static_cast<uint32_t>(std::abs(static_cast<int>(slot.llr[b])));
+      const int v = static_cast<int>(slot.llr[b]);
+      l1_sum += static_cast<uint32_t>(v < 0 ? -v : v);
+      p2.inner_ws.llr_q4[b] = static_cast<int8_t>((v > 0) ? 80 : ((v < 0) ? -80 : 0));
     }
     if (l1_sum < 64u) return false;
 
-    uint32_t mean_abs_raw = 0u, rel_cnt = 0u;
-    if (!v4_prep_calibrated_llr_i16(slot.llr, 224u, p2.polar_ws.prep_llr, mean_abs_raw, rel_cnt)) return false;
+    const UnitKind uk = classify_unit(slot.fseq, shell_kind, uidx, receiver->latched_display_profile);
+    const uint8_t prof = profile_for_kind(uk);
+    const uint16_t k_req = kInnerSpecs[prof].K_info;
 
-    const V4UnitKind uk = v4_classify_unit(slot.fseq, shell_kind, uidx, receiver->latched_display_profile);
-    const uint8_t prof = v4_polar_profile_for_kind(uk);
-    const uint16_t k_req = kV4PolarSpecs[prof].K_info;
-    const bool is_core = (shell_kind != 1u);
-
-    V4ValidationBudget budget{};
+    ValidationBudget budget{};
     uint8_t win_pay32[32] = {};
     uint8_t win_raw38[38] = {};
-    uint32_t n_cands = receiver->kt->v4_polar16_decode(
-        &p2.polar_ws, prof, p2.polar_ws.prep_llr, 1u, p2.polar_ws.dec_cands);
-    bool verified_now = check_and_apply_v4_cand(
-        slot.fseq, shell_kind, uidx, uk, p2.polar_ws.dec_cands[0], budget, win_pay32);
-    if (verified_now) {
-      std::memcpy(win_raw38, p2.polar_ws.dec_cands[0], 38u);
-    } else if (rel_cnt + 24u >= k_req) {
-      const uint32_t l_esc = 8u;
-      const int32_t esc_cost = 100;
-      if ((is_core || v4_is_bootstrap_kind(uk) || mean_abs_raw >= 6u) && spend_esc_tokens(esc_cost, shell_kind)) {
-        n_cands = receiver->kt->v4_polar16_decode(
-            &p2.polar_ws, prof, p2.polar_ws.prep_llr, l_esc, p2.polar_ws.dec_cands);
-        for (uint32_t p = 0u; p < n_cands; ++p) {
-          if (check_and_apply_v4_cand(
-                  slot.fseq, shell_kind, uidx, uk, p2.polar_ws.dec_cands[p], budget, win_pay32)) {
-            std::memcpy(win_raw38, p2.polar_ws.dec_cands[p], 38u);
-            verified_now = true;
-            break;
-          }
+    uint32_t n_cands = 0u;
+    bool verified_now = false;
+    const bool want_unverified = (!is_bootstrap_kind(uk)) && (!ps.epoch_confirmed || !have_frame_ep8);
+    struct BcVerifyCtx {
+      const decltype(check_and_apply_inner_cand) *chk_fn;
+      uint32_t q_fseq;
+      uint16_t shell_kind;
+      uint16_t uidx;
+      UnitKind uk;
+      ValidationBudget *budget;
+      uint8_t *win_pay32;
+      uint8_t *win_raw38;
+      uint8_t (*dec_cands)[38];
+      uint32_t *n_cands;
+      bool capture_unverified;
+    } vctx{&check_and_apply_inner_cand, slot.fseq, shell_kind, uidx, uk, &budget,
+           win_pay32, win_raw38, p2.inner_ws.dec_cands, &n_cands, want_unverified};
+    auto bc_cb = [](const uint8_t *cand_bytes, uint32_t k_bits, void *uctx) noexcept -> bool {
+      auto *c = static_cast<BcVerifyCtx *>(uctx);
+      const uint32_t kb = (k_bits + 7u) >> 3u;
+      uint8_t raw38[38] = {};
+      std::memcpy(raw38, cand_bytes, (kb <= 38u) ? kb : 38u);
+      if (c->capture_unverified && *(c->n_cands) < 4u) {
+        std::memcpy(c->dec_cands[*(c->n_cands)], raw38, 38u);
+        *(c->n_cands) += 1u;
+      }
+      if ((*(c->chk_fn))(c->q_fseq, c->shell_kind, c->uidx, c->uk, raw38, *(c->budget), c->win_pay32)) {
+        std::memcpy(c->win_raw38, raw38, 38u);
+        return true;
+      }
+      return false;
+    };
+    uint8_t bc_msg[38] = {};
+    bobcat_decode_opts_t bopts = bobcat_decode_opts_default();
+    bopts.effort = BOBCAT_EFFORT_ULTRA_FAST;
+    bopts.flags = InnerFecWorkspace::kBobcatDecodeFlags | BOBCAT_FLAG_GREEDY_ONLY;
+    bopts.max_verify_calls = 1u;
+    bopts.verify_cb = bc_cb;
+    bopts.verify_ctx = &vctx;
+    const bool stage1_greedy_ok = (bobcat_decode_soft(
+        224u, k_req, p2.inner_ws.llr_q4, &bopts,
+        p2.inner_ws.bobcat_scratch, InnerFecWorkspace::kBobcatScratchBytes, bc_msg, nullptr) == BOBCAT_OK);
+    verified_now = stage1_greedy_ok;
+    if (!verified_now) {
+      const int32_t esc_cost = 20;
+      if (prep_bobcat_llr_q4_i16(slot.llr, p2.inner_ws.llr_q4) && spend_esc_tokens(esc_cost, shell_kind)) {
+        n_cands = 0u;
+        bobcat_diag_t bdiag{};
+        bopts.effort = BOBCAT_EFFORT_FAST;
+        bopts.flags = InnerFecWorkspace::kBobcatDecodeFlags;
+        bopts.max_verify_calls = 8u;
+        verified_now = (bobcat_decode_soft(
+            224u, k_req, p2.inner_ws.llr_q4, &bopts,
+            p2.inner_ws.bobcat_scratch, InnerFecWorkspace::kBobcatScratchBytes, bc_msg, &bdiag) == BOBCAT_OK);
+        if (verified_now && bdiag.verify_calls <= 1u) {
+          refund_esc_tokens(10, shell_kind);
         }
       }
     }
 
     if (verified_now) {
       slot.decoded = 1u;
-      v4_encode_rm_polar_packed_bits28(prof, win_raw38, slot.tx_bits, nullptr);
+      slot.fail_count = 0u;
+      if (stage1_greedy_ok) {
+        for (uint32_t B = 0u; B < 28u; ++B) {
+          const int8_t *q = p2.inner_ws.llr_q4 + B * 8u;
+          slot.tx_bits[B] = static_cast<uint8_t>(
+              ((q[0] < 0) ? 0x01u : 0u) | ((q[1] < 0) ? 0x02u : 0u) |
+              ((q[2] < 0) ? 0x04u : 0u) | ((q[3] < 0) ? 0x08u : 0u) |
+              ((q[4] < 0) ? 0x10u : 0u) | ((q[5] < 0) ? 0x20u : 0u) |
+              ((q[6] < 0) ? 0x40u : 0u) | ((q[7] < 0) ? 0x80u : 0u));
+        }
+      } else {
+        encode_bobcat_packed_bits28(prof, win_raw38, slot.tx_bits);
+      }
       if (slot.obs_count >= 2u) ++mrc_combines;
     }
     const bool allow_unverified_stage =
-        (!verified_now) && (!v4_is_bootstrap_kind(uk)) && (!ps.epoch_confirmed || !have_frame_ep8);
+        (!verified_now) && (!is_bootstrap_kind(uk)) && (!ps.epoch_confirmed || !have_frame_ep8);
     if (p2.num_conv < 1792u && (verified_now || allow_unverified_stage)) {
       ConvergedUnit &cu = p2.conv[p2.num_conv++];
       cu.ring_kind = shell_kind;
       cu.unit_idx  = uidx;
       cu.q_fseq    = slot.fseq;
-      cu.v4_kind   = static_cast<uint8_t>(uk);
+      cu.unit_kind = static_cast<uint8_t>(uk);
       cu.verified  = verified_now ? 1u : 0u;
       if (verified_now) {
         cu.num_cands = 1u;
@@ -3994,70 +4183,123 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
       } else {
         const uint8_t keep_c = static_cast<uint8_t>(std::min<uint32_t>(n_cands, 4u));
         cu.num_cands = keep_c;
-        for (uint8_t p = 0u; p < keep_c; ++p) std::memcpy(cu.raw_cands[p], p2.polar_ws.dec_cands[p], 38u);
+        for (uint8_t p = 0u; p < keep_c; ++p) std::memcpy(cu.raw_cands[p], p2.inner_ws.dec_cands[p], 38u);
       }
     } else if (!verified_now) {
       ++crc_rej;
+      ++rej_per_shell[shell_diag_idx(shell_kind)];
+      if (slot.fail_count < 250u) ++slot.fail_count;
+      const uint8_t max_mrc_obs = (shell_kind >= 3u) ? 4u : 3u;
+      if (slot.obs_count >= max_mrc_obs) {
+        slot.obs_count = 0u;
+        std::memset(slot.llr, 0, sizeof(slot.llr));
+      }
     }
     return verified_now;
   };
 
   auto stage_converged_s2_224 = [&](UnitSlotI8 &slot, uint16_t uidx) noexcept -> bool {
-    using namespace airgap::v4inner;
+    using namespace airgap::inner;
     if (slot.decoded != 0u) return true;
     uint32_t l1_sum = 0u;
     for (uint32_t b = 0u; b < 224u; ++b) {
-      l1_sum += static_cast<uint32_t>(std::abs(static_cast<int>(slot.llr[b])));
+      const int v = static_cast<int>(slot.llr[b]);
+      l1_sum += static_cast<uint32_t>(v < 0 ? -v : v);
+      p2.inner_ws.llr_q4[b] = static_cast<int8_t>((v > 0) ? 80 : ((v < 0) ? -80 : 0));
     }
     if (l1_sum < 48u) return false;
 
-    uint32_t mean_abs_raw = 0u, rel_cnt = 0u;
-    if (!v4_prep_calibrated_llr_s2(slot.llr, nullptr, p2.polar_ws.prep_llr, mean_abs_raw, rel_cnt)) return false;
+    const UnitKind uk = classify_unit(slot.fseq, 2u, uidx, receiver->latched_display_profile);
+    const uint8_t prof = profile_for_kind(uk);
+    const uint16_t k_req = kInnerSpecs[prof].K_info;
 
-    const V4UnitKind uk = v4_classify_unit(slot.fseq, 2u, uidx, receiver->latched_display_profile);
-    const uint8_t prof = v4_polar_profile_for_kind(uk);
-    const uint16_t k_req = kV4PolarSpecs[prof].K_info;
-
-    V4ValidationBudget budget{};
+    ValidationBudget budget{};
     uint8_t win_pay32[32] = {};
     uint8_t win_raw38[38] = {};
-    uint32_t n_cands = receiver->kt->v4_polar16_decode(
-        &p2.polar_ws, prof, p2.polar_ws.prep_llr, 1u, p2.polar_ws.dec_cands);
-    bool verified_now = check_and_apply_v4_cand(
-        slot.fseq, 2u, uidx, uk, p2.polar_ws.dec_cands[0], budget, win_pay32);
-    if (verified_now) {
-      std::memcpy(win_raw38, p2.polar_ws.dec_cands[0], 38u);
-    } else if (rel_cnt + 8u >= k_req) {
-      const bool is_boot = v4_is_bootstrap_kind(uk);
-      const uint32_t l_esc = 8u;
-      const int32_t esc_cost = 90;
-      if ((is_boot || mean_abs_raw >= 3u) && spend_esc_tokens(esc_cost, 2u)) {
-        n_cands = receiver->kt->v4_polar16_decode(
-            &p2.polar_ws, prof, p2.polar_ws.prep_llr, l_esc, p2.polar_ws.dec_cands);
-        for (uint32_t p = 0u; p < n_cands; ++p) {
-          if (check_and_apply_v4_cand(
-                  slot.fseq, 2u, uidx, uk, p2.polar_ws.dec_cands[p], budget, win_pay32)) {
-            std::memcpy(win_raw38, p2.polar_ws.dec_cands[p], 38u);
-            verified_now = true;
-            break;
-          }
+    uint32_t n_cands = 0u;
+    bool verified_now = false;
+    const bool want_unverified = (!is_bootstrap_kind(uk)) && (!ps.epoch_confirmed || !have_frame_ep8);
+    struct BcVerifyS2Ctx {
+      const decltype(check_and_apply_inner_cand) *chk_fn;
+      uint32_t q_fseq;
+      uint16_t uidx;
+      UnitKind uk;
+      ValidationBudget *budget;
+      uint8_t *win_pay32;
+      uint8_t *win_raw38;
+      uint8_t (*dec_cands)[38];
+      uint32_t *n_cands;
+      bool capture_unverified;
+    } vctx{&check_and_apply_inner_cand, slot.fseq, uidx, uk, &budget,
+           win_pay32, win_raw38, p2.inner_ws.dec_cands, &n_cands, want_unverified};
+    auto bc_cb = [](const uint8_t *cand_bytes, uint32_t k_bits, void *uctx) noexcept -> bool {
+      auto *c = static_cast<BcVerifyS2Ctx *>(uctx);
+      const uint32_t kb = (k_bits + 7u) >> 3u;
+      uint8_t raw38[38] = {};
+      std::memcpy(raw38, cand_bytes, (kb <= 38u) ? kb : 38u);
+      if (c->capture_unverified && *(c->n_cands) < 4u) {
+        std::memcpy(c->dec_cands[*(c->n_cands)], raw38, 38u);
+        *(c->n_cands) += 1u;
+      }
+      if ((*(c->chk_fn))(c->q_fseq, 2u, c->uidx, c->uk, raw38, *(c->budget), c->win_pay32)) {
+        std::memcpy(c->win_raw38, raw38, 38u);
+        return true;
+      }
+      return false;
+    };
+    uint8_t bc_msg[38] = {};
+    bobcat_decode_opts_t bopts = bobcat_decode_opts_default();
+    bopts.effort = BOBCAT_EFFORT_ULTRA_FAST;
+    bopts.flags = InnerFecWorkspace::kBobcatDecodeFlags | BOBCAT_FLAG_GREEDY_ONLY;
+    bopts.max_verify_calls = 1u;
+    bopts.verify_cb = bc_cb;
+    bopts.verify_ctx = &vctx;
+    const bool stage1_greedy_ok = (bobcat_decode_soft(
+        224u, k_req, p2.inner_ws.llr_q4, &bopts,
+        p2.inner_ws.bobcat_scratch, InnerFecWorkspace::kBobcatScratchBytes, bc_msg, nullptr) == BOBCAT_OK);
+    verified_now = stage1_greedy_ok;
+    if (!verified_now) {
+      const int32_t esc_cost = 20;
+      if (prep_bobcat_llr_q4_s2(slot.llr, p2.inner_ws.llr_q4) && spend_esc_tokens(esc_cost, 2u)) {
+        n_cands = 0u;
+        bobcat_diag_t bdiag{};
+        bopts.effort = BOBCAT_EFFORT_FAST;
+        bopts.flags = InnerFecWorkspace::kBobcatDecodeFlags;
+        bopts.max_verify_calls = 8u;
+        verified_now = (bobcat_decode_soft(
+            224u, k_req, p2.inner_ws.llr_q4, &bopts,
+            p2.inner_ws.bobcat_scratch, InnerFecWorkspace::kBobcatScratchBytes, bc_msg, &bdiag) == BOBCAT_OK);
+        if (verified_now && bdiag.verify_calls <= 1u) {
+          refund_esc_tokens(10, 2u);
         }
       }
     }
 
     if (verified_now) {
       slot.decoded = 1u;
-      v4_encode_rm_polar_packed_bits28(prof, win_raw38, slot.tx_bits, nullptr);
+      slot.fail_count = 0u;
+      if (stage1_greedy_ok) {
+        for (uint32_t B = 0u; B < 28u; ++B) {
+          const int8_t *q = p2.inner_ws.llr_q4 + B * 8u;
+          slot.tx_bits[B] = static_cast<uint8_t>(
+              ((q[0] < 0) ? 0x01u : 0u) | ((q[1] < 0) ? 0x02u : 0u) |
+              ((q[2] < 0) ? 0x04u : 0u) | ((q[3] < 0) ? 0x08u : 0u) |
+              ((q[4] < 0) ? 0x10u : 0u) | ((q[5] < 0) ? 0x20u : 0u) |
+              ((q[6] < 0) ? 0x40u : 0u) | ((q[7] < 0) ? 0x80u : 0u));
+        }
+      } else {
+        encode_bobcat_packed_bits28(prof, win_raw38, slot.tx_bits);
+      }
       if (slot.obs_count >= 2u) ++mrc_combines;
     }
     const bool allow_unverified_stage =
-        (!verified_now) && (!v4_is_bootstrap_kind(uk)) && (!ps.epoch_confirmed || !have_frame_ep8);
+        (!verified_now) && (!is_bootstrap_kind(uk)) && (!ps.epoch_confirmed || !have_frame_ep8);
     if (p2.num_conv < 1792u && (verified_now || allow_unverified_stage)) {
       ConvergedUnit &cu = p2.conv[p2.num_conv++];
       cu.ring_kind = 2u;
       cu.unit_idx  = uidx;
       cu.q_fseq    = slot.fseq;
-      cu.v4_kind   = static_cast<uint8_t>(uk);
+      cu.unit_kind = static_cast<uint8_t>(uk);
       cu.verified  = verified_now ? 1u : 0u;
       if (verified_now) {
         cu.num_cands = 1u;
@@ -4065,10 +4307,16 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
       } else {
         const uint8_t keep_c = static_cast<uint8_t>(std::min<uint32_t>(n_cands, 4u));
         cu.num_cands = keep_c;
-        for (uint8_t p = 0u; p < keep_c; ++p) std::memcpy(cu.raw_cands[p], p2.polar_ws.dec_cands[p], 38u);
+        for (uint8_t p = 0u; p < keep_c; ++p) std::memcpy(cu.raw_cands[p], p2.inner_ws.dec_cands[p], 38u);
       }
     } else if (!verified_now) {
       ++crc_rej;
+      ++rej_per_shell[4];
+      if (slot.fail_count < 250u) ++slot.fail_count;
+      if (slot.obs_count >= 3u) {
+        slot.obs_count = 0u;
+        std::memset(slot.llr, 0, sizeof(slot.llr));
+      }
     }
     return verified_now;
   };
@@ -4107,7 +4355,7 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
     for (uint32_t qci = 0u; qci < n_qc; ++qci) {
       const uint32_t q_tar = q_cands[qci];
       UnitSlotI16 &mslot = get_sm1_ring_slot_i16(ps.sm1_ring, uidx, q_tar);
-      if (mslot.decoded) continue;
+      if (mslot.decoded) { ++already_dec_frame; continue; }
 
       double dc_bias_sum = 0.0;
       uint32_t dc_bias_cnt = 0u;
@@ -4206,7 +4454,7 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
     for (uint32_t qci = 0u; qci < n_qc; ++qci) {
       const uint32_t q_tar = q_cands[qci];
       UnitSlotI16 &fslot = get_ring_slot_i16(ps.far_ring, q, q_tar);
-      if (fslot.decoded) continue;
+      if (fslot.decoded) { ++already_dec_frame; continue; }
 
       bool any_added = false;
       for (uint32_t ti = 0u; ti < 16u; ++ti) {
@@ -4271,7 +4519,7 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
       for (uint32_t qci = 0u; qci < n_qc; ++qci) {
         const uint32_t qm = q_cands[qci];
         UnitSlotI16 &slot_m = get_ring_slot_i16(ps.s0_ring, hidx, qm);
-        if (slot_m.decoded) continue;
+        if (slot_m.decoded) { ++already_dec_frame; continue; }
 
         bool used_sic = false;
         for (uint32_t q_ord = 0u; q_ord < 4u; ++q_ord) {
@@ -4399,7 +4647,7 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
     auto process_s1_domino = [&](uint32_t q_target, uint32_t uidx, uint32_t t0, uint32_t t1) noexcept {
       if (!tr.tile_vis[t0] || !tr.tile_vis[t1]) return;
       UnitSlotI16 &slot = get_ring_slot_i16(ps.s1_ring, uidx, q_target);
-      if (slot.decoded) return;
+      if (slot.decoded) { ++already_dec_frame; return; }
 
       const uint32_t ts[2] = {t0, t1};
       bool any_added = false;
@@ -4536,7 +4784,7 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
       {
         auto decode_sub0_phase = [&](uint32_t qt, float w_self, uint32_t q_other, float w_other, float w_ghost) noexcept {
           UnitSlotI8 &slot = get_s2_ring_slot(ps.s2_ring, uidx0, qt);
-          if (slot.decoded) return;
+          if (slot.decoded) { ++already_dec_frame; return; }
           const uint32_t par = qt & 1u;
           const float same_par_interf = (((q_other & 1u) == par) ? w_other : 0.0f);
           const float w_llr = wiener_llr_weight_exact(kAmpS2, w_self, same_par_interf, tr.tile_nstd[tidx] * 1.15f);
@@ -4561,7 +4809,9 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
       // 2. Sub-1 (uidx1 = tidx*2+1): W_11 (16 B H16 on data tiles, 8 B B8 on boot tiles) with Forward & Ghost Hard SIC!
       {
         UnitSlotI8 &slot1_m = get_s2_ring_slot(ps.s2_ring, uidx1, qm);
-        if (!slot1_m.decoded) {
+        if (slot1_m.decoded) {
+          ++already_dec_frame;
+        } else {
           const UnitSlotI8 *alt_dec  = (wa > 0.02f && qa != qm) ? find_decoded_s2_slot(ps.s2_ring, uidx1, qa) : nullptr;
           const UnitSlotI8 *prev_dec = (wp > 0.02f) ? find_decoded_s2_slot(ps.s2_ring, uidx1, (qm + 4095u) & 4095u) : nullptr;
           const float rem_i = (alt_dec ? 0.0f : wa) + (prev_dec ? 0.0f : wp);
@@ -4600,16 +4850,16 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
   if (!ps.epoch_confirmed && p2.num_conv >= 2u) {
     int ci0 = -1;
     for (uint32_t ci = 0u; ci < p2.num_conv; ++ci) {
-      const auto uk = static_cast<airgap::v4inner::V4UnitKind>(p2.conv[ci].v4_kind);
-      if (!p2.conv[ci].verified && !airgap::v4inner::v4_is_bootstrap_kind(uk) && p2.conv[ci].num_cands > 0u) {
+      const auto uk = static_cast<airgap::inner::UnitKind>(p2.conv[ci].unit_kind);
+      if (!p2.conv[ci].verified && !airgap::inner::is_bootstrap_kind(uk) && p2.conv[ci].num_cands > 0u) {
         ci0 = static_cast<int>(ci);
         break;
       }
     }
     if (ci0 >= 0) {
       const ConvergedUnit &cu0 = p2.conv[ci0];
-      const auto uk0 = static_cast<airgap::v4inner::V4UnitKind>(cu0.v4_kind);
-      const uint8_t prof0 = airgap::v4inner::v4_polar_profile_for_kind(uk0);
+      const auto uk0 = static_cast<airgap::inner::UnitKind>(cu0.unit_kind);
+      const uint8_t prof0 = airgap::inner::profile_for_kind(uk0);
       const uint32_t r0 = cu0.q_fseq & 7u;
       uint8_t tmp_pay[32];
       for (uint32_t ep_try = 0u; ep_try < 512u; ++ep_try) {
@@ -4617,8 +4867,8 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
         if (cu0.ring_kind == 3u && (q_try0 % 3u) != 0u) continue;
         if (cu0.ring_kind == 0u && (q_try0 % 3u) == 0u) continue;
         const uint16_t cq0 = (cu0.ring_kind == 4u) ? static_cast<uint16_t>(q_try0 & ~3u) : static_cast<uint16_t>(q_try0);
-        airgap::v4inner::V4ValidationBudget b0{};
-        if (!airgap::v4inner::v4_verify_data_cand(
+        airgap::inner::ValidationBudget b0{};
+        if (!airgap::inner::verify_data_cand(
                 prof0, cu0.raw_cands[0], frame_cand_ep8, cq0,
                 static_cast<uint8_t>(cu0.ring_kind), cu0.unit_idx, b0, tmp_pay)) {
           continue;
@@ -4627,16 +4877,16 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
         bool peer_agreed = false;
         for (uint32_t ci1 = static_cast<uint32_t>(ci0 + 1); ci1 < p2.num_conv && !peer_agreed; ++ci1) {
           const ConvergedUnit &cu1 = p2.conv[ci1];
-          const auto uk1 = static_cast<airgap::v4inner::V4UnitKind>(cu1.v4_kind);
-          if (cu1.verified || airgap::v4inner::v4_is_bootstrap_kind(uk1)) continue;
-          const uint8_t prof1 = airgap::v4inner::v4_polar_profile_for_kind(uk1);
+          const auto uk1 = static_cast<airgap::inner::UnitKind>(cu1.unit_kind);
+          if (cu1.verified || airgap::inner::is_bootstrap_kind(uk1)) continue;
+          const uint8_t prof1 = airgap::inner::profile_for_kind(uk1);
           const uint32_t q_try1 = static_cast<uint32_t>((static_cast<int>(cu1.q_fseq) + cand_shift) & 4095);
           if (cu1.ring_kind == 3u && (q_try1 % 3u) != 0u) continue;
           if (cu1.ring_kind == 0u && (q_try1 % 3u) == 0u) continue;
           const uint16_t cq1 = (cu1.ring_kind == 4u) ? static_cast<uint16_t>(q_try1 & ~3u) : static_cast<uint16_t>(q_try1);
-          airgap::v4inner::V4ValidationBudget b1{};
+          airgap::inner::ValidationBudget b1{};
           for (uint8_t p = 0u; p < cu1.num_cands; ++p) {
-            if (airgap::v4inner::v4_verify_data_cand(
+            if (airgap::inner::verify_data_cand(
                     prof1, cu1.raw_cands[p], frame_cand_ep8, cq1,
                     static_cast<uint8_t>(cu1.ring_kind), cu1.unit_idx, b1, tmp_pay)) {
               peer_agreed = true;
@@ -4697,20 +4947,20 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
   }
 
   auto mark_ring_slot_decoded = [&](uint16_t rk, uint16_t uidx, uint32_t qf,
-                                    airgap::v4inner::V4UnitKind uk, const uint8_t raw38[38]) noexcept {
-    const uint8_t prof = airgap::v4inner::v4_polar_profile_for_kind(uk);
+                                    airgap::inner::UnitKind uk, const uint8_t raw38[38]) noexcept {
+    const uint8_t prof = airgap::inner::profile_for_kind(uk);
     if (rk == 2u) {
       UnitSlotI8 &sl = get_s2_ring_slot(ps.s2_ring, uidx, qf);
       if (!sl.decoded) {
         sl.decoded = 1u;
-        airgap::v4inner::v4_encode_rm_polar_packed_bits28(prof, raw38, sl.tx_bits, nullptr);
+        airgap::inner::encode_bobcat_packed_bits28(prof, raw38, sl.tx_bits);
         if (sl.obs_count >= 2u) ++mrc_combines;
       }
     } else if (rk == 4u) {
       UnitSlotI16 &sl = get_sm1_ring_slot_i16(ps.sm1_ring, uidx, qf);
       if (!sl.decoded) {
         sl.decoded = 1u;
-        airgap::v4inner::v4_encode_rm_polar_packed_bits28(prof, raw38, sl.tx_bits, nullptr);
+        airgap::inner::encode_bobcat_packed_bits28(prof, raw38, sl.tx_bits);
         if (sl.obs_count >= 2u) ++mrc_combines;
       }
     } else {
@@ -4718,7 +4968,7 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
       UnitSlotI16 &sl = get_ring_slot_i16(ring, uidx, qf);
       if (!sl.decoded) {
         sl.decoded = 1u;
-        airgap::v4inner::v4_encode_rm_polar_packed_bits28(prof, raw38, sl.tx_bits, nullptr);
+        airgap::inner::encode_bobcat_packed_bits28(prof, raw38, sl.tx_bits);
         if (sl.obs_count >= 2u) ++mrc_combines;
       }
     }
@@ -4731,7 +4981,7 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
     return static_cast<uint32_t>(static_cast<int64_t>(ps.ref_full_fseq) + dq);
   };
 
-  auto push_v4_slice8_raw = [&](uint32_t slice_pid, const uint8_t pay8[8]) noexcept {
+  auto push_inner_slice8_raw = [&](uint32_t slice_pid, const uint8_t pay8[8]) noexcept {
     if (receiver->transfer_complete || receiver->corrupt_payload) return;
     const uint32_t bsz = receiver->block_bytes;
     if (bsz == 8u) {
@@ -4765,12 +5015,12 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
     }
   };
 
-  auto push_v4_unit_data = [&](uint16_t shell_kind, uint16_t uidx, uint32_t q_eff,
-                               uint8_t n_slices, const uint8_t pay[32]) noexcept {
+  auto push_inner_unit_data = [&](uint16_t shell_kind, uint16_t uidx, uint32_t q_eff,
+                                  uint8_t n_slices, const uint8_t pay[32]) noexcept {
     if (receiver->transfer_complete || receiver->corrupt_payload) return;
     if (!receiver->fountain_initialized) {
       if (ps.num_early < kMaxEarlyPkts) {
-        V4EarlyUnit &eu = ps.early_v4[ps.num_early++];
+        EarlyUnit &eu = ps.early_units[ps.num_early++];
         eu.ring_kind  = shell_kind;
         eu.unit_idx   = uidx;
         eu.q_fseq     = q_eff;
@@ -4782,9 +5032,9 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
     const uint32_t bsz = receiver->block_bytes;
     const uint32_t slices_per_blk = bsz >> 3u;
     const uint32_t full_fseq = resolve_full_fseq(q_eff);
-    const uint32_t pid0 = airgap::v4inner::v4_alloc_slice_pid0(
+    const uint32_t pid0 = airgap::inner::alloc_slice_pid0(
         full_fseq, shell_kind, uidx, slices_per_blk, receiver->latched_display_profile);
-    if (bsz == 8u && (pid0 + n_slices) <= airgap::v4inner::kV4MaxSlicePktId) {
+    if (bsz == 8u && (pid0 + n_slices) <= airgap::inner::kMaxSlicePktId) {
       (void)push_verified_fountain_packets(receiver, pid0, n_slices, pay);
       return;
     }
@@ -4797,7 +5047,7 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
       return;
     }
     for (uint8_t s = 0u; s < n_slices; ++s) {
-      push_v4_slice8_raw((pid0 + s) % airgap::v4inner::kV4MaxSlicePktId, pay + s * 8u);
+      push_inner_slice8_raw((pid0 + s) % airgap::inner::kMaxSlicePktId, pay + s * 8u);
     }
   };
 
@@ -4805,46 +5055,47 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
     const uint32_t ne = ps.num_early;
     ps.num_early = 0u;
     for (uint32_t ei = 0u; ei < ne; ++ei) {
-      const V4EarlyUnit &eu = ps.early_v4[ei];
-      push_v4_unit_data(eu.ring_kind, eu.unit_idx, eu.q_fseq, eu.num_slices, eu.data);
+      const EarlyUnit &eu = ps.early_units[ei];
+      push_inner_unit_data(eu.ring_kind, eu.unit_idx, eu.q_fseq, eu.num_slices, eu.data);
     }
   }
 
   for (uint32_t ci = 0u; ci < p2.num_conv; ++ci) {
     ConvergedUnit &cu = p2.conv[ci];
-    const auto uk = static_cast<airgap::v4inner::V4UnitKind>(cu.v4_kind);
+    const auto uk = static_cast<airgap::inner::UnitKind>(cu.unit_kind);
     const uint32_t q_eff = static_cast<uint32_t>((static_cast<int>(cu.q_fseq) + frame_q_shift) & 4095);
     const uint32_t sh_diag = (cu.ring_kind == 4u) ? 0u : ((cu.ring_kind == 3u) ? 1u : (cu.ring_kind + 2u));
 
-    if (airgap::v4inner::v4_is_bootstrap_kind(uk)) {
+    if (airgap::inner::is_bootstrap_kind(uk)) {
       if (cu.verified) dec_per_shell[sh_diag]++;
       continue;
     }
 
-    const uint8_t n_slices = (uk == airgap::v4inner::V4UnitKind::Data16B_H16) ? 2u : 1u;
+    const uint8_t n_slices = (uk == airgap::inner::UnitKind::Data16B_H16) ? 2u : 1u;
     const uint32_t dec_inc = 1u;
 
     if (cu.verified) {
       dec_per_shell[sh_diag] += dec_inc;
-      push_v4_unit_data(cu.ring_kind, cu.unit_idx, q_eff, n_slices, cu.pay32);
+      push_inner_unit_data(cu.ring_kind, cu.unit_idx, q_eff, n_slices, cu.pay32);
       continue;
     }
 
     if (!ps.epoch_confirmed) {
       ++crc_rej;
+      ++rej_per_shell[sh_diag];
       continue;
     }
-    if (cu.ring_kind == 3u && (q_eff % 3u) != 0u) { ++crc_rej; continue; }
-    if (cu.ring_kind == 0u && (q_eff % 3u) == 0u) { ++crc_rej; continue; }
+    if (cu.ring_kind == 3u && (q_eff % 3u) != 0u) { ++crc_rej; ++rej_per_shell[sh_diag]; continue; }
+    if (cu.ring_kind == 0u && (q_eff % 3u) == 0u) { ++crc_rej; ++rej_per_shell[sh_diag]; continue; }
 
-    const uint8_t prof = airgap::v4inner::v4_polar_profile_for_kind(uk);
+    const uint8_t prof = airgap::inner::profile_for_kind(uk);
     const uint16_t cq12 = (cu.ring_kind == 4u) ? static_cast<uint16_t>(q_eff & ~3u) : static_cast<uint16_t>(q_eff);
-    airgap::v4inner::V4ValidationBudget budget{};
+    airgap::inner::ValidationBudget budget{};
     uint8_t pay32[32] = {};
     uint8_t win_idx = 0u;
     bool ok = false;
     for (uint8_t p = 0u; p < cu.num_cands; ++p) {
-      if (airgap::v4inner::v4_verify_data_cand(
+      if (airgap::inner::verify_data_cand(
               prof, cu.raw_cands[p], frame_cand_ep8, cq12,
               static_cast<uint8_t>(cu.ring_kind), cu.unit_idx, budget, pay32)) {
         win_idx = p;
@@ -4854,17 +5105,18 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
     }
     if (!ok) {
       ++crc_rej;
+      ++rej_per_shell[sh_diag];
       continue;
     }
 
     mark_ring_slot_decoded(cu.ring_kind, cu.unit_idx, q_eff, uk, cu.raw_cands[win_idx]);
     dec_per_shell[sh_diag] += dec_inc;
-    push_v4_unit_data(cu.ring_kind, cu.unit_idx, q_eff, n_slices, pay32);
+    push_inner_unit_data(cu.ring_kind, cu.unit_idx, q_eff, n_slices, pay32);
   }
 
   const uint32_t total_dec_frame =
       dec_per_shell[0] + dec_per_shell[1] + dec_per_shell[2] + dec_per_shell[3] + dec_per_shell[4];
-  if (total_dec_frame > 0u) {
+  if (total_dec_frame > 0u || already_dec_frame > 0u) {
     ps.consec_zero_dec = 0u;
   } else {
     if (++ps.consec_zero_dec >= 2u) {
@@ -4884,6 +5136,7 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
   int min_det_v = 99, max_det_v = -99;
   bool has_mid_v = false;
   uint32_t phase_mask = 0u;
+  bool far_active = false, s0_active = false;
   uint32_t seen_even_q = ((dom_fseq & 1u) == 0u) ? dom_fseq : ((dom_fseq + 1u) & 4095u);
   uint32_t seen_odd_q  = ((dom_fseq & 1u) == 1u) ? dom_fseq : ((dom_fseq + 1u) & 4095u);
   for (uint32_t i = 0u; i < num_idx; ++i) {
@@ -4891,12 +5144,15 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
     if (!ih.glare_bad) {
       min_lb = std::min(min_lb, ih.l_black);
       max_lw = std::max(max_lw, ih.l_white);
-      if ((ih.q_main & 1u) == 0u) { phase_mask |= 0x1u; seen_even_q = ih.q_main; }
-      else                        { phase_mask |= 0x2u; seen_odd_q  = ih.q_main; }
-      if (ih.w_alt > 0.16f) {
-        if ((ih.q_alt & 1u) == 0u) { phase_mask |= 0x1u; seen_even_q = ih.q_alt; }
-        else                       { phase_mask |= 0x2u; seen_odd_q  = ih.q_alt; }
-      }
+      auto record_phase = [&](uint32_t raw_q) noexcept {
+        const uint32_t q_eff = static_cast<uint32_t>((static_cast<int>(raw_q) + frame_q_shift) & 4095);
+        if ((q_eff & 1u) == 0u) { phase_mask |= 0x1u; seen_even_q = q_eff; }
+        else                    { phase_mask |= 0x2u; seen_odd_q  = q_eff; }
+        if ((q_eff % 3u) == 0u) far_active = true;
+        else                    s0_active  = true;
+      };
+      record_phase(ih.q_main);
+      if (ih.w_alt > 0.16f) record_phase(ih.q_alt);
     }
     min_det_v = std::min<int>(min_det_v, ih.v);
     max_det_v = std::max<int>(max_det_v, ih.v);
@@ -4989,8 +5245,12 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
       ? (100.0 * static_cast<double>(glared_tiles) / static_cast<double>(vis_tiles + glared_tiles))
       : 0.0;
   for (int b = 0; b < 4; ++b) dg.band_snr_db[b] = collar_snr_db;
+  if (!far_active && !s0_active) {
+    if ((dom_fseq % 3u) == 0u) far_active = true;
+    else                       s0_active  = true;
+  }
   const bool shell_scale_active[5] = {
-      true, true, true, (est_tile_loc >= 21.0f), sample_s2
+      true, far_active, s0_active, (est_tile_loc >= 21.0f), sample_s2
   };
   for (int lv = 0; lv < 5; ++lv) {
     if (!shell_scale_active[lv]) {
@@ -5010,8 +5270,9 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
     } else {
       dg.level_snr_db[lv] = ps.has_shell_snr_ema[lv] ? ps.ema_shell_snr_db[lv] : 0.0;
     }
-    dg.level_decoded_frame[lv]  = dec_per_shell[lv];
-    dg.level_decoded_total[lv] += dec_per_shell[lv];
+    dg.level_decoded_frame[lv]      = dec_per_shell[lv];
+    dg.level_decoded_total[lv]     += dec_per_shell[lv];
+    dg.level_rejected_total[lv + 1] += rej_per_shell[lv];
   }
   dg.level_snr_db[5] = 0.0;
   dg.level_decoded_frame[5] = 0u;

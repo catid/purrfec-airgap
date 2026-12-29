@@ -52,8 +52,17 @@
         </div>
       </div>
 
-      <div id="dropZone" class="canvas-wrap">
+      <div id="dropZone" class="canvas-wrap tx-canvas-wrap">
         <canvas id="txCanvas" width="1664" height="960"></canvas>
+        <div id="txLiveBadge" class="tx-live-badge hidden" aria-live="polite">LIVE FOUNTAIN · Frame #0</div>
+        <div id="txPausedOverlay" class="tx-paused-overlay hidden" role="button" tabindex="0" aria-label="Start Optical Fountain">
+          <div class="tx-paused-card">
+            <div class="tx-paused-tag">PAUSED · READY TO STREAM</div>
+            <div class="tx-paused-title">Click to Start Optical Fountain</div>
+            <div class="tx-paused-sub">Press Start to stream live optical fountain frames so the receiver can recover 100% of the file.</div>
+            <span class="tx-paused-cta">▶ Start Optical Fountain</span>
+          </div>
+        </div>
       </div>
       <video id="txBeaconVideo" autoplay playsinline muted class="sr-video"></video>
       <canvas id="txBeaconScratch" width="640" height="360" class="hidden"></canvas>
@@ -78,11 +87,30 @@
         <button id="rxResetBtn" type="button" disabled>Reset Fountain</button>
       </div>
 
-      <div class="canvas-wrap">
+      <div id="rxViewfinderWrap" class="canvas-wrap rx-canvas-wrap">
         <video id="camVideo" autoplay playsinline muted class="sr-video"></video>
         <canvas id="rxCanvas" width="1664" height="960"></canvas>
         <canvas id="rxOverlay" width="1664" height="960"></canvas>
+        <div id="rxGuidanceBanner" class="rx-guidance-banner info hidden" aria-live="polite">
+          <div id="rxGuidancePill" class="rx-guidance-pill">Point camera at the optical pattern</div>
+          <div id="rxGuidanceSub" class="rx-guidance-sub">Verified preview &amp; download link appear at 100%</div>
+        </div>
+        <div id="rxViewfinderFooter" class="rx-vf-footer hidden">
+          <canvas id="rxMiniMap" class="rx-minimap hidden" width="130" height="75" aria-label="16:9 sender screen coverage map"></canvas>
+          <div class="rx-vf-meta">
+            <div class="rx-vf-row">
+              <span id="rxVfProgress" class="rx-vf-prog">0.0% · 0 / ? blocks</span>
+              <span id="rxVfAim" class="rx-vf-aim hidden"></span>
+            </div>
+            <span id="rxVfHint" class="rx-vf-hint">Verified preview &amp; download link appear at 100%</span>
+          </div>
+        </div>
         <img id="rxPreviewImg" class="rx-preview-img hidden" alt="Decoded image" />
+      </div>
+
+      <div id="rxDownloadBox" class="download-box hidden">
+        <div id="rxVerifiedLabel">SHA-256 Verified Payload Ready</div>
+        <a id="rxDownloadLink" href="#" download="recovered.bin">Download Verified File</a>
       </div>
 
       <div id="rxBeaconPanel" class="beacon-panel hidden">
@@ -93,7 +121,8 @@
         <canvas id="rxBeaconCanvas" width="640" height="320"></canvas>
       </div>
 
-      <progress id="rxProgress" class="progress-bar" max="1000" value="0"></progress>
+      <progress id="rxProgress" aria-label="File recovery progress" class="progress-bar" max="1000" value="0"></progress>
+      <div id="rxAutoSaveNote" class="rx-autosave-note">Verified preview &amp; download link appear at 100% (SHA-256 verified).</div>
 
       <div class="hud-grid">
         <div class="metric"><div class="k">Camera Stream</div><div id="rxCamHud" class="v">Idle</div></div>
@@ -105,14 +134,9 @@
         <div class="metric"><div class="k">Collar SNR / Blend α</div><div id="rxChannelHud" class="v">—</div></div>
       </div>
 
-      <div id="rxDownloadBox" class="download-box hidden">
-        <div id="rxVerifiedLabel">SHA-256 Verified Payload Ready</div>
-        <a id="rxDownloadLink" href="#" download="recovered.bin">Download Verified File</a>
-      </div>
-
       <details id="rxDiagDetails" class="diag-panel" open>
         <summary class="diag-summary">
-          <span>Live Field Diagnostics (91 Bullseyes · Any-Crop · 5 Wavelet Shells · RM-Polar)</span>
+          <span>Live Field Diagnostics (91 Bullseyes · Any-Crop · 5 Wavelet Shells · Bobcat)</span>
           <button id="copyDiagBtn" type="button" class="diag-copy-btn">Copy Diagnostics</button>
         </summary>
         <div class="diag-rows">
@@ -135,7 +159,7 @@
             <tbody>
               <tr><th>SNR (dB)</th><td id="dSnr0">—</td><td id="dSnr1">—</td><td id="dSnr2">—</td><td id="dSnr3">—</td><td id="dSnr4">—</td></tr>
               <tr><th>Dec (frm/tot)</th><td id="dDec0">0/0</td><td id="dDec1">0/0</td><td id="dDec2">0/0</td><td id="dDec3">0/0</td><td id="dDec4">0/0</td></tr>
-              <tr><th>MAC Rej</th><td id="dRej0">0</td><td id="dRej1">0</td><td id="dRej2">0</td><td id="dRej3">0</td><td id="dRej4">0</td></tr>
+              <tr><th>Rejected units</th><td id="dRej0">0</td><td id="dRej1">0</td><td id="dRej2">0</td><td id="dRej3">0</td><td id="dRej4">0</td></tr>
             </tbody>
           </table>
         </div>
