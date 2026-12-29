@@ -1,5 +1,7 @@
 # <img src="docs/logo.svg" alt="AirGap logo" width="64" height="64" align="absmiddle"> AirGap
 
+*Part of the [PurrFEC](https://purrfec.com) collection of public-domain coding theory releases.*
+
 **How do you send a file from an offline or air-gapped display to your phone's camera without Wi-Fi, Bluetooth, USB, or a return channel?** A large file won't fit in a single static QR code. Animated QR with fountain coding can tolerate missed frames, but the camera still needs to see the QR finder patterns.
 
 AirGap turns the screen into a continuous, one-way optical fountain. If your camera can resolve enough of the pattern, it can join mid-transfer even with all four corners out of view. The receiver uses later data to recover from dropped frames without asking for resends, then verifies the finished file with SHA-256.
