@@ -58,55 +58,66 @@ endif()
 set(_airgap_saved_shared "${BUILD_SHARED_LIBS}")
 set(BUILD_SHARED_LIBS OFF)
 
-set(BUILD_TESTS OFF CACHE BOOL "" FORCE)
-set(WIREHAIR_BUILD_BOTH OFF CACHE BOOL "" FORCE)
-set(WIREHAIR_STATIC_PIC ON CACHE BOOL "" FORCE)
-set(WIREHAIR_BUILD_BENCHMARKS OFF CACHE BOOL "" FORCE)
-
-set(BOBCAT_SLIM_ZT ON CACHE BOOL "" FORCE)
-set(BOBCAT_BUILD_SHARED OFF CACHE BOOL "" FORCE)
-set(BOBCAT_BUILD_SOFT_DECISION OFF CACHE BOOL "" FORCE)
-set(BOBCAT_BUILD_TESTS OFF CACHE BOOL "" FORCE)
-set(BOBCAT_BUILD_BENCH OFF CACHE BOOL "" FORCE)
-set(BOBCAT_WARNINGS_AS_ERRORS OFF CACHE BOOL "" FORCE)
-
 include(FetchContent)
 
-if(AIRGAP_WIREHAIR_DIR)
-  if(NOT EXISTS "${AIRGAP_WIREHAIR_DIR}/CMakeLists.txt")
-    message(FATAL_ERROR "AIRGAP_WIREHAIR_DIR='${AIRGAP_WIREHAIR_DIR}' does not contain CMakeLists.txt")
-  endif()
-  add_subdirectory("${AIRGAP_WIREHAIR_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/_deps/wirehair-build" EXCLUDE_FROM_ALL)
-else()
-  FetchContent_Declare(
-    wirehair
-    GIT_REPOSITORY https://github.com/catid/wirehair.git
-    GIT_TAG        7ab139673286f90a646cd171a4025dcf769aa59d
-  )
-  FetchContent_MakeAvailable(wirehair)
-endif()
+if(NOT TARGET wirehair::wirehair)
+  set(BUILD_TESTS OFF)
+  set(WIREHAIR_BUILD_BOTH OFF)
+  set(WIREHAIR_STATIC_PIC ON)
+  set(WIREHAIR_BUILD_BENCHMARKS OFF)
 
-if(AIRGAP_BOBCAT_DIR)
-  if(NOT EXISTS "${AIRGAP_BOBCAT_DIR}/CMakeLists.txt")
-    message(FATAL_ERROR "AIRGAP_BOBCAT_DIR='${AIRGAP_BOBCAT_DIR}' does not contain CMakeLists.txt")
-  endif()
-  add_subdirectory("${AIRGAP_BOBCAT_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/_deps/bobcat-build" EXCLUDE_FROM_ALL)
-else()
-  if(CMAKE_VERSION VERSION_GREATER_EQUAL "3.28")
-    FetchContent_Declare(
-      bobcat
-      GIT_REPOSITORY https://github.com/catid/bobcat.git
-      GIT_TAG        v1.0.0
-      EXCLUDE_FROM_ALL
-    )
+  if(AIRGAP_WIREHAIR_DIR)
+    if(NOT EXISTS "${AIRGAP_WIREHAIR_DIR}/CMakeLists.txt")
+      message(FATAL_ERROR "AIRGAP_WIREHAIR_DIR='${AIRGAP_WIREHAIR_DIR}' does not contain CMakeLists.txt")
+    endif()
+    add_subdirectory("${AIRGAP_WIREHAIR_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/_deps/wirehair-build" EXCLUDE_FROM_ALL)
   else()
     FetchContent_Declare(
-      bobcat
-      GIT_REPOSITORY https://github.com/catid/bobcat.git
-      GIT_TAG        v1.0.0
+      wirehair
+      GIT_REPOSITORY https://github.com/catid/wirehair.git
+      GIT_TAG        7ab139673286f90a646cd171a4025dcf769aa59d
     )
+    FetchContent_MakeAvailable(wirehair)
   endif()
-  FetchContent_MakeAvailable(bobcat)
+endif()
+
+if(NOT TARGET bobcat::bobcat)
+  set(BOBCAT_BUILD_SHARED OFF)
+  set(BOBCAT_BUILD_SOFT_DECISION OFF)
+  set(BOBCAT_BUILD_TESTS OFF)
+  set(BOBCAT_BUILD_BENCH OFF)
+  set(BOBCAT_WARNINGS_AS_ERRORS OFF)
+
+  if(AIRGAP_BOBCAT_DIR)
+    if(NOT EXISTS "${AIRGAP_BOBCAT_DIR}/CMakeLists.txt")
+      message(FATAL_ERROR "AIRGAP_BOBCAT_DIR='${AIRGAP_BOBCAT_DIR}' does not contain CMakeLists.txt")
+    endif()
+    add_subdirectory("${AIRGAP_BOBCAT_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/_deps/bobcat-build" EXCLUDE_FROM_ALL)
+  else()
+    if(CMAKE_VERSION VERSION_GREATER_EQUAL "3.28")
+      FetchContent_Declare(
+        bobcat
+        GIT_REPOSITORY https://github.com/catid/bobcat.git
+        GIT_TAG        a7cca251253096edcd5a01fcd73ab2c1b47e7538
+        EXCLUDE_FROM_ALL
+      )
+    else()
+      FetchContent_Declare(
+        bobcat
+        GIT_REPOSITORY https://github.com/catid/bobcat.git
+        GIT_TAG        a7cca251253096edcd5a01fcd73ab2c1b47e7538
+      )
+    endif()
+    FetchContent_MakeAvailable(bobcat)
+  endif()
+
+  # GCC on AArch64 inlines unrelated encoders into the 224-bit path, giving
+  # encode_frame a 14,832-byte stack frame. Keep those helpers out of line.
+  if(_airgap_is_aarch64 AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND TARGET bobcat_fec_core_obj)
+    get_target_property(_airgap_bobcat_source bobcat_fec_core_obj SOURCE_DIR)
+    set_property(SOURCE "${_airgap_bobcat_source}/src/fec/api.cpp"
+        TARGET_DIRECTORY bobcat_fec_core_obj APPEND PROPERTY COMPILE_OPTIONS -fno-inline-functions-called-once)
+  endif()
 endif()
 
 set(BUILD_SHARED_LIBS "${_airgap_saved_shared}")
@@ -287,6 +298,11 @@ if(AIRGAP_BUILD_TESTS AND NOT _airgap_is_wasm)
     target_link_options(airgap_tests PRIVATE ${AIRGAP_PAGE_LINK_OPTS})
   endif()
   add_test(NAME airgap_tests COMMAND airgap_tests)
+
+  add_executable(airgap_inner tests/airgap_inner.cpp)
+  target_link_libraries(airgap_inner PRIVATE bobcat::bobcat)
+  target_compile_options(airgap_inner PRIVATE ${AIRGAP_WARN_FLAGS} -fno-lto)
+  add_test(NAME airgap_inner COMMAND airgap_inner)
 
   add_executable(airgap_channel_sim tests/airgap_channel_sim.cpp)
   target_link_libraries(airgap_channel_sim PRIVATE airgap)

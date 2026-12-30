@@ -2,18 +2,18 @@
 
 ## SIMD architecture and kernel design
 
-AirGap 1.0 compiles every architecture-specific translation unit in strict per-TU isolation ([`CMakeLists.txt#L138-L197`](CMakeLists.txt#L138-L197), `-fno-exceptions -fno-rtti -fno-lto`, `0 B` `.bss`, `0` baseline SIMD leaks, `≤ 4,248 B` per-function stack frame) across three vector layers:
+AirGap 1.0 compiles every architecture-specific translation unit in strict per-TU isolation ([`CMakeLists.txt#L138-L197`](CMakeLists.txt#L138-L197), `-fno-exceptions -fno-rtti -fno-lto`, `0 B` `.bss`, `0` baseline SIMD leaks, bounded stack frames in the AirGap objects) across three vector layers:
 
 1. **4-Slot Optical DSP `KernelTable` ([`src/kernels/airgap_kernels.hpp#L16-L32`](src/kernels/airgap_kernels.hpp#L16-L32)) across 5 targets (`Scalar`, `AVX2`, `AVX-512BW`, baseline `ARMv8.0-A` NEON, freestanding `WASM SIMD128` `-mno-relaxed-simd`):**
    - **`pyr_downsample_2x_q12`:** Vectorized `2×2` `Q12` linear-light box-filter pyramid `(a + b + c + d + 2) >> 2` in 16-bit unsigned lanes (`max sum = 16,386 < 65,535`), feeding a rolling 32-row integral-image bullseye detector and a rotating 3-phase cold-search budget so unlocked `1080 × 1920` background clutter rejects in a few milliseconds.
    - **`resample_tile56_q12`:** Scale-gated subpixel (`Q8`, `1/256 px`) bilinear tile resampler over each tile's `56` non-collar cells (`224` quadrant centers below `42.5 px/tile`, or `896` patch centers + `64×64` Haar input buffer at `≥ 42.5 px/tile`) with fused `Q12` specular-glare blanking (`raw_q12 ≥ glare_q12`). On WebAssembly SIMD128, a dedicated 4-lane `i32x4`/`i16x8` resampler ([`airgap_kernels_wasm_simd128.cpp#L127-L237`](src/kernels/airgap_kernels_wasm_simd128.cpp#L127-L237)) evaluates all four quadrants of a cell simultaneously for mobile phone views.
    - **`dpw_tree64_q12` & `dpw_tree64_batch_q12`:** Six-level `64×64 → 1×1` `int16_t` 2D Haar wavelet reduction (`4,095` zero-mean detail modes + root mean; inputs clamped to `±2,044` so two `>> 1` fine levels stay within `±32,704`). Vector backends compute levels `64→32`, `32→16`, and `16→8` in register via 16-bit lane permutes/unzips and share the `8→1` scalar tail ([`airgap_kernels.hpp#L60-L68`](src/kernels/airgap_kernels.hpp#L60-L68)).
-2. **6-ISA Bit-Exact [`Bobcat 1.0`](https://github.com/catid/bobcat) (`-DBOBCAT_SLIM_ZT=ON`) L1 Zero-Tail Trellis Kernels:**
-   - Embedded in slim Zero-Tail configuration (`Scalar`, `SSSE3`, `AVX2`, `AVX-512BW`, `ARMv8.0-A` NEON, `WASM SIMD128`) inside a single 64-byte-aligned `33,792 B` [`InnerFecWorkspace`](src/airgap_inner_fec.hpp#L172-L180) (`32,768 B` Bobcat L1 arena). Stage 1 clears clean `224`-bit codewords in `O(N)` via `BOBCAT_FLAG_GREEDY_ONLY` (`4,352 B` slice, `0` trellis traffic, direct `llr_q4 < 0` bit-packing into 28-byte `slot.tx_bits`). Stage 2 runs `0x80`-biased signed saturating byte (`vpsubsb` / `vqsubq_s8` / `i8x16.sub_sat`) `int8_t` half-gap butterflies across `2,048` (`v = 11`) states with `Depth = 4` Griewank checkpoints (`Cap = 511`) and lane-permuted byte-shuffled `64`-syndrome min-plus Korf `IDA*` (`B = 8`).
+2. **Bobcat 1.0 tail-biting inner code**
+   - Native receivers use the C99 decoder. Browser builds select the matching scalar or SIMD128 kernel, preparing three local plans per capture. The receiver uses the same 32 KiB of scratch for every unit.
 3. **Outer [`Wirehair`](https://github.com/catid/wirehair) (`WHV3K002`) Fountain Kernels & Zero-Import WASM Web Worker Pipeline:**
    - Preallocated strip-major `GF(2)`/`GF(2⁶⁴)` fountain solver + freestanding zero-import `purrfec_airgap_simd128.wasm` and `purrfec_airgap_scalar.wasm` modules executed off-thread in [`web/rx_worker.mjs`](web/rx_worker.mjs) with `Transferable` `ImageData` buffer handoff, single-in-flight frame pacing, and adaptive `640..1920` ROI cropping ([`web/app.mjs#L968`](web/app.mjs#L968)).
 
-| Backend | `64×64` Haar `2×2` Squares / Vector | Neighbor Separation Primitive | Bobcat `int8_t` Half-Gap Byte Lanes | DSP Kernel TU |
+| Backend | `64×64` Haar `2×2` Squares / Vector | Neighbor Separation Primitive | Vector width in bytes | DSP Kernel TU |
 | :--- | ---: | :--- | ---: | :--- |
 | **`AVX-512BW`** | 32 | `_mm512_permutex2var_epi16` across two ZMMs | 64 (`vpsubsb` + `vpshufb`) | [`airgap_kernels_avx512.cpp`](src/kernels/airgap_kernels_avx512.cpp#L15-L165) |
 | **`AVX2`** | 16 | `vpshufb` + 64-bit lane permutes (`vpermq`) | 32 (`vpsubsb` + `vpshufb`) | [`airgap_kernels_avx2.cpp`](src/kernels/airgap_kernels_avx2.cpp#L37-L164) |
@@ -69,7 +69,7 @@ For eight adjacent squares, load their top and bottom rows and put the even colu
 
 Run `./build/airgap_cli info` to see which backend your build selects. The default `AIRGAP_BACKEND_AUTO` asks the [dispatcher](src/kernels/airgap_kernels_scalar.cpp) for the first available entry in this table.
 
-| Backend | First reduction, squares at a time | How it separates neighbors | Bobcat half-gap byte lanes |
+| Backend | First reduction, squares at a time | How it separates neighbors | Vector width in bytes |
 | --- | ---: | --- | ---: |
 | [AVX-512BW](src/kernels/airgap_kernels_avx512.cpp) | 32 | Permute 16-bit elements from two registers | 64 |
 | [AVX2](src/kernels/airgap_kernels_avx2.cpp) | 16 | Shuffle bytes, unpack and permute 64-bit groups | 32 |
@@ -77,7 +77,7 @@ Run `./build/airgap_cli info` to see which backend your build selects. The defau
 | [WASM SIMD128](src/kernels/airgap_kernels_wasm_simd128.cpp) | 8 | Select lanes with `wasm_i16x8_shuffle` | 16 |
 | [Scalar](src/kernels/airgap_kernels_scalar.cpp) | 1 | Index four samples directly | 1 |
 
-At initialization the receiver resolves a four-slot [DSP kernel table](src/kernels/airgap_kernels.hpp#L26-L32) covering single-tile and batched 64 × 64 Haar transforms, pyramid downsampling and subpixel tile resampling. Lattice fitting, rolling-shutter timing and acceptance rules remain common, while [`Bobcat 1.0`](https://github.com/catid/bobcat) (`-DBOBCAT_SLIM_ZT=ON`) and [`Wirehair`](https://github.com/catid/wirehair) dispatch their own per-ISA vector tables. Wider vectors don't imply a proportional speedup for an entire frame.
+At initialization the receiver resolves a four-slot [DSP kernel table](src/kernels/airgap_kernels.hpp#L26-L32) covering single-tile and batched 64 × 64 Haar transforms, pyramid downsampling and subpixel tile resampling. Lattice fitting, rolling-shutter timing and acceptance rules remain common, while [`Bobcat 1.0`](https://github.com/catid/bobcat) and [`Wirehair`](https://github.com/catid/wirehair) dispatch their own per-ISA vector tables. Wider vectors don't imply a proportional speedup for an entire frame.
 
 <details>
 <summary>How do I select or check a backend?</summary>
@@ -205,7 +205,7 @@ The receiver groups up to four tiles per call. The batch kernels iterate over ti
 
 ## 5. How does the inner trellis fit in L1 cache?
 
-AirGap links [`Bobcat 1.0`](https://github.com/catid/bobcat) in its slim Zero-Tail configuration (`-DBOBCAT_SLIM_ZT=ON`), keeping all three 224-bit inner profiles inside a single 64-byte-aligned [`InnerFecWorkspace`](src/airgap_inner_fec.hpp#L172-L180) of **33,792 bytes** (`32,768 B` Bobcat L1 scratch plus `1,024 B` for `Q4` inputs and candidate staging). The same workspace serves every unit across all five shells.
+The 64-byte-aligned [inner workspace](src/airgap_inner_fec.hpp) takes 33,344 bytes on native builds. Of those, 32,768 bytes are Bobcat scratch. The browser adds three 4,800-byte plans for a total of 47,744 bytes. Each plan contains mutable branch costs, so it belongs to a single receiver. The [browser adapter](src/airgap_bobcat_wasm.cpp) rebuilds the plans when the receiver switches from image search to tile decoding.
 
 ### How does the decoder avoid dividing by the mean 224 times?
 
@@ -220,25 +220,13 @@ q4        = clamp((scaled × 5) >> 3, −127, 127)
 
 With `m = 9` on a coarse shell, the `Q20` multiplier `14,913,080` maps `−4`, `+4` and `+100` to `scaled` values `−56`, `+56` and `+448`, which compress into `Q4` readings `−35`, `+35` and `+127`. Truncating the positive product before restoring the sign keeps `scaled` odd. The [calibration loops](src/airgap_inner_fec.hpp#L183-L250) use 64-bit products on the `int16_t` path and 32-bit products on the `S2` `int8_t` path, emitting 224 signed `int8_t` `Q4` readings (`-128` clamped to `-127`).
 
-### How does Stage 1 skip the 2,048-state trellis?
+### When can the receiver reuse the signs?
 
-On sharp or MRC-converged units, all 224 signs already match the transmitted codeword. Before running Winsorized calibration or touching trellis state arrays, the [decoder](src/airgap_continuous.cpp#L4080-L4166) maps positive, negative and zero accumulator entries directly to `+80, −80, 0` in `Q4` and calls `bobcat_decode_soft` with `BOBCAT_FLAG_GREEDY_ONLY` (`max_verify_calls = 1`).
+The strict check rejects erasures. If the signs describe a valid codeword and the callback accepts it, the receiver packs those signs into `slot.tx_bits`. This path requires 8 KiB of scratch. A successful soft retry can change signs, so the receiver re-encodes the verified message instead.
 
-Bobcat's `O(N)` strict clean-greedy solver uses only a `4,352 B` prefix of `bobcat_scratch` to reconstruct the 11-bit shift register in one linear pass, verify zero-tail closure and the `r`-bit inner CRC, and invoke the 40-bit `SipHash-2-4` callback. When Stage 1 succeeds, AirGap packs the 28-byte re-encoded BPSK bitmask (`slot.tx_bits`) directly from the sign bits of `llr_q4` without calling `bobcat_encode`.
+### How much decoder storage is required?
 
-### How do 2,048 states and 511 detours fit in 32 KiB?
-
-When Stage 1 rejects, Stage 2 calls `bobcat_decode_soft` with `BOBCAT_EFFORT_FAST` and `BOBCAT_FLAG_LOW_RAM_32K` (`max_verify_calls = 8`). Inside `31,744 B ≤ 32,768 B`, Bobcat overlays three non-overlapping phases at one union offset:
-
-1. **Sequential Fano probe (`mean |Q4| ≥ 72`):** Walks high-SNR blocks directly on the code tree without building a trellis graph.
-2. **Biased-`int8_t` Griewank half-gap builder (`Cap = 511`):** XOR-biases unsigned byte prefix costs by `0x80` so SIMD signed saturating byte subtraction (`vpsubsb` / `vqsubq_s8` / `i8x16.sub_sat`) computes up to 64 competitor differences per instruction, stores `Depth = 4` binomial Griewank prefix checkpoints instead of all `T ≤ 186` state rows, and collects losing merges into 6-byte detour nodes carrying a 7-bit inner-CRC syndrome difference.
-3. **Projected `64`-syndrome min-plus `IDA*` & bit-sliced replay:** Evaluates a backward min-plus lower-bound table via 64-bit group permutations and in-lane byte XOR shuffles (`pshufb` / `vqtbl1q_u8` / `i8x16.swizzle`), enumerates only inner-CRC-valid detours up to 8 `SipHash-2-4` callback checks, and replays candidate bit toggles in parallel across 64-bit words.
-
-| Profile | `k` (payload + `SipHash-2-4`) | Inner CRC (`r`) | Trellis steps (`T`) | States (`2^11`) | Stage-2 `SipHash-2-4` cap |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| `B8` | 104 | 6 | 121 | 2,048 | 8 |
-| `Boot142` | 142 | 6 | 159 | 2,048 | 8 |
-| `H16` | 168 | 7 | 186 | 2,048 | 8 |
+All three [profiles](math.md#5-how-does-tail-biting-inner-coding-work) select the 32 KiB decoder with `BOBCAT_FLAG_LOW_RAM_32K`. Removing the flag from the soft retry would raise the scratch requirement to 512 KiB. Receiver initialization checks both paths before using the caller’s arena. Scratch excludes the stack and the browser plans.
 
 <details>
 <summary>What keeps a noisy frame from triggering Stage-2 list search everywhere?</summary>
@@ -259,7 +247,7 @@ When `S2` is inactive (`< 42.5 px/tile`), up to `4,800` unspent tokens from the 
 
 The C caller supplies a 64-byte-aligned arena for each handle. The size query accounts for the configured maximum camera dimensions and file size. The renderer and receiver reuse these arenas without allocating on the heap during the native hot path.
 
-The receiver needs the image pyramid and peak lists during search, then the tile Haar buffers and `33,792 B` `InnerFecWorkspace` after finding the lattice. These two uses share an area sized to the **larger** requirement, keeping the total `1080 × 768` (`65,472 B` max file) receiver arena at **4,832,000 bytes** (`4.61 MiB`). The linear image and persistent tracking and fountain state live separately.
+The receiver needs the image pyramid and peak lists during search, then the tile Haar buffers and `InnerFecWorkspace` after finding the lattice. These two uses share an area sized to the **larger** requirement, keeping the total `1080 × 768` (`65,472 B` max file) receiver arena at **4,832,000 bytes** (`4.61 MiB`). The linear image and persistent tracking and fountain state live separately.
 
 <details>
 <summary>How much memory does combining several captures cost?</summary>

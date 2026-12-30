@@ -63,16 +63,16 @@ Rates in **KB/s** count only files that passed SHA-256 verification. A dash mean
 
 `libcimbar` delivered **222.89 KB/s** straight on. With 2D-OFDM, `omd` held **38.76 KB/s** in both the 35° tilt and α = 0.35 blend tests. `zxing-cpp` took just **3.56 ms** per clean binary QR frame at the median.
 
-Both crops hid every corner but left enough of AirGap's 91 interior bullseyes to locate the pattern. Soft-decision [Bobcat 1.0](https://github.com/catid/bobcat) Zero-Tail inner FEC and [Wirehair](https://github.com/catid/wirehair) recovered the photo from tiles around the 12% specular glare spot despite σ = 1.8 px blur. When refreshes overlap, Turbo-SIC subtracts one signal to read the other.
+Both crops hid every corner but left enough of AirGap's 91 interior bullseyes to locate the pattern. Soft-decision [Bobcat 1.0](https://github.com/catid/bobcat) tail-biting inner FEC and [Wirehair](https://github.com/catid/wirehair) recovered the photo from tiles around the 12% specular glare spot despite σ = 1.8 px blur. When refreshes overlap, Turbo-SIC subtracts one signal to read the other.
 
 [See all configurations, optical conditions and frame timings](docs/BENCHMARKS.md#comparison-with-open-source-optical-camera-modems)
 
 ## Quick Start
 
-From the repository root, use CMake 3.22 or newer, a C99 compiler and a C++20 compiler. CMake fetches pinned [Bobcat 1.0](https://github.com/catid/bobcat) (`v1.0.0`, `-DBOBCAT_SLIM_ZT=ON`) and [Wirehair](https://github.com/catid/wirehair) checkouts. For an offline build, [point it at local sources](docs/USAGE.md#build-and-link-the-library).
+From the repository root, use CMake 3.22 or newer, a C99 compiler and a C++20 compiler. Point `AIRGAP_BOBCAT_DIR` at [Bobcat 1.0](https://github.com/catid/bobcat) commit `a7cca25`. Use the same revision on both ends of the optical link. CMake fetches [Wirehair](https://github.com/catid/wirehair) unless you [provide a local checkout](docs/USAGE.md#build-and-link-the-library).
 
 ```bash
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DAIRGAP_BOBCAT_DIR=../bobcat
 cmake --build build --parallel
 ./build/airgap_cli info
 ./build/airgap_cli send web/secret-photo.jpg build/frames --display universal --extra-frames 2

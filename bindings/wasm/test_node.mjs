@@ -102,7 +102,7 @@ async function main() {
   ensure(
     simdBrotli.byteLength <= 220 * 1024 && simdBytes.byteLength <= 850 * 1024 &&
     scalBrotli.byteLength <= 180 * 1024 && scalBytes.byteLength <= 650 * 1024,
-    `Pure-Continuous WASM size regression (simd128=${simdBytes.byteLength} B / ${simdBrotli.byteLength} B brotli)!`
+    `Pure-Continuous WASM size regression (simd128=${simdBytes.byteLength} B / ${simdBrotli.byteLength} B brotli, scalar=${scalBytes.byteLength} B / ${scalBrotli.byteLength} B brotli)!`
   );
 
   const modSimd = await loadAirgapWasm(simdBytes);
@@ -431,7 +431,7 @@ async function main() {
     console.log("  WASM Detached-Buffer Growth Safety, Round-6 Overlap/NaN Guards, 32 MiB & frameSeq=600 Cold-Join: PASS");
   }
 
-  // 5. V8 WASM SIMD128 1080x768 Continuous Latency Gate (<= 3.00 ms/frame) & frameSeq=65536 Rollover Parity
+  // 5. V8 WASM SIMD128 1080x768 Continuous Latency Gate (<= 2.60 ms/frame) & frameSeq=65536 Rollover Parity
   {
     const camW = 1080, camH = 768;
     const dw = 796, dh = 460, x0 = 142, y0 = 154; // ~30.6 px/tile mobile viewport
@@ -503,8 +503,8 @@ async function main() {
       ensure(Buffer.compare(rxSimd.copyPayload(), payload) === 0, "1080x768 payload mismatch");
       const steady = times.length > 1 ? times.slice(1) : times;
       const steadyMeanMs = steady.reduce((a, b) => a + b, 0) / steady.length;
-      console.log(`  WASM SIMD128 1080x768 Continuous Latency (${steadyMeanMs.toFixed(2)} ms/frame <= 2.60 ms) & frameSeq=65536 Rollover: PASS`);
       ensure(steadyMeanMs <= 2.60, `WASM SIMD128 1080x768 steady latency ${steadyMeanMs.toFixed(2)} ms exceeded 2.60 ms budget`);
+      console.log(`  WASM SIMD128 1080x768 Continuous Latency (${steadyMeanMs.toFixed(2)} ms/frame <= 2.60 ms) & frameSeq=65536 Rollover: PASS`);
     } finally {
       tx.destroy();
       rxSimd.destroy();

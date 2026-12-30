@@ -338,6 +338,8 @@ airgap_status_t airgap_receiver_init(
     return AIRGAP_ERR_INVALID_ARG;
   }
 
+  if (!airgap::inner::inner_workspace_supported()) return AIRGAP_ERR_ABI_MISMATCH;
+
   const airgap_config_t cfg_snap = *cfg;
   auto *base = static_cast<uint8_t *>(workspace);
   auto *r = reinterpret_cast<airgap_receiver_t *>(base + L.off_hdr);

@@ -1,5 +1,7 @@
 # How fast can AirGap transfer a file?
 
+These recorded measurements describe the test builds listed below. Recheck latency and recovery with your exact Bobcat checkout before sizing a receiver.
+
 The [sample photo](../web/secret-photo.jpg) is 59,437 bytes. In one simulated run a 60 FPS camera needed 20 captures of a 60 Hz display to recover it. Work out the rate by hand.
 
 ```text
@@ -341,7 +343,7 @@ During a [cold search](../simd_details.md#why-does-the-cost-vary-every-three-cap
 
 The locked mean excludes the first call and includes the call that completes the file. For the unlocked means, grouping every third call gives six samples per search mean. Every timed unlocked result must have zero anchors and zero decoded units.
 
-Check the Node process exit status. The script prints its rollover result before [testing the 2.60 ms limit](../bindings/wasm/test_node.mjs#L506), so the same run can pass byte recovery and fail the timing check.
+Check the Node process exit status. A run can recover the payload and still exceed the [2.60 ms timing limit](../bindings/wasm/test_node.mjs).
 
 The [native CLI](../tools/airgap_cli.cpp#L74) answers another question. `airgap_cli bench` times **both** rendering and ingesting 1664 × 960 RGBA frames in memory. It reports average time per frame after initialization for a 128 KiB file on each profile, with a 64-frame limit.
 
@@ -445,7 +447,7 @@ Browser support describes what you can run on a phone without installing an app.
 
 | Design | Pattern on the screen | Landmarks needed | Error correction and recovery |
 | --- | --- | --- | --- |
-| AirGap 1.0 | 1664×960 canvas with 64×64 Haar tiles | Local matches among 91 interior bullseyes with H8 timing collars. No outer corners needed | Two-stage soft-decision [Bobcat 1.0](https://github.com/catid/bobcat) Zero-Tail trellis (`B8`/`Boot142`/`H16`, `32 KiB` L1), 40-bit `SipHash-2-4` checks, dual-phase Turbo-SIC and [Wirehair](https://github.com/catid/wirehair) |
+| AirGap 1.0 | 1664×960 canvas with 64×64 Haar tiles | Local matches among 91 interior bullseyes with H8 timing collars. No outer corners needed | Two-stage soft-decision [Bobcat 1.0](https://github.com/catid/bobcat) tail-biting trellis (`B8`/`Boot142`/`H16`, `32 KiB` L1), 40-bit `SipHash-2-4` checks, two-exposure Turbo-SIC and [Wirehair](https://github.com/catid/wirehair) |
 | libcimbar | 1024×1024 matrix of 8×8 icons, 4 bits per icon and 2 per color | 3+1 outer corner anchors | Reed–Solomon `RS(155, 125)` leaves 7,500 B/frame. Wirehair and zstd recover the file |
 | omd | 2D-OFDM with a 256×256 FFT per tile, QPSK/BPSK and 3×3 pilot color equalization | Top ID strip and outer ArUco markers. The layout has 4 markers for a single tile or 6 for the wide pair. A subset can suffice for [alignment](https://github.com/Muggy86/omd/blob/d9029cd3/sounding/tile_common.py) | Reed–Solomon with 48 parity bytes per block and a Soliton LT fountain. The 1880×994 wide format carries 1,400–1,634 B/frame |
 | txqr | Animated Level M QR with a `block/chunkLen/total` header and Base64 data | All 3 QR finder patterns | QR error correction and a Soliton LT fountain via `gofountain` |
@@ -517,7 +519,7 @@ The timing loop continued for at least 64 active frames, resetting receivers aft
 
 Both libcimbar modes finished the clean transfer in **8 captures** at **222.89 KB/s**. With its ArUco markers still visible, omd's 2D-OFDM held **38.76 KB/s** in the clean, tilt and blend tests.
 
-AirGap uses [interior bullseyes](../codec_details.md#can-one-bullseye-give-you-an-address) to locate the visible tiles. Its soft inner decoder weighs the confidence of each reading, so Wirehair can use good blocks around an obstruction. In the blend test, [dual-phase Turbo-SIC](../codec_details.md#which-interference-can-we-subtract) subtracted the decoded signal of one refresh to read the other, letting Universal finish in **4 captures** instead of the clean view's **5**.
+AirGap uses [interior bullseyes](../codec_details.md#can-one-bullseye-give-you-an-address) to locate the visible tiles. Its soft inner decoder weighs the confidence of each reading, so Wirehair can use good blocks around an obstruction. In the blend test, [two-exposure Turbo-SIC](../codec_details.md#which-interference-can-we-subtract) subtracted the decoded signal of one refresh to read the other, letting Universal finish in **4 captures** instead of the clean view's **5**.
 
 ### Frame decode latency
 
@@ -536,7 +538,7 @@ Each cell gives **p50 / p95 in ms per frame** on one pinned Zen 5 core. *Italics
 | QR Base64 · zxing-cpp | 3.41 / 3.71 | *0.52 / 0.57* | *0.13 / 0.16* | 3.17 / 3.43 | *3.77 / 4.28* | *3.48 / 4.03* |
 | QR Base64 · OpenCV | 57.96 / 62.44 | *7.16 / 14.65* | *3.21 / 4.59* | 50.41 / 53.41 | *54.05 / 56.72* | *58.38 / 63.76* |
 
-On clean and cropped `1920 × 1080` frames (`Clean`, `50% view`, `15% view`), most visible inner units clear in Stage 1 (`BOBCAT_FLAG_GREEDY_ONLY`), keeping median decode latency within the **33.3 ms** 30 FPS single-thread budget on both C++ (`1.54–12.54 ms`) and WASM (`3.27–26.07 ms`). Under severe full-frame distortion (`35°` tilt, `α = 0.35` two-refresh blend with dual-phase Turbo-SIC, and `12%` glare + `σ = 1.8 px` defocus across nearly 1,000 full-HD codewords), damaged tiles escalate to Stage 2 (`BOBCAT_EFFORT_FAST`, `B = 8` list trellis search) up to the per-frame escalation budget (`58.02–112.30 ms` C++ `p50`, `204.07–349.68 ms` WASM `p50`); in the browser app, the Web Worker single-in-flight handshake processes each frame to completion without queueing stale camera frames, trading capture rate smoothly for higher per-frame block recovery.
+On clean and cropped `1920 × 1080` frames (`Clean`, `50% view`, `15% view`), most visible inner units clear in Stage 1 (`BOBCAT_FLAG_GREEDY_ONLY`), keeping median decode latency within the **33.3 ms** 30 FPS single-thread budget on both C++ (`1.54–12.54 ms`) and WASM (`3.27–26.07 ms`). Under severe full-frame distortion (`35°` tilt, `α = 0.35` two-refresh blend with two-exposure Turbo-SIC, and `12%` glare + `σ = 1.8 px` defocus across nearly 1,000 full-HD codewords), damaged tiles escalate to Stage 2 (`BOBCAT_EFFORT_FAST`, `B = 8` list trellis search) up to the per-frame escalation budget (`58.02–112.30 ms` C++ `p50`, `204.07–349.68 ms` WASM `p50`); in the browser app, the Web Worker single-in-flight handshake processes each frame to completion without queueing stale camera frames, trading capture rate smoothly for higher per-frame block recovery.
 
 The reader matters for QR. On clean frames, `zxing-cpp` took **3.56 ms** for binary and **3.41 ms** for Base64 at the median. OpenCV took **57.96 ms** for the same Base64 format, so its simulated goodput assumes a capture rate this single thread could not sustain.
 

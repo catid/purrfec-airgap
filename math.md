@@ -4,7 +4,7 @@ A camera sees a checkerboard at equal strength for two refreshes, one saying +1 
 
 **No.** Swapping the signs gives the same observation. In the [worked example](codec_details.md#1-read-two-signs-by-hand) different spatial patterns separate two of the signs, while the other two need evidence from elsewhere.
 
-[Light](#1-what-does-the-camera-measure) · [Time](#2-how-do-the-collars-tell-time) · [Space](#3-which-differences-cancel) · [Soft decisions](#4-how-do-we-weight-a-noisy-observation) · [Inner code](#5-how-does-zero-tail-inner-coding-work) · [Checks](#6-what-is-the-false-accept-bound) · [Fountain](#7-how-many-packets-are-enough) · [Lean](#8-what-does-lean-prove)
+[Light](#1-what-does-the-camera-measure) · [Time](#2-how-do-the-collars-tell-time) · [Space](#3-which-differences-cancel) · [Soft decisions](#4-how-do-we-weight-a-noisy-observation) · [Inner code](#5-how-does-tail-biting-inner-coding-work) · [Checks](#6-what-is-the-false-accept-bound) · [Fountain](#7-how-many-packets-are-enough) · [Lean](#8-what-does-lean-prove)
 
 ## 1. What does the camera measure?
 
@@ -177,29 +177,23 @@ q_j=\left[\left\lfloor\frac{5L'_j}{8}\right\rfloor\right]_{-127}^{127}.
 
 The numerator uses the original magnitude. Truncating before restoring the sign keeps $`L'_j`$ odd, and the arithmetic shift $`\lfloor 5L'_j/8\rfloor`$ maps the calibrated scores into signed 8-bit `Q4` inputs for [`Bobcat 1.0`](src/airgap_inner_fec.hpp#L183-L250).
 
-## 5. How does Zero-Tail inner coding work?
+## 5. How does tail-biting inner coding work?
 
-The [inner framing engine](src/airgap_inner_fec.hpp#L152-L267) delegates all three 224-sign profiles to [`Bobcat 1.0`](https://github.com/catid/bobcat) ([Zenodo DOI 10.5281/zenodo.25764168](https://doi.org/10.5281/zenodo.25764168)). For $`k`$ whitened message-plus-tag bits, Bobcat appends a homogeneous ($`\mathrm{crc\_init}=0`$) $`r`$-bit inner cyclic redundancy check and $`v=11`$ zero tail bits, giving $`T=k+r+11`$ trellis steps across $`2^{11}=2{,}048`$ states with rate-$`1/2`$ generators $`(g_0,g_1)=(04325_8,06747_8)`$.
+The [inner encoder](src/airgap_inner_fec.hpp) passes the whitened payload and 40-bit tag to Bobcat 1.0. The trellis starts in the state determined by the last input bits and ends in that same state. This closure costs no extra tail steps. Each row emits 224 signs, including each of the two independent codewords on an `S2` tile.
+
+| Profile | Information bits | Extra check bits | Trellis steps | States | Output legs before puncturing |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `B8` | 104 | 0 | 104 | 2,048 | 3 |
+| `Boot142` | 142 | 0 | 142 | 2,048 | 2 |
+| `H16` | 168 | 2 | 170 | 1,024 | 2 |
+
+The encoder distributes the retained bits with a stride of 139. Since 139 and 224 are coprime, each position receives exactly one bit.
 
 ```math
-T=k+r+11,\qquad
-D=2T-224,\qquad
-p(j)=139j\bmod224,\qquad
-x_{p(j)}=(-1)^{c_j}.
+p(j)=139j\bmod224,\qquad x_{p(j)}=(-1)^{c_j}.
 ```
 
-Weight-9 leg $`g_1`$ stays unpunctured on every step, while boundary-tapered puncturing drops $`D`$ outputs from leg $`g_0`$. Because $`\gcd(139,224)=1`$, the coprime stride distributes surviving legs across all 224 tile positions before mapping bits $`c_j\in\{0,1\}`$ to displayed BPSK signs $`+1,-1`$.
-
-| Profile | Payload + `SipHash-2-4` ($`k`$) | Inner CRC ($`r`$, polynomial) | Trellis steps ($`T`$) | Deleted $`g_0`$ legs ($`D`$) | Stride |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| `B8` | $`64+40=104`$ | $`6`$ (`0x6f`) | 121 | 18 | 139 |
-| `Boot142` | $`102+40=142`$ | $`6`$ (`0x6f`) | 159 | 94 | 139 |
-| `H16` | $`128+40=168`$ | $`7`$ (`0xc5`) | 186 | 148 | 139 |
-
-Each `S2` tile carries **two independent 224-sign codewords** (`Sub0` and `Sub1`). Decoding runs in two stages inside one 64-byte-aligned `32,768 B` workspace ([`InnerFecWorkspace`](src/airgap_inner_fec.hpp#L172-L180)):
-
-1. **Stage 1 (`BOBCAT_FLAG_GREEDY_ONLY`, $`B=1`$):** Runs Bobcat's $`O(N)`$ strict zero-disagreement shift-register check on sign-quantized $`\pm80`$ `Q4` readings (`0` escalation tokens). Any cost-0 trajectory closing the $`v=11`$ zero tail and $`r`$-bit inner CRC is unique maximum-likelihood on the surviving coordinates.
-2. **Stage 2 (`BOBCAT_EFFORT_FAST` + `BOBCAT_FLAG_LOW_RAM_32K`, $`B=8`$):** On residual errors with sufficient token budget, calibrates Winsorized-$`L_1`$ `Q4` readings $`q_j`$ and runs Bobcat's L1-resident Griewank-checkpointed `int8_t` half-gap detour builder (`Cap = 511`), Fano shortcut and $`64`$-syndrome min-plus Korf `IDA*` list search, invoking the 40-bit `SipHash-2-4` callback on at most eight inner-CRC-valid candidates.
+The receiver first checks the hard signs for exact agreement and permits one tag check. An erasure or disagreement prevents this shortcut. If the shell has enough tokens, the receiver calibrates the soft observations and permits up to eight candidate checks in the low-memory decoder. Both stages reuse a 64-byte-aligned scratch region of 32,768 bytes.
 
 ## 6. What is the false-accept bound?
 

@@ -42,14 +42,16 @@ The test runs on the main thread. It checks the app and codec without measuring 
 Use CMake 3.22 or newer with C99 and C++20 compilers. These commands run from the repository root. The top-level build enables the CLI and tests by default.
 
 ```bash
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON -DAIRGAP_BOBCAT_DIR=../bobcat
 cmake --build build --parallel
 ./build/airgap_cli info
 ./build/airgap_cli bench
 ctest --test-dir build --output-on-failure
 ```
 
-[CMake](../CMakeLists.txt) fetches [Bobcat 1.0](https://github.com/catid/bobcat) (`GIT_TAG v1.0.0`, compiled with `-DBOBCAT_SLIM_ZT=ON`; [Zenodo DOI 10.5281/zenodo.25764168](https://doi.org/10.5281/zenodo.25764168)) and [Wirehair](https://github.com/catid/wirehair/tree/7ab139673286f90a646cd171a4025dcf769aa59d) at their pinned revisions using Git. To build offline, add `-DAIRGAP_BOBCAT_DIR=/path/to/bobcat -DAIRGAP_WIREHAIR_DIR=/path/to/wirehair` to the configure command. Each directory must contain `CMakeLists.txt`.
+Use [Bobcat 1.0](https://github.com/catid/bobcat) commit `a7cca25` in `../bobcat` or supply its actual path. Upgrade both optical endpoints together. Matching ABI numbers alone cannot establish wire compatibility. The `airgap_inner` test checks all three 28-byte codewords against fixed vectors.
+
+[CMake](../CMakeLists.txt) can fetch the pinned sources when the commits are available from their remotes. For an offline build also set `-DAIRGAP_WIREHAIR_DIR=/path/to/wirehair` to [Wirehair](https://github.com/catid/wirehair/tree/7ab139673286f90a646cd171a4025dcf769aa59d). Each directory must contain `CMakeLists.txt`.
 
 ### What does the CLI read and write?
 
@@ -321,8 +323,12 @@ The [build script](../scripts/build_wasm.sh) needs Bash, Clang and Clang++ with 
 
 The script looks for Wirehair in `AIRGAP_WIREHAIR_DIR`, `../wirehair`, or `build/_deps/wirehair-src`, and looks for Bobcat in `AIRGAP_BOBCAT_DIR`, `../bobcat`, or `build/_deps/bobcat-src`. A CMake cache variable won't set the shell variables, while a normal FetchContent configure in `build` populates both `build/_deps/*-src` paths.
 
+The browser links only the Bobcat decoder kernels needed by AirGap. The [adapter](../src/airgap_bobcat_wasm.cpp) depends on the pinned source layout. Run the differential test below with the same compiler, sysroot and Bobcat checkout. To compare with the full C99 decoder, build in a separate directory with `AIRGAP_WASM_FULL_BOBCAT=1`. That configuration exceeds the browser size budgets.
+
 ```bash
+export AIRGAP_BOBCAT_DIR=../bobcat
 bash scripts/build_wasm.sh build/wasm
+bash scripts/test_wasm_inner.sh build/wasm
 node bindings/wasm/test_node.mjs build/wasm
 python3 -m http.server 8000 --bind 127.0.0.1
 ```

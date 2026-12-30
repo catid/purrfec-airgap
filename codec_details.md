@@ -2,7 +2,7 @@
 
 ## Architecture and core innovations
 
-AirGap 1.0 is a zero-allocation, zero-`.bss`, `-fno-exceptions -fno-rtti -fno-lto` one-way optical camera-display modem (`AIRGAP_1.0`, `22` C99 exports in [`include/airgap/airgap.h`](include/airgap/airgap.h), `0` heap allocations on the frame path, `≤ 4,248 B` per-function stack frame across native toolchains, bit-exact inner/outer FEC across x86-64, `ARMv8.0-A` NEON, and freestanding zero-import WebAssembly). It maps an arbitrary file (`0 B .. 32 MiB`) onto a continuous `1664 × 960` linear-radiance 2D Haar wavelet stream synchronized solely from interior landmarks, pairs two-stage **[`Bobcat 1.0`](https://github.com/catid/bobcat)** ([Zenodo DOI 10.5281/zenodo.25764168](https://doi.org/10.5281/zenodo.25764168)) soft-decision Zero-Tail inner decoding (`32 KiB` L1 workspace) with 40-bit keyed `SipHash-2-4` verify-then-commit gating, and reconstructs the `SHA-256`-verified payload through **[`Wirehair`](https://github.com/catid/wirehair)** (`WHV3K002`) rateless fountain coding from arbitrary partial crops, inter-refresh camera blends, VA-LCD persistence, and optical defocus.
+AirGap 1.0 is a zero-allocation, zero-`.bss`, `-fno-exceptions -fno-rtti -fno-lto` one-way optical camera-display modem (`AIRGAP_1.0`, `22` C99 exports in [`include/airgap/airgap.h`](include/airgap/airgap.h), `0` heap allocations on the frame path, bounded stack frames in the native AirGap objects, bit-exact inner/outer FEC across x86-64, `ARMv8.0-A` NEON, and freestanding zero-import WebAssembly). It maps an arbitrary file (`0 B .. 32 MiB`) onto a continuous `1664 × 960` linear-radiance 2D Haar wavelet stream synchronized solely from interior landmarks, pairs two-stage **[`Bobcat 1.0`](https://github.com/catid/bobcat)** ([Zenodo DOI 10.5281/zenodo.25764168](https://doi.org/10.5281/zenodo.25764168)) tail-biting inner decoding (`32 KiB` scratch) with 40-bit keyed `SipHash-2-4` verify-then-commit gating, and reconstructs the `SHA-256`-verified payload through **[`Wirehair`](https://github.com/catid/wirehair)** (`WHV3K002`) rateless fountain coding from arbitrary partial crops, inter-refresh camera blends, VA-LCD persistence, and optical defocus.
 
 ```mermaid
 flowchart LR
@@ -11,7 +11,7 @@ flowchart LR
     H8 --> Haar["Adaptive Q12 Tile Resample + 64x64 5-Shell Haar Split"]
     Haar --> MRC["3-Tap Wiener LLR + Temporal MRC + Turbo-SIC"]
     MRC --> BC1["Bobcat 1.0 Stage 1: O(N) Strict Clean Greedy (B=1, 0 Tokens)"]
-    BC1 -->|"Residual Errors"| BC2["Winsorized-L1 Q4 + Bobcat 1.0 Stage 2: 32 KiB L1 IDA* (B=8)"]
+    BC1 -->|"Residual Errors"| BC2["Winsorized-L1 Q4 + Bobcat 1.0 Stage 2: 32 KiB soft decoding (B=8)"]
     BC1 -->|"40-bit SipHash-2-4 OK"| WH["Mod-46 Slice LUT -> Wirehair Fountain + SHA-256"]
     BC2 -->|"40-bit SipHash-2-4 OK"| WH
 ```
@@ -21,7 +21,7 @@ flowchart LR
 | **1. `26×15` Tile Lattice, `91` `H8` Hubs & Outlier-Pruned Homography** | `1664×960` canvas (`390` `64×64` tiles); `13×7 = 91` interior `32×32` bullseyes (`56` usable `8×8` data cells/tile) with `8` static reference cells + `8` dynamic `H8` Walsh-Hadamard collar cells (`q = 8e + r mod 4096`); multi-scale `Q12` integral-box scan + BFS patch growth (`0/4` outer corners needed); `728`-chip static-collar correlation matcher (`≤ 600×360` heavy defocus); median-relative DLT outlier pruner (`thr = max(2.6, 2.8·med + 0.75)` px) before `13×7` bilinear residual diffusion; Heckbert projective-adjugate partial-crop viewfinder map | Pyramid + peak arena overlaid with steady-state tile/FEC buffers (`4.61 MiB` total RX arena at `1080×768 @ 64 KiB`) | [`build_lattice_tables`](src/airgap_continuous.cpp#L140-L235), [`find_bullseye_candidates`](src/airgap_continuous.cpp#L962-L1290), [`prune_homography_outliers`](src/airgap_continuous.cpp#L1350-L1425), [`assemble_and_index_lattice`](src/airgap_continuous.cpp#L1732-L2215), [`heavy_defocus`](src/airgap_continuous.cpp#L3116-L3430), [`guidance.mjs`](web/guidance.mjs#L13-L90) |
 | **2. Local Rolling-Shutter `H8` Timing & 5-Shell Haar Radiance** | Per-hub `3×3` smoothed `H8` correlation estimates 3-tap exposure weights `(w_{-1}, w_0, w_{+1})` and local noise `ν_h` from the 5 non-adjacent Hadamard rows; superposes 5 zero-mean-nested `Q12` linear-light shells (`S-1` 4-frame DC bands, `Sfar`/`S0` `q mod 3` coarse cells, `S1` `≥ 21 px/tile` quadrant diagonals, `S2` `≥ 42.5 px/tile` `2×2` patch modes `D_{q mod 2}` + checkerboard `C`); `UNIVERSAL` alternates `H16`/`B8` on `S2 Sub1` (`28 B/tile`) against `18 ms` VA-LCD tails, `FAST_IPS_OLED` runs dual-`H16` (`32 B/tile`) | `O(91)` collar correlation (`14`-group tracked window or `512`-group cold search with Cauchy–Schwarz coherence `z`); `6`-level `64×64` integer Haar tree (`4,095` zero-mean modes) | [`local_timing`](src/airgap_continuous.cpp#L2423-L2480), [`render_continuous_frame`](src/airgap_continuous.cpp#L2940-L3114), [`airgap_kernels.hpp`](src/kernels/airgap_kernels.hpp#L16-L68) |
 | **3. Wiener MRC, Cross-Shell / Temporal Turbo-SIC & Winsorized-L1 `Q4`** | Weights each sample by `2 A w_self / max(10⁻⁴, σ² + (A w_interf)²)` and accumulates across captures (`int16_t` `±30,000` on `S-1..S1`, `int8_t` `±127` on `S2`); subtracts re-encoded 28-byte BPSK signs (`slot.tx_bits`) across overlapping exposures (`Sfar ↔ S0`, `S1` neighbor refreshes, `S2 Sub1` forward & ghost checkerboards); two-pass Winsorized-L1 (`3 × mean_0` cap, `Q20`/`Q15` reciprocal, `⌊5 L'/8⌋` clamp to `[-127, +127]`) prevents glare spikes from compressing `Q4` dynamic range | `999,952 B` persistent multi-frame MRC/SIC ring (`307 × 4 × 484 B` coarse + `780 × 2 × 260 B` `S2`); `O(224)` integer calibration (`0` per-bit divisions) | [`wiener_llr_weight_exact`](src/airgap_continuous.cpp#L2573-L2579), [`prep_bobcat_llr_q4_i16`](src/airgap_inner_fec.hpp#L183-L250), [`turbo_sic`](src/airgap_continuous.cpp#L4565-L4845) |
-| **4. Two-Stage `Bobcat 1.0` Zero-Tail Inner FEC & 40-Bit `SipHash-2-4` VTC** | `224`-bit `Bobcat 1.0` (`-DBOBCAT_SLIM_ZT=ON`) Zero-Tail `v = 11` (`2,048`-state, `(04325₈, 06747₈)` with unpunctured weight-9 `g₁`, stride `139 mod 224`) profiles `B8 (224,104, r=6)`, `Boot142 (224,142, r=6)`, `H16 (224,168, r=7)`. **Stage 1:** `O(N)` strict zero-disagreement `BOBCAT_FLAG_GREEDY_ONLY` (`B = 1`, `0` tokens, direct `llr_q4` sign pack into `tx_bits`). **Stage 2:** token-governed (`cost = 20`, `10`-token single-check refund) `BOBCAT_EFFORT_FAST` + `BOBCAT_FLAG_LOW_RAM_32K` (`B = 8`, Griewank `int8_t` half-gap `Cap = 511` + Fano + `64`-syndrome `IDA*`). Callback unwhitens (`"AG1W"`/`"AG1B"`) and checks 40-bit `"AG1M"` `SipHash-2-4` (`P_FA ≤ 2⁻³⁷` per list-8); `q mod 8`-invariant `Boot142` & split `BootFar-A/B` enable zero-epoch-search mid-stream join | Single shared `33,792 B` [`InnerFecWorkspace`](src/airgap_inner_fec.hpp#L172-L180) (`32,768 B` Bobcat L1 arena); per-frame Stage-2 pools `8,000` (`S-1..S0`), `12,000/4,500` (`S1`), `36,000` (`S2`) | [`airgap_inner_fec.hpp`](src/airgap_inner_fec.hpp#L30-L542), [`stage_converged_i16`](src/airgap_continuous.cpp#L4075-L4199), [`stage_converged_s2_224`](src/airgap_continuous.cpp#L4201-L4318) |
+| **4. Two-stage Bobcat 1.0 inner FEC** | Each `B8`, `Boot142` or `H16` unit has 224 coded signs. An exact hard decision gets one tag check. A soft retry gets up to eight. | The [workspace](src/airgap_inner_fec.hpp) shares 32 KiB of Bobcat scratch across all shells. | [Receiver](src/airgap_continuous.cpp) |
 | **5. Gap-Free `mod-46` Fountain Schedule, `Wirehair` & Return ACK** | `consteval` `CompactSliceLut` (`mod-2 / mod-23 / mod-46` CRT counting `s2_crt_a46`) maps surviving data units gap-free to 8-byte slice IDs `(fseq21 << 11) + off`, packed into `B ∈ {8..1024}`-byte `Wirehair` (`WHV3K002`) fountain blocks (`K ≤ 32,776`) over `[64 B "AGP1" manifest + payload]` with `262,144`-bit + `4,096`-ring dedup and whole-file `SHA-256` gate; optional dual-bullseye `8×8` differential Manchester return card (`32b` status + `32b` `"AG1BCNRETURNMAC!"` `SipHash-2-4`, 16-way 4-weakest-bit soft Chase) stops TX automatically | `O(1)` slice lookup (`static_assert`-verified across all 32 schedule states); `< 256 B` stack on `airgap_beacon_render` | [`CompactSliceLut`](src/airgap_inner_fec.hpp#L606-L792), [`airgap_sender.cpp`](src/airgap_sender.cpp#L189-L235), [`airgap_receiver.cpp`](src/airgap_receiver.cpp#L187-L260), [`airgap_common.cpp`](src/airgap_common.cpp#L59-L619) |
 
 > [!TIP]
@@ -314,35 +314,20 @@ The ordinary readings become ±56 and the outlier becomes 448. Zeros stay zero. 
 
 ## 6. How do 224 signs become bytes?
 
-AirGap encodes every inner unit with [`Bobcat 1.0`](https://github.com/catid/bobcat), a punctured Zero-Tail convolutional code with an inner cyclic redundancy check (CRC). Each profile packs its payload and 40-bit `SipHash-2-4` tag into `k` message bits and emits **224 coded signs**.
+AirGap encodes every inner unit with the tail-biting convolutional code in [Bobcat 1.0](https://github.com/catid/bobcat). The sender appends a 40-bit `SipHash-2-4` tag, whitens the bits and asks Bobcat to produce 224 coded signs. Check both endpoints with the [wire vectors](tests/airgap_inner.cpp).
 
-| Profile | Payload before the tag | With the 40-bit tag (`k`) | Inner CRC (`r`) | Trellis steps (`k + r + 11`) | What fits |
-| --- | ---: | ---: | ---: | ---: | --- |
-| `B8` | 64 bits | 104 bits | 6 bits | 121 | One eight-byte slice or half of a split descriptor with its label |
-| `Boot142` | 102 bits | 142 bits | 6 bits | 159 | One complete transfer descriptor |
-| `H16` | 128 bits | 168 bits | 7 bits | 186 | Two consecutive eight-byte slices |
+| Profile | Payload | Information bits | Trellis steps | What fits |
+| --- | ---: | ---: | ---: | --- |
+| `B8` | 64 bits | 104 | 104 | One eight-byte slice or a labeled half of a split descriptor |
+| `Boot142` | 102 bits | 142 | 142 | One complete transfer descriptor |
+| `H16` | 128 bits | 168 | 170 | Two consecutive eight-byte slices |
 
-The sender appends the low 40 bits of a keyed `SipHash-2-4` tag (`"AG1M"`), then XOR-whitens all `k` bits with a counter stream (`"AG1W"` for data, `"AG1B"` for descriptors). Whitening prevents a file full of zeros or repeated headers from drawing static visual stripes on the display.
-
-### What does the Zero-Tail convolutional encoder do?
-
-Bobcat first appends `r` inner CRC bits (initialized to zero) so the decoder can reject almost all wrong trellis paths before running `SipHash-2-4`. It then feeds the `k + r` bits, followed by **11 zero bits**, through an 11-bit shift register (`2,048` states). The 11 trailing zeros return the register to state zero at the end of the block.
-
-At each step `t`, two tap masks (`04325` and `06747` in octal) XOR subsets of the current bit and the 11 memory bits to emit two parity legs:
-
-```text
-Leg 0 (04325_8)   boundary-tapered puncturing drops 2T − 224 outputs
-Leg 1 (06747_8)   weight-9 anchor leg, kept on all T steps
-```
-
-Keeping all `T` outputs of the weight-9 anchor leg preserves strong local error detection even at `H16`'s rate `168 / 224 = 3/4`. The `224` surviving bits are interleaved across the unit at wire positions `(139 × j) mod 224` (`gcd(139, 224) = 1`) so a localized specular reflection spreads across distant trellis steps instead of erasing consecutive transitions. Bit `0` renders as `+1` and bit `1` renders as `−1`.
+The [trellis closes on its starting state](math.md#5-how-does-tail-biting-inner-coding-work). The encoder maps the 224 retained bits to tile positions with stride 139. Bit 0 renders as +1 and bit 1 as −1.
 
 ### How does the two-stage decoder stay fast on clean frames?
 
-Running a 2,048-state list trellis on all `780` `S2` units of a sharp frame would waste budget on units that already have zero bit errors. AirGap therefore decodes each unit in two stages inside a single `32,768 B` L1-resident scratch buffer:
-
-1. **Stage 1 (`BOBCAT_FLAG_GREEDY_ONLY`, 1 check, 0 escalation tokens):** Quantizes nonzero observations to `±80` in `Q4` and runs Bobcat's `O(N)` strict zero-disagreement shift-register solver. Because leg `1` and unpunctured leg-`0` positions determine the register trajectory directly, a clean unit resolves in a single linear pass with zero trellis memory traffic—and packs its 28-byte re-encoded BPSK signs directly from the `llr_q4` sign bits for Turbo-SIC.
-2. **Stage 2 (`BOBCAT_EFFORT_FAST` + `BOBCAT_FLAG_LOW_RAM_32K`, up to 8 checks):** If Stage 1 rejects and the shell's escalation token pool has `20` tokens available (`8,000` for `S-1..S0`, `12,000` or `4,500` for `S1`, `36,000` for `S2`), AirGap calibrates Winsorized-L1 `Q4` LLRs and invokes Bobcat's compact L1 solver. Bobcat probes a sequential Fano (1963) walk on high-reliability blocks, or builds a Griewank-checkpointed `0x80`-biased `int8_t` half-gap detour graph (`Cap = 511`) and enumerates up to **8 inner-CRC-valid candidates** in non-decreasing metric order via `64`-syndrome min-plus Korf `IDA*`. When the first candidate passes `SipHash-2-4` (`verify_calls ≤ 1`), `10` tokens are refunded to the shell pool.
+1. With `BOBCAT_FLAG_GREEDY_ONLY`, AirGap checks the signs at magnitude 80, preserves erasures and allows one verification call. A successful hard decision exactly reproduces the codeword, so the receiver can pack its signs for interference cancellation.
+2. If this fails and 20 escalation tokens are available, the receiver calibrates the observations and retries with `BOBCAT_EFFORT_FAST` and `BOBCAT_FLAG_LOW_RAM_32K`. It allows up to eight verification calls, refunds 10 tokens on a first-candidate success and re-encodes the accepted message for cancellation.
 
 <details>
 <summary>What exactly does a successful check establish?</summary>

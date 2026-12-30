@@ -3449,6 +3449,37 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
           uint32_t x = 0u;
           for (; x + 4u <= width; x += 4u) {
             const uint8_t *__restrict__ p = s + x * 4u;
+#if defined(__wasm__)
+            // For achromatic RGBA input, all three channel lookups agree.
+            // Compare R/G and G/B within each pixel, ignoring alpha.
+            uint64_t a, b;
+            std::memcpy(&a, p, 8);
+            std::memcpy(&b, p + 8, 8);
+            // Uniform spans include the matte around a scaled display.
+            if (x + 16u <= width && a == b && uint32_t(a) == uint32_t(a >> 32)) {
+              uint64_t diff = 0;
+              for (unsigned i = 16; i < 64; i += 8) {
+                uint64_t pair;
+                std::memcpy(&pair, p + i, 8);
+                diff |= pair ^ a;
+              }
+              if (!diff) {
+                const uint64_t luma = (lut[p[0]] + 2u * lut[p[1]] + lut[p[2]] + 2u) >> 2u;
+                const uint64_t group = luma * 0x0001000100010001ULL;
+                for (unsigned i = 0; i < 16; i += 4)
+                  std::memcpy(d + x + i, &group, 8);
+                x += 12;
+                continue;
+              }
+            }
+            if ((((a ^ (a >> 8)) | (b ^ (b >> 8))) & 0x0000ffff0000ffffULL) == 0) {
+              d[x] = lut[p[0]];
+              d[x + 1u] = lut[p[4]];
+              d[x + 2u] = lut[p[8]];
+              d[x + 3u] = lut[p[12]];
+              continue;
+            }
+#endif
             const uint32_t v0 = (static_cast<uint32_t>(lut[p[0]])  + 2u * static_cast<uint32_t>(lut[p[1]])  + static_cast<uint32_t>(lut[p[2]])  + 2u) >> 2u;
             const uint32_t v1 = (static_cast<uint32_t>(lut[p[4]])  + 2u * static_cast<uint32_t>(lut[p[5]])  + static_cast<uint32_t>(lut[p[6]])  + 2u) >> 2u;
             const uint32_t v2 = (static_cast<uint32_t>(lut[p[8]])  + 2u * static_cast<uint32_t>(lut[p[9]])  + static_cast<uint32_t>(lut[p[10]]) + 2u) >> 2u;
@@ -3908,6 +3939,9 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
       : nullptr;
 
   auto &p2 = *reinterpret_cast<ContinuousPhase2Scratch *>(overlay_base);
+#if defined(AIRGAP_WASM_TBCC)
+  airgap::inner::prepare_inner_plans(p2.inner_ws);
+#endif
   const bool sample_s2 = (est_tile_loc >= 42.5f);
   uint32_t glared_tiles = 0u;
   resample_visible_tiles(
@@ -3946,7 +3980,7 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
   };
 
   // Deterministic per-shell Bobcat Stage-2 escalation compute governor:
-  //   - O(N) zero-trellis BOBCAT_FLAG_GREEDY_ONLY Stage 1 ALWAYS runs on every unit passing Stage-A non-noise gate!
+  //   - Check hard signs with BOBCAT_FLAG_GREEDY_ONLY before spending escalation tokens.
   //   - Partitioned Stage-2 escalation pools prevent 50/50-blended S0/S1 from starving S2 orthogonal W_01/W_10!
   int32_t tok_core = 8000;  // Sm1 + Sfar + S0 Stage-2 escalation budget
   int32_t tok_s1   = sample_s2 ? 12000 : 4500; // S1 Stage-2 escalation budget (1080x768 has sample_s2==false)
@@ -4086,7 +4120,6 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
 
     const UnitKind uk = classify_unit(slot.fseq, shell_kind, uidx, receiver->latched_display_profile);
     const uint8_t prof = profile_for_kind(uk);
-    const uint16_t k_req = kInnerSpecs[prof].K_info;
 
     ValidationBudget budget{};
     uint8_t win_pay32[32] = {};
@@ -4130,9 +4163,7 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
     bopts.max_verify_calls = 1u;
     bopts.verify_cb = bc_cb;
     bopts.verify_ctx = &vctx;
-    const bool stage1_greedy_ok = (bobcat_decode_soft(
-        224u, k_req, p2.inner_ws.llr_q4, &bopts,
-        p2.inner_ws.bobcat_scratch, InnerFecWorkspace::kBobcatScratchBytes, bc_msg, nullptr) == BOBCAT_OK);
+    const bool stage1_greedy_ok = decode_inner(p2.inner_ws, prof, bopts, bc_msg, nullptr);
     verified_now = stage1_greedy_ok;
     if (!verified_now) {
       const int32_t esc_cost = 20;
@@ -4142,9 +4173,7 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
         bopts.effort = BOBCAT_EFFORT_FAST;
         bopts.flags = InnerFecWorkspace::kBobcatDecodeFlags;
         bopts.max_verify_calls = 8u;
-        verified_now = (bobcat_decode_soft(
-            224u, k_req, p2.inner_ws.llr_q4, &bopts,
-            p2.inner_ws.bobcat_scratch, InnerFecWorkspace::kBobcatScratchBytes, bc_msg, &bdiag) == BOBCAT_OK);
+        verified_now = decode_inner(p2.inner_ws, prof, bopts, bc_msg, &bdiag);
         if (verified_now && bdiag.verify_calls <= 1u) {
           refund_esc_tokens(10, shell_kind);
         }
@@ -4211,7 +4240,6 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
 
     const UnitKind uk = classify_unit(slot.fseq, 2u, uidx, receiver->latched_display_profile);
     const uint8_t prof = profile_for_kind(uk);
-    const uint16_t k_req = kInnerSpecs[prof].K_info;
 
     ValidationBudget budget{};
     uint8_t win_pay32[32] = {};
@@ -4254,9 +4282,7 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
     bopts.max_verify_calls = 1u;
     bopts.verify_cb = bc_cb;
     bopts.verify_ctx = &vctx;
-    const bool stage1_greedy_ok = (bobcat_decode_soft(
-        224u, k_req, p2.inner_ws.llr_q4, &bopts,
-        p2.inner_ws.bobcat_scratch, InnerFecWorkspace::kBobcatScratchBytes, bc_msg, nullptr) == BOBCAT_OK);
+    const bool stage1_greedy_ok = decode_inner(p2.inner_ws, prof, bopts, bc_msg, nullptr);
     verified_now = stage1_greedy_ok;
     if (!verified_now) {
       const int32_t esc_cost = 20;
@@ -4266,9 +4292,7 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
         bopts.effort = BOBCAT_EFFORT_FAST;
         bopts.flags = InnerFecWorkspace::kBobcatDecodeFlags;
         bopts.max_verify_calls = 8u;
-        verified_now = (bobcat_decode_soft(
-            224u, k_req, p2.inner_ws.llr_q4, &bopts,
-            p2.inner_ws.bobcat_scratch, InnerFecWorkspace::kBobcatScratchBytes, bc_msg, &bdiag) == BOBCAT_OK);
+        verified_now = decode_inner(p2.inner_ws, prof, bopts, bc_msg, &bdiag);
         if (verified_now && bdiag.verify_calls <= 1u) {
           refund_esc_tokens(10, 2u);
         }

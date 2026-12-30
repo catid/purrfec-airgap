@@ -184,11 +184,22 @@ build_variant() {
   local wirehair_defs=(-DWIREHAIR_STATIC)
   local airgap_defs=(-DAIRGAP_STATIC)
   local airgap_inc=(-I"${REPO_ROOT}/include" -I"${REPO_ROOT}/src" -I"${WIREHAIR_DIR}/include" -I"${BOBCAT_DIR}/include")
-  local bobcat_defs=(-DBOBCAT_BUILDING -DBOBCAT_STATIC -DBOBCAT_SLIM_ZT=1 -DBOBCAT_HAS_WASM32=1 -DBOBCAT_HAS_TU_TARGET_FLAGS=1)
+  local bobcat_defs=(-DBOBCAT_BUILDING -DBOBCAT_STATIC -DBOBCAT_HAS_WASM32=1 -DBOBCAT_HAS_TU_TARGET_FLAGS=1
+                     -UNDEBUG -fstack-usage -fno-strict-aliasing -fno-vectorize -fno-slp-vectorize)
+  local bc_kernel="${BOBCAT_DIR}/src/fec/bobcat_fec_scalar.cpp"
+  local bc_api_defs=()
   if [[ "${mode}" == "simd128" ]]; then
-    wirehair_defs+=(-DWH3_BUILD_WASM_SIMD128=1)
-    airgap_defs+=(-DAIRGAP_HAS_WASM_SIMD128=1)
-    bobcat_defs+=(-DBOBCAT_HAS_FEC_WASM_SIMD128=1)
+    # Bulk memory avoids libc calls for tile copies and clearing per-frame buffers.
+    wirehair_defs+=(-DWH3_BUILD_WASM_SIMD128=1 -mbulk-memory)
+    airgap_defs+=(-DAIRGAP_HAS_WASM_SIMD128=1 -mbulk-memory)
+    bobcat_defs+=(-DBOBCAT_HAS_FEC_WASM_SIMD128=1 -mbulk-memory)
+    bc_kernel="${BOBCAT_DIR}/src/fec/bobcat_fec_wasm_simd128.inl"
+    bc_api_defs+=(-DBOBCAT_WASM_ONLY -ffreestanding -nostdlibinc -nostdinc++)
+  fi
+  if [[ "${AIRGAP_WASM_FULL_BOBCAT:-0}" != 1 ]]; then
+    bc_kernel="${REPO_ROOT}/src/airgap_bobcat_wasm.cpp"
+    airgap_defs+=(-DAIRGAP_WASM_TBCC=1)
+    bobcat_defs+=(-DAIRGAP_WASM_TBCC=1)
   fi
 
   local pids=()
@@ -217,22 +228,18 @@ build_variant() {
       -c "${WIREHAIR_DIR}/codec/v3/kernels/wh3_kernels_wasm_simd128.cpp" -o "${objdir}/wh3_simd128.o"
   fi
 
-  # 3. Bobcat 1.0 slim <= 32 KiB L1 Zero-Tail inner FEC
-  local bc_api_flags=("${COMMON_FLAGS[@]}")
-  if [[ "${mode}" == "simd128" ]]; then
-    bc_api_flags=("${HOT_FLAGS[@]}")
-  fi
-  run_bg "${CLANGXX_BIN}" "${bc_api_flags[@]}" -std=c++20 -fno-rtti -mno-simd128 \
+  # 3. Bobcat 1.0 tail-biting inner FEC. Keep Bobcat runtime checks enabled.
+  run_bg "${CLANGXX_BIN}" "${HOT_FLAGS[@]}" -std=c++20 -fno-rtti -mno-simd128 \
     "${bobcat_defs[@]}" -I"${BOBCAT_DIR}/include" -I"${BOBCAT_DIR}/src/fec" \
-    -c "${BOBCAT_DIR}/src/fec/api.cpp" -o "${objdir}/bc_api.o"
+    "${bc_api_defs[@]}" -c "${BOBCAT_DIR}/src/fec/api.cpp" -o "${objdir}/bc_api.o"
   if [[ "${mode}" == "simd128" ]]; then
     run_bg "${CLANGXX_BIN}" "${HOT_FLAGS[@]}" -std=c++20 -fno-rtti -msimd128 \
       "${bobcat_defs[@]}" -I"${BOBCAT_DIR}/include" -I"${BOBCAT_DIR}/src/fec" \
-      -x c++ -c "${BOBCAT_DIR}/src/fec/bobcat_fec_wasm_simd128.inl" -o "${objdir}/bc_simd128.o"
+      -x c++ -c "${bc_kernel}" -o "${objdir}/bc_simd128.o"
   else
-    run_bg "${CLANGXX_BIN}" "${COMMON_FLAGS[@]}" -std=c++20 -fno-rtti -mno-simd128 \
+    run_bg "${CLANGXX_BIN}" "${HOT_FLAGS[@]}" -std=c++20 -fno-rtti -mno-simd128 \
       "${bobcat_defs[@]}" -I"${BOBCAT_DIR}/include" -I"${BOBCAT_DIR}/src/fec" \
-      -c "${BOBCAT_DIR}/src/fec/bobcat_fec_scalar.cpp" -o "${objdir}/bc_scalar.o"
+      -c "${bc_kernel}" -o "${objdir}/bc_scalar.o"
   fi
 
   # 4. purrfec-airgap Pure-Continuous AIRGAP_1.0 (5 scalar + 1 SIMD128 TUs)

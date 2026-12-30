@@ -6,7 +6,7 @@
  * Architecture:
  *   - 40-bit Non-Affine Keyed SipHash-2-4 Integrity + Whitening (RFC KAT 0x726fdb47dd0e0e31)
  *   - Zero-Epoch-Search Bootstrap: Boot142 (S0/S1/S2) & Split BootFar-A/B (Sm1/Sfar)
- *   - Bobcat 1.0 Zero-Tail Inner Profiles (<= 32 KiB L1 scratch, BOBCAT_FLAG_GREEDY_ONLY fast-path):
+ *   - Bobcat 1.0 Tail-Biting Inner Profiles (<= 32 KiB L1 scratch, BOBCAT_FLAG_GREEDY_ONLY fast-path):
  *       B8      (224, 104): 64-bit payload + 40-bit SipHash-2-4
  *       Boot142 (224, 142): 102-bit session descriptor + 40-bit SipHash-2-4
  *       H16     (224, 168): 128-bit payload + 40-bit SipHash-2-4
@@ -175,9 +175,43 @@ struct alignas(64) InnerFecWorkspace {
 
   alignas(64) uint8_t bobcat_scratch[kBobcatScratchBytes];
   int8_t  llr_q4[224];
-  int16_t prep_llr[224];
   uint8_t dec_cands[8][38];
+#if defined(AIRGAP_WASM_TBCC)
+  // Owned by one receiver during one capture. Bobcat updates branch costs in place.
+  alignas(64) uint8_t plans[3][4800];
+#endif
 };
+static_assert(alignof(InnerFecWorkspace) % BOBCAT_WORKSPACE_ALIGN == 0);
+static_assert(offsetof(InnerFecWorkspace, bobcat_scratch) % BOBCAT_WORKSPACE_ALIGN == 0);
+
+// Validate both decode paths once, before accepting a receiver arena.
+inline bool inner_workspace_supported() noexcept {
+  constexpr auto low = InnerFecWorkspace::kBobcatDecodeFlags;
+  if (bobcat_workspace_alignment() != BOBCAT_WORKSPACE_ALIGN) return false;
+  for (const auto &spec : kInnerSpecs) {
+    const auto fits = [&](bobcat_effort_t effort, uint32_t flags) {
+      const auto bytes = bobcat_scratch_bytes(spec.N, spec.K_info, effort, flags);
+      return bytes && bytes <= InnerFecWorkspace::kBobcatScratchBytes;
+    };
+    if (!fits(BOBCAT_EFFORT_ULTRA_FAST, low | BOBCAT_FLAG_GREEDY_ONLY) ||
+        !fits(BOBCAT_EFFORT_FAST, low)) return false;
+  }
+  return true;
+}
+
+#if defined(AIRGAP_WASM_TBCC)
+void prepare_inner_plans(InnerFecWorkspace &ws) noexcept;
+bool decode_inner(InnerFecWorkspace &ws, uint8_t profile, const bobcat_decode_opts_t &opts,
+                  uint8_t *out, bobcat_diag_t *diag) noexcept;
+#else
+inline bool decode_inner(InnerFecWorkspace &ws, uint8_t profile, const bobcat_decode_opts_t &opts,
+                         uint8_t *out, bobcat_diag_t *diag) noexcept {
+  if (profile >= 3) return false;
+  const auto &spec = kInnerSpecs[profile];
+  return bobcat_decode_soft(spec.N, spec.K_info, ws.llr_q4, &opts, ws.bobcat_scratch,
+                            sizeof(ws.bobcat_scratch), out, diag) == BOBCAT_OK;
+}
+#endif
 
 // Outlier-immune Winsorized-L1 Q4 LLR calibration for int16_t MRC units (Sm1, Sfar, S0, S1)
 static inline bool prep_bobcat_llr_q4_i16(const int16_t *src, int8_t *out_q4) noexcept {
