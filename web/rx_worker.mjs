@@ -57,7 +57,7 @@ self.addEventListener("message", async (ev) => {
         maxTransferBytes = msg.maxTransferBytes >>> 0;
       }
       binding = await import(bindingUrl);
-      airgapMod = await binding.loadAirgapWasm(new URL(msg.wasmUrl, self.location.href));
+      airgapMod = await binding.loadAirgapWasm(msg.wasmBytes ?? new URL(msg.wasmUrl, self.location.href));
       ensureReceiver(msg.maxW || DEFAULT_MAX_AXIS, msg.maxH || DEFAULT_MAX_AXIS);
       const backendId = airgapMod.activeBackend(binding.AirgapBackend.AUTO);
       self.postMessage({
@@ -84,6 +84,7 @@ self.addEventListener("message", async (ev) => {
       ensureReceiver(msg.maxW || DEFAULT_MAX_AXIS, msg.maxH || DEFAULT_MAX_AXIS);
       self.postMessage({
         type: "ensured",
+        gen: msg.gen,
         capW: rxCapW,
         capH: rxCapH,
       });
@@ -91,6 +92,7 @@ self.addEventListener("message", async (ev) => {
       self.postMessage({
         type: "workerError",
         stage: "ensure",
+        gen: msg.gen,
         message: err?.message || String(err),
       });
     }
@@ -102,12 +104,14 @@ self.addEventListener("message", async (ev) => {
       receiver?.reset();
       self.postMessage({
         type: "resetDone",
+        gen: msg.gen,
         feedback: receiver ? receiver.feedback() : null,
       });
     } catch (err) {
       self.postMessage({
         type: "workerError",
         stage: "reset",
+        gen: msg.gen,
         message: err?.message || String(err),
       });
     }
@@ -174,6 +178,7 @@ self.addEventListener("message", async (ev) => {
         {
           type: "workerError",
           stage: "frame",
+          status: err?.status,
           gen: msg.gen,
           message: err?.message || String(err),
         }

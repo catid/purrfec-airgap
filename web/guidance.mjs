@@ -173,7 +173,9 @@ export function projectViewportOntoDisplay(cornersXY, frameW, frameH, diag = nul
 }
 
 /**
- * Tracks whether the sender display is frozen on a static frame (e.g., paused on Frame #0).
+ * Evidence from locked captures, not animation ticks. A phase is a 12-bit
+ * cyclic address. Mixed exposures can report two phases or a placeholder,
+ * so never infer a paused sender from one half of a changing pair.
  */
 export class StuckSenderTracker {
   constructor({ thresholdMs = 2000, minLockedFrames = 8 } = {}) {
@@ -183,29 +185,34 @@ export class StuckSenderTracker {
   }
 
   reset() {
-    this.seenCornerMask = 0;
-    this.resetTimers();
-  }
-
-  resetTimers() {
-    this.latchedFseq = -1;
-    this.sinceMs = 0;
-    this.lockedFrames = 0;
-    this.blocks = -1;
+    this.recent = [];
     this.recentBlocks = [];
+    this.blocks = -1;
+    this.seenCornerMask = 0;
+    this.lastBlocks = 0;
+    this.lastGainMs = null;
+    this.lastLockMs = null;
   }
 
   update(st, diag, nowMs) {
-    if (!st || !diag || st.transferComplete || (st.anchorsDetected >>> 0) < 3) {
-      this.resetTimers();
-      return { isStuck: false, progressStalled: false, stuckFseq: -1, stuckDurationMs: 0,
-        seenCornerMask: this.seenCornerMask };
+    const blocks = st?.uniqueBlocksCollected >>> 0;
+    if (!st || !diag || st.transferComplete || this.lastBlocks > blocks ||
+        (this.lastLockMs !== null && nowMs < this.lastLockMs)) this.reset();
+    const gain = Math.max(0, blocks - this.lastBlocks);
+    if (gain || this.lastGainMs === null) this.lastGainMs = nowMs;
+    this.lastBlocks = blocks;
+    const info = {
+      isStuck: false, progressStalled: false, stuckFseq: -1, stuckDurationMs: 0, hits: 0,
+      gain, noGainMs: nowMs - this.lastGainMs, seenCornerMask: this.seenCornerMask,
+      reason: null, samples: 0, distinct: 0, blocksPerSec: null,
+    };
+    if (!st || !diag || st.transferComplete || !(st.anchorsDetected >= 3)) {
+      this.recentBlocks.length = 0;
+      this.blocks = -1;
+      return info;
     }
-
     // A three-second window gained at most four blocks if its fifth most
     // recent arrival has aged out. Seed the window at lock acquisition.
-    const blocks = st.uniqueBlocksCollected >>> 0;
-    if (blocks < this.blocks) this.reset();
     if (this.blocks < 0 || blocks - this.blocks >= 5) {
       this.recentBlocks = Array(5).fill(nowMs);
     } else {
@@ -215,95 +222,173 @@ export class StuckSenderTracker {
       }
     }
     this.blocks = blocks;
+    info.progressStalled = nowMs - this.recentBlocks[0] >= 3000;
+    // Very sparse locks can establish a plateau before there is enough
+    // evidence to identify a single phase or even measure a recent rate.
+    if (info.progressStalled) info.reason = "plateau";
+    if (this.lastLockMs !== null && nowMs - this.lastLockMs > 3000) this.recent.length = 0;
+    this.lastLockMs = nowMs;
     this.seenCornerMask |= diag.cornerMask >>> 0;
+    info.seenCornerMask = this.seenCornerMask;
+    const mask = diag.hdrPhasesValid & 3;
+    const even = mask & 1 ? diag.hdrPhase0Fseq & 4095 : -1;
+    const odd = mask & 2 ? diag.hdrPhase1Fseq & 4095 : -1;
+    const key = even + "/" + odd;
+    const single = mask === 1 ? even : mask === 2 ? odd : -1;
+    const h = this.recent;
+    h.push({ t: nowMs, blocks, key, single, even, odd, mask, moving: Boolean(diag.fseqDelta),
+      mixed: mask === 3 || st.estimatedBlendAlpha >= 0.16 || st.estimatedGhostBeta >= 0.08,
+      clipped: diag.stairMaxDn >= 252 && diag.stairMinDn >= 128 && st.unitsMacRejected > 0,
+      rejected: st.unitsMacRejected || 0 });
+    // Retain enough consecutive observations even when the decoder only
+    // manages one or two results every few seconds.
+    while (h.length > 512 || (h.length > 5 && nowMs - h[0].t > Math.max(5000, this.thresholdMs * 2.5))) h.shift();
+    const span = nowMs - h[0].t;
+    info.samples = h.length;
+    info.distinct = new Set(h.map(x => x.key)).size;
+    if (span > 0) info.blocksPerSec = Math.round((blocks - h[0].blocks) * 1000 / span);
+    const minimum = span >= 2 * this.thresholdMs ? Math.min(4, this.minLockedFrames) : this.minLockedFrames;
+    if (span < this.thresholdMs || h.length < minimum) return info;
+    if (single >= 0 && h.slice(0, -1).every(x => x.key === h[0].key) && key !== h[0].key) return info;
 
-    const pv = diag.hdrPhasesValid & 3;
-    let seq = (pv & 1) ? diag.hdrPhase0Fseq >>> 0 : (pv & 2) ? diag.hdrPhase1Fseq >>> 0 : -1;
-    const moving = (diag.fseqDelta | 0) !== 0;
-    // One blurred hub can report both refreshes and overwrite either label.
-    // The delta follows the dominant refresh across the entire grid.
-    if (pv === 3 && !moving && this.latchedFseq >= 0) seq = this.latchedFseq;
-    if (seq < 0 || moving || seq !== this.latchedFseq) {
-      this.latchedFseq = seq;
-      this.sinceMs = nowMs;
-      this.lockedFrames = 0;
+    // A short loss of lock, a stray header or an occasional mixed exposure
+    // need not erase the evidence. A new single phase clears the alert now.
+    if (single >= 0 && !diag.fseqDelta) {
+      const hits = h.filter(x => x.single === single);
+      // Accept occasional ambiguous labels during a pan only when all
+      // unambiguous hits agree, with no indication of optical motion.
+      const pan = hits.length * 3 >= 2 * h.length &&
+        h.every(x => !x.moving && (x.mask === 3 || x.single === single));
+      if (hits.length >= minimum && (pan || hits.length >= 0.8 * h.length) &&
+          nowMs - hits[0].t >= this.thresholdMs && info.distinct <= 3) {
+        return { ...info, isStuck: true, reason: "static", stuckFseq: single,
+          stuckDurationMs: nowMs - hits[0].t, hits: hits.length };
+      }
     }
-    this.lockedFrames += 1;
-    const elapsedMs = Math.max(0, nowMs - this.sinceMs);
-    return {
-      isStuck: seq >= 0 && elapsedMs >= this.thresholdMs && this.lockedFrames >= this.minLockedFrames,
-      progressStalled: nowMs - this.recentBlocks[0] >= 3000,
-      stuckFseq: seq,
-      stuckDurationMs: elapsedMs,
-      seenCornerMask: this.seenCornerMask,
-    };
+
+    const quiet = info.progressStalled || info.noGainMs >= this.thresholdMs;
+    const slow = info.blocksPerSec <= 32 && st.blocksNeeded - blocks > 256;
+    // Detect actual recurrences, excluding simple consecutive duplicates from
+    // a faster camera. A looping clip can inflate counters on older decoders.
+    const changes = h.reduce((n, x, i) => n + (i && x.key !== h[i - 1].key ? 1 : 0), 0);
+    if (info.distinct >= 2 && info.distinct <= 5 && changes >= 2 * info.distinct &&
+        h.slice(0, -1).some(x => x.key === key) && (quiet || slow || blocks >= st.blocksNeeded)) {
+      info.reason = "repeat";
+    } else if ((quiet || slow) && (mask === 3 || single >= 0) && info.distinct <= 2 &&
+               h.every(x => (even >= 0 && x.even === even) || (odd >= 0 && x.odd === odd))) {
+      info.reason = "repeat";
+    } else if (quiet || slow) {
+      const mixed = h.filter(x => x.mixed).length >= h.length / 3;
+      const rejects = h.reduce((n, x) => n + x.rejected, 0);
+      if (diag.glarePct >= 18) info.reason = "glare";
+      else if (h.slice(-3).filter(x => x.clipped).length >= 2) info.reason = "clipping";
+      else if (diag.stairMaxDn > 0 && diag.stairMaxDn - diag.stairMinDn < 65) info.reason = "contrast";
+      else if (st.measuredPxPerTile > 0 && st.measuredPxPerTile < 21) info.reason = "small";
+      else if (diag.reprojRmsPx > 2.6 && st.anchorsDetected <= 36) info.reason = "grid";
+      else if (mixed && rejects > 0) info.reason = "blend";
+      else if (!st.blocksNeeded && rejects > 0) info.reason = "build";
+      else if (!st.blocksNeeded) info.reason = "header";
+      else info.reason = quiet ? "stalled" : "slow";
+    }
+    return info;
   }
 }
 
+
 /**
- * Deduplicates unchanged HTMLVideoElement frames across 60/90/120 Hz display VSync ticks
- * and counts droppedBusyFrames ONLY when a real unconsumed camera frame is overwritten
- * by a newer camera frame while the Web Worker is still busy.
+ * Prefer video callbacks. If they stop, use decoded-frame counts, then
+ * playback time. Last-resort polls are not evidence of a new camera frame.
  */
 export class VideoFramePacer {
-  constructor({ fallbackIntervalMs = 45 } = {}) {
+  constructor({ fallbackIntervalMs = 45, staleMs = 3 * fallbackIntervalMs } = {}) {
     this.fallbackIntervalMs = fallbackIntervalMs;
+    this.staleMs = staleMs;
     this.reset();
   }
 
   reset() {
-    this.callbackPending = false;
-    this.lastCallbackMs = -Infinity;
+    this.rvfcSeq = this.polledRvfc = 0;
+    this.lastRvfcMs = this.lastPresentationMs = this.lastAdvanceMs = this.lastPollMs = null;
     this.lastQualityFrames = -1;
     this.lastCurrentTime = -1;
-    this.lastTickMs = -Infinity;
-    this.currentCameraSeq = 0;
-    this.lastDispatchedSeq = 0;
-    this.pendingBusySeq = 0;
+    this.currentCameraSeq = this.lastDispatchedSeq = this.pendingBusySeq = 0;
+    this.source = "waiting";
+  }
+
+  get weakClock() {
+    return this.source === "poll" || this.source === "clock" || this.source === "probe";
   }
 
   notifyRvfcFrame() {
-    this.callbackPending = true;
-    this.currentCameraSeq += 1;
+    this.rvfcSeq++;
   }
 
   poll(video, nowMs, workerBusy) {
-    if (this.callbackPending) {
-      this.callbackPending = false;
-      this.lastTickMs = this.lastCallbackMs = nowMs;
-    } else if (nowMs - this.lastCallbackMs >= 3 * this.fallbackIntervalMs) {
-      // Resume polling if callbacks disappear, even when the media clock
-      // and presentation counters freeze at nonzero values.
-      const count = video?.getVideoPlaybackQuality?.()?.totalVideoFrames || 0;
-      const time = video?.currentTime || 0;
-      const advanced = count > 0 ? count !== this.lastQualityFrames
-        : Math.abs(time - this.lastCurrentTime) > 1e-5;
+    let count = 0;
+    try {
+      count = video?.getVideoPlaybackQuality?.()?.totalVideoFrames || 0;
+    } catch { /* A media stream may not support playback quality. */ }
+    const time = video?.currentTime;
+    const hasTime = Number.isFinite(time);
+    const counted = count > 0 && count !== this.lastQualityFrames;
+    const timed = hasTime && Math.abs(time - this.lastCurrentTime) > 1e-5;
+    const callback = this.polledRvfc !== this.rvfcSeq;
+    let any = false;
+    if (callback) {
+      this.polledRvfc = this.rvfcSeq;
+      this.lastRvfcMs = nowMs;
+      this.source = "video";
+      any = true;
+    } else if (this.lastRvfcMs === null || nowMs - this.lastRvfcMs >= this.staleMs) {
+      if (counted) {
+        this.source = "frames";
+        any = true;
+      } else if (!count && timed) {
+        this.source = "time";
+        any = true;
+      } else if (count && timed && this.lastAdvanceMs !== null &&
+                 nowMs - this.lastAdvanceMs >= this.staleMs &&
+                 nowMs - this.lastPollMs >= this.fallbackIntervalMs) {
+        // Some engines expose a nonzero quality counter that later freezes.
+        this.source = "clock";
+        any = true;
+      } else if (!count && (!hasTime || !time) &&
+                 (this.lastPollMs === null || nowMs - this.lastPollMs >= this.fallbackIntervalMs)) {
+        this.source = "poll";
+        any = true;
+      } else if (!workerBusy && this.lastPollMs !== null && nowMs - this.lastPollMs >= this.fallbackIntervalMs) {
+        // The canvas may still receive fresh pixels without media telemetry.
+        // Respect the fallback interval. Never count these probes as camera advances.
+        this.source = "probe";
+        any = true;
+      }
+    }
+    if (any) {
+      if (callback || counted) this.lastPresentationMs = nowMs;
+      if (!this.weakClock) this.lastAdvanceMs = nowMs;
+      this.lastPollMs = nowMs;
       this.lastQualityFrames = count;
-      this.lastCurrentTime = time;
-      if (advanced || (!workerBusy && nowMs - this.lastTickMs >= this.fallbackIntervalMs)) {
-        this.lastTickMs = nowMs;
-        this.currentCameraSeq += 1;
-      }
+      this.lastCurrentTime = hasTime ? time : -1;
+      this.currentCameraSeq++;
     }
 
-    if (this.currentCameraSeq === 0 || this.currentCameraSeq === this.lastDispatchedSeq) {
-      return { shouldGrab: false, droppedDelta: 0, cameraSeq: this.currentCameraSeq };
+    const cameraSeq = this.currentCameraSeq;
+    if (!cameraSeq || cameraSeq === this.lastDispatchedSeq) {
+      return { shouldGrab: false, droppedDelta: 0, cameraSeq };
     }
-
     if (workerBusy) {
-      let droppedDelta = 0;
-      if (this.pendingBusySeq !== 0 && this.pendingBusySeq !== this.currentCameraSeq) {
-        droppedDelta = 1;
-      }
-      this.pendingBusySeq = this.currentCameraSeq;
-      return { shouldGrab: false, droppedDelta, cameraSeq: this.currentCameraSeq };
+      // Count only observed replacements while busy. A synthetic poll
+      // cannot replace a camera observation or become a pending one.
+      const replaced = !this.weakClock && this.pendingBusySeq && this.pendingBusySeq !== cameraSeq;
+      if (!this.weakClock) this.pendingBusySeq = cameraSeq;
+      return { shouldGrab: false, droppedDelta: replaced ? 1 : 0, cameraSeq };
     }
-
-    this.lastDispatchedSeq = this.currentCameraSeq;
+    this.lastDispatchedSeq = cameraSeq;
     this.pendingBusySeq = 0;
-    return { shouldGrab: true, droppedDelta: 0, cameraSeq: this.currentCameraSeq };
+    return { shouldGrab: true, droppedDelta: 0, cameraSeq };
   }
 }
+
 
 /**
  * Computes actionable live viewfinder guidance, directional arrows, and progress/auto-save cues.
@@ -314,12 +399,14 @@ export function computeReceiverGuidance(st, diag, stuckInfo = null, zeroLockStre
   const pctNum = st?.transferComplete
     ? 100
     : (blocksNeed > 0 ? Math.min(99.9, (100 * blocksDone) / blocksNeed) : 0);
-  const progressLabel = blocksNeed > 0
+  const progressLabel = blocksNeed && blocksDone >= blocksNeed && !st?.transferComplete
+    ? "Target reached · keep scanning"
+    : blocksNeed > 0
     ? `${pctNum.toFixed(1)}% · ${blocksDone} / ${blocksNeed} blocks`
     : (blocksDone > 0 ? `${blocksDone} blocks collected` : "0% · Waiting for fountain lock…");
   const autoSaveHint = st?.transferComplete
-    ? "SHA-256 verified — preview & Download Verified File ready below!"
-    : "Verified preview & download link appear at 100%";
+    ? "SHA-256 verified. Use Download Verified File."
+    : "Keep scanning until verified. A download link will appear.";
 
   const arrows = { left: false, right: false, up: false, down: false };
   const visPct = diag && diag.tilesTotal > 0
@@ -329,7 +416,7 @@ export function computeReceiverGuidance(st, diag, stuckInfo = null, zeroLockStre
   if (viewportProj && viewportProj.centerUv && visPct < 78) {
     const cu = viewportProj.centerUv.u;
     const cv = viewportProj.centerUv.v;
-    // Directional nudge toward center (0.5, 0.5) when zoomed in / off-center so more of the 16:9 screen enters view
+    // Directional nudge toward center (0.5, 0.5) when zoomed in / off-center so more of the pattern enters view
     if (cu > 0.62) arrows.left = true;
     else if (cu < 0.38) arrows.right = true;
     if (cv > 0.62) arrows.up = true;
@@ -355,24 +442,38 @@ export function computeReceiverGuidance(st, diag, stuckInfo = null, zeroLockStre
     };
   }
 
-  if (stuckInfo?.isStuck) {
-    return {
-      level: "alert",
-      pillText: `⚠ Sender looks paused on frame #${stuckInfo.stuckFseq} — click "Start Optical Fountain" on sender!`,
-      subText: `A static frame repeats the same blocks. Check that Frames Emitted is increasing.`,
-      arrows,
-      progressLabel,
-      autoSaveHint,
-      visPct,
+  if (stuckInfo?.reason || stuckInfo?.isStuck) {
+    const { reason, hits, stuckFseq, blocksPerSec, noGainMs } = stuckInfo;
+    const pace = noGainMs >= 2000
+      ? "No new blocks for " + Math.floor(noGainMs / 1000) + " s"
+      : "Slow progress · " + (blocksPerSec || 0) + (blocksPerSec === 1 ? " block/s" : " blocks/s");
+    const slower = "Hold steady. Try Universal at 10 fps (20 on older pages). Reset after a profile change.";
+    const retry = "Compare Pattern IDs. Tap Reset Fountain after a sender reload, file, profile or beacon change.";
+    const hints = {
+      static: ["Sender may be paused on frame #" + stuckFseq + " · Start Optical Fountain",
+        "Seen " + hits + " times. Press Start Optical Fountain on the live sender. Check its counter moves."],
+      plateau: ["Blocks stalled", "Hold steady. Try 30 FPS or lower for blur. Tap Reset Fountain if the sender reloaded."],
+      repeat: ["Only repeated frames visible", stuckInfo.progressStalled
+        ? "Check the sender counter. Try 30 FPS or lower for blur. After a reload or beacon change, tap Reset Fountain."
+        : "Check the sender counter. Start the live fountain or resume a longer video."],
+      blend: ["Possible motion or transition blur", slower],
+      small: ["Pattern too small to read reliably", "Rotate the phone to landscape or move closer. Keep several targets in view."],
+      grid: ["Grid alignment looks poor", "Face the screen squarely and refocus. Move slightly, then hold steady."],
+      clipping: ["Possible overexposure", "Lower screen brightness or camera exposure. Hold still and refocus."],
+      contrast: ["Low contrast", "Adjust screen brightness and refocus. Keep white areas from washing out."],
+      glare: ["Glare is hiding part of the pattern", "Tilt the phone slightly to remove reflections."],
+      build: ["Grid found, blocks unreadable", "Compare Pattern IDs and reload both pages. Check focus and try a slower sender."],
+      header: ["Waiting for a transfer header", "Keep more of the pattern in view and make sure the sender is running."],
+      stalled: ["Check the live sender", retry],
+      slow: ["Keep the pattern sharp", slower],
     };
-  }
-
-  if (stuckInfo?.progressStalled) {
+    const [title, action] = hints[reason] || hints.static;
     return {
       level: "alert",
-      pillText: "⚠ Blocks stalled — center the screen, steady the camera and refocus",
-      subText: "Try 30 FPS and brighter light to reduce blur. Changed file or profile? Tap Reset Fountain.",
-      arrows, progressLabel, autoSaveHint, visPct,
+      pillText: reason === "static" || stuckInfo.isStuck ? title : title + " · " + pace,
+      subText: action,
+      arrows: { left: false, right: false, up: false, down: false },
+      progressLabel, autoSaveHint, visPct,
     };
   }
 
@@ -405,11 +506,11 @@ export function computeReceiverGuidance(st, diag, stuckInfo = null, zeroLockStre
   }
 
   const pxPerTile = Number(st?.measuredPxPerTile || 0);
-  if (visPct < 28.0 || pxPerTile > 72.0) {
+  if ((visPct < 28.0 && pxPerTile >= 21.0) || pxPerTile > 72.0) {
     return {
       level: "warn",
       pillText: `Move back / zoom out — only ${visPct.toFixed(0)}% visible (${pxPerTile.toFixed(0)} px/tile)${aimSuffix}`,
-      subText: "Pull back until most of the 16:9 pattern fits in the mini-map for ~4–6× faster transfer",
+      subText: "Keep the targets sharp. Use landscape to fit more of the pattern.",
       arrows,
       progressLabel,
       autoSaveHint,
@@ -417,7 +518,7 @@ export function computeReceiverGuidance(st, diag, stuckInfo = null, zeroLockStre
     };
   }
 
-  if (pxPerTile > 0 && pxPerTile < 15.0) {
+  if (pxPerTile > 0 && pxPerTile < 21.0) {
     return {
       level: "warn",
       pillText: `Move closer — pattern too small (${pxPerTile.toFixed(1)} px/tile)`,
@@ -453,6 +554,11 @@ export function computeReceiverGuidance(st, diag, stuckInfo = null, zeroLockStre
     };
   }
 
+  if (!blocksDone || !blocksNeed) {
+    return { level: "info", pillText: "Grid found · waiting for readable blocks",
+      subText: "Check the sender counter is moving. Hold steady.", arrows, progressLabel, autoSaveHint, visPct };
+  }
+
   return {
     level: "ok",
     pillText: `Good framing (${visPct.toFixed(0)}% visible · ${pxPerTile.toFixed(0)} px/tile) — hold steady!`,
@@ -462,4 +568,122 @@ export function computeReceiverGuidance(st, diag, stuckInfo = null, zeroLockStre
     autoSaveHint,
     visPct,
   };
+}
+
+export function isMobileCameraUa(ua = "", uaDataMobile = false) {
+  return Boolean(uaDataMobile) || /\b(?:Android|iPhone|iPad|iPod|Mobile)\b/i.test(String(ua || ""));
+}
+
+export function buildCameraVideoConstraints({ ua = "", uaDataMobile = false, deviceId = null } = {}) {
+  const mobile = isMobileCameraUa(ua, uaDataMobile);
+  const video = {
+    width: { ideal: 1920 },
+    height: { ideal: 1080 },
+    frameRate: mobile ? { ideal: 30, max: 60 } : { ideal: 60 },
+  };
+  if (deviceId) {
+    video.deviceId = { exact: String(deviceId) };
+  } else {
+    video.facingMode = { ideal: "environment" };
+  }
+  return video;
+}
+
+export async function applySafeContinuousFocus(track) {
+  try {
+    const caps = track?.getCapabilities?.();
+    if (Array.isArray(caps?.focusMode) && caps.focusMode.includes("continuous")) {
+      await track.applyConstraints?.({ advanced: [{ focusMode: "continuous" }] });
+      return true;
+    }
+  } catch {
+    // Ignore unsupported constraint rejections on mobile or desktop drivers.
+  }
+  return false;
+}
+
+export function selectSwitchableCameras(devices) {
+  if (!Array.isArray(devices)) return { videoInputCount: 0, candidates: [] };
+  const vids = devices.filter(
+    d => d && d.kind === "videoinput" && typeof d.deviceId === "string" && d.deviceId.length > 0
+  );
+  const rear = vids.filter(d => !/\b(?:front|user|facetime|selfie)\b/i.test(String(d.label || "")));
+  return {
+    videoInputCount: vids.length,
+    candidates: rear.length >= 2 ? rear : vids,
+  };
+}
+
+const SAFE_TRACK_SETTING_KEYS = [
+  "width", "height", "aspectRatio", "frameRate", "facingMode", "resizeMode",
+  "focusMode", "focusDistance", "exposureMode", "exposureCompensation",
+  "exposureTime", "whiteBalanceMode", "colorTemperature", "iso", "zoom", "torch",
+];
+
+function sanitizeCapabilityValue(val) {
+  if (val == null) return null;
+  if (typeof val === "number") return Number.isFinite(val) ? Number(val.toFixed(4)) : null;
+  if (typeof val === "boolean") return val;
+  if (typeof val === "string") return val.slice(0, 48);
+  if (Array.isArray(val)) return val.slice(0, 8).map(x => String(x).slice(0, 32));
+  if (typeof val === "object") {
+    const out = {};
+    for (const k of ["min", "max", "step"]) {
+      if (typeof val[k] === "number" && Number.isFinite(val[k])) {
+        out[k] = Number(val[k].toFixed(4));
+      }
+    }
+    return Object.keys(out).length ? out : null;
+  }
+  return null;
+}
+
+export function summarizeCameraTrack(track, videoInputCount = 0, deviceSlot = -1) {
+  const rawLabel = typeof track?.label === "string" ? track.label.trim() : "";
+  const label = rawLabel ? rawLabel.slice(0, 96) : null;
+  const settings = {};
+  try {
+    const rawSettings = track?.getSettings?.() || {};
+    for (const k of SAFE_TRACK_SETTING_KEYS) {
+      const v = rawSettings[k];
+      if (typeof v === "number" && Number.isFinite(v)) settings[k] = Number(v.toFixed(4));
+      else if (typeof v === "boolean") settings[k] = v;
+      else if (typeof v === "string" && v.length <= 48) settings[k] = v;
+    }
+    if (deviceSlot >= 0) settings.deviceSlot = deviceSlot;
+  } catch {
+    // Ignore unreadable track settings.
+  }
+  const capabilities = { videoInputCount: videoInputCount >>> 0 };
+  try {
+    const rawCaps = track?.getCapabilities?.();
+    if (rawCaps && typeof rawCaps === "object") {
+      for (const k of ["focusMode", "exposureMode", "frameRate", "width", "height"]) {
+        const sv = sanitizeCapabilityValue(rawCaps[k]);
+        if (sv !== null) capabilities[k] = sv;
+      }
+    }
+  } catch {
+    // Ignore unreadable track capabilities.
+  }
+  return {
+    label,
+    muted: Boolean(track?.muted),
+    state: typeof track?.readyState === "string" ? track.readyState : null,
+    videoInputCount: videoInputCount >>> 0,
+    settings,
+    capabilities,
+  };
+}
+
+export function checkRoiSubRectDegradation(roiActive, preAnchors, anchorsDetected, streak) {
+  if (!roiActive || !(preAnchors > 0)) {
+    return { streak: 0, disableForSession: false };
+  }
+  const floor = Math.min(40, Math.floor(0.70 * preAnchors));
+  if ((anchorsDetected >>> 0) < floor) {
+    const nextStreak = (streak >>> 0) + 1;
+    return { streak: nextStreak, disableForSession: nextStreak >= 2 };
+  }
+  return { streak: 0, disableForSession: false };
 }

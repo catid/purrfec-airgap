@@ -1240,11 +1240,245 @@ static void test_r6_100k_hostile_frames_and_1m_siphash_gate() {
   std::printf("  [PASS] 104,000 Hostile/Singular-Homography Frames & 1,000,000 SipHash-2-4 Trials (0 Crashes, 0 UB, 0 FPs)\n");
 }
 
+// Four high-index frames carry more IDs than the old FIFO but fewer than K.
+// Progress must count each once, and a foreign descriptor must not poison a
+// partially received transfer. Both paths must still finish with the right bytes.
+static void test_replay_and_transfer_changes() {
+  constexpr uint32_t w = AIRGAP_DEFAULT_WIDTH;
+  constexpr uint32_t h = AIRGAP_DEFAULT_HEIGHT;
+  constexpr uint32_t pitch = w + 16u;
+  auto cfg = airgap::default_config();
+  cfg.max_camera_width = pitch;
+  cfg.max_camera_height = h + 16u;
+  cfg.max_transfer_bytes = 59437u;
+  cfg.session_seed = 0u;
+  std::vector<uint8_t> payload(59437u);
+  uint64_t rng = 17u;
+  for (auto &b : payload) b = static_cast<uint8_t>(next_rng(rng));
+  std::vector<uint8_t> other = payload;
+  other[51] ^= 1u;
+  AlignedBuf send_buf(airgap::sender_workspace_bytes(cfg, payload.size()).value);
+  AlignedBuf other_buf(send_buf.len);
+  AlignedBuf rx_buf(airgap::receiver_workspace_bytes(cfg).value);
+  airgap::SenderView tx;
+  airgap::ReceiverView rx;
+  CHECK(tx.init(cfg, payload, "first.bin", send_buf.span()) == AIRGAP_OK);
+  CHECK(rx.init(cfg, rx_buf.span()) == AIRGAP_OK);
+  std::vector<uint8_t> raw(w * h), image(pitch * (h + 16u), 24u), recovered(payload.size());
+  airgap_frame_stats_t st{};
+  auto feed = [&](airgap::SenderView &sender, uint32_t q) {
+    CHECK(sender.render_frame(q, AIRGAP_PIXFMT_GRAY8, raw, w) == AIRGAP_OK);
+    for (size_t y = 0u; y < h; ++y) {
+      std::memcpy(image.data() + (y + 8u) * pitch + 8u, raw.data() + y * w, w);
+    }
+    const auto status = rx.ingest_frame(AIRGAP_PIXFMT_GRAY8, image.data(), pitch, h + 16u, pitch, &st);
+    CHECK(status == AIRGAP_NEED_MORE || status == AIRGAP_COMPLETE);
+    return status;
+  };
+  auto finish = [&](airgap::SenderView &sender, uint32_t base, const std::vector<uint8_t> &expected) {
+    for (uint32_t i = 0u; i < 14u && st.transfer_complete == 0u; ++i) feed(sender, base + i);
+    CHECK(st.transfer_complete == 1u);
+    size_t n = 0u;
+    CHECK(rx.copy_payload(recovered, n) == AIRGAP_OK);
+    CHECK(n == expected.size() && std::equal(expected.begin(), expected.end(), recovered.begin()));
+  };
+
+  for (unsigned trial = 0u; trial < 2u; ++trial) {
+    CHECK(rx.reset() == AIRGAP_OK);
+    uint32_t after_four = 0u;
+    for (unsigned i = 0u; i < 16u; ++i) {
+      CHECK(feed(tx, 150u + i % 4u) == AIRGAP_NEED_MORE);
+      if (i == 3u) after_four = st.unique_blocks_collected;
+      if (i >= 4u) CHECK(st.unique_blocks_collected == after_four);
+    }
+    CHECK(after_four > 4096u && after_four < st.blocks_needed);
+    finish(tx, 154u, payload);
+  }
+
+  for (unsigned trial = 0u; trial < 4u; ++trial) {
+    auto other_cfg = cfg;
+    if (trial == 1u) other_cfg.display_profile = AIRGAP_DISPLAY_FAST_IPS_OLED;
+    if (trial == 2u) other_cfg.session_epoch = 42u;
+    const auto &contents = trial == 0u ? other : payload;
+    const size_t len = contents.size() - (trial == 3u ? 1u : 0u);
+    const std::vector<uint8_t> next(contents.begin(), contents.begin() + static_cast<ptrdiff_t>(len));
+    airgap::SenderView alt;
+    CHECK(alt.init(other_cfg, next, "next.bin", other_buf.span()) == AIRGAP_OK);
+    CHECK(rx.reset() == AIRGAP_OK);
+    CHECK(feed(tx, 0u) == AIRGAP_NEED_MORE);
+    const uint32_t initial = st.unique_blocks_collected;
+    CHECK(initial > 1500u && st.blocks_needed == 7438u);
+    for (uint32_t q = 0u; q < 8u; ++q) {
+      CHECK(feed(alt, q) == AIRGAP_NEED_MORE);
+      CHECK(st.unique_blocks_collected == initial);
+    }
+    finish(tx, 1u, payload);
+    CHECK(rx.reset() == AIRGAP_OK);
+    st = {};
+    finish(alt, 0u, next);
+  }
+
+  CHECK(rx.reset() == AIRGAP_OK);
+  st = {};
+  for (uint32_t i = 0u; i < 16u && !st.transfer_complete; ++i) feed(tx, i * 4096u);
+  CHECK(st.transfer_complete == 1u);
+  finish(tx, 42u, payload);
+  // An exposure spanning two files cannot establish a transfer by itself.
+  for (size_t i = 0u; i < payload.size(); ++i) other[i] = payload[i] ^ 255u;
+  airgap::SenderView alt;
+  CHECK(alt.init(cfg, other, "next.bin", other_buf.span()) == AIRGAP_OK);
+  CHECK(rx.reset() == AIRGAP_OK);
+  CHECK(tx.render_frame(0u, AIRGAP_PIXFMT_GRAY8, raw, w) == AIRGAP_OK);
+  std::vector<uint8_t> lower(w * h);
+  CHECK(alt.render_frame(1u, AIRGAP_PIXFMT_GRAY8, lower, w) == AIRGAP_OK);
+  std::copy(lower.begin() + 612u * w, lower.end(), raw.begin() + 612u * w);
+  CHECK(rx.ingest_frame(AIRGAP_PIXFMT_GRAY8, raw.data(), w, h, w, &st) == AIRGAP_NEED_MORE);
+  CHECK(st.blocks_needed == 0u && st.unique_blocks_collected == 0u);
+  finish(alt, 2u, other);
+
+  // A previous phase can still be cached after a different refresh.
+  CHECK(rx.reset() == AIRGAP_OK);
+  for (uint32_t q = 0u; q < 2u; ++q) {
+    CHECK(tx.render_frame(q, AIRGAP_PIXFMT_GRAY8, raw, w) == AIRGAP_OK);
+    CHECK(rx.ingest_frame(AIRGAP_PIXFMT_GRAY8, raw.data(), w, h, w, &st) == AIRGAP_NEED_MORE);
+  }
+  const uint32_t previous = st.unique_blocks_collected;
+  for (uint32_t i = 0u; i < 8u; ++i) {
+    CHECK(feed(alt, i % 2u) == AIRGAP_NEED_MORE);
+    CHECK(st.unique_blocks_collected == previous);
+  }
+  finish(tx, 2u, payload);
+  CHECK(rx_buf.ptr[rx_buf.len] == 0xA5u);
+  std::printf("  [PASS] Exact replay counts, session quarantine and cyclic header recovery\n");
+}
+
+static void test_peak_cutoff_and_lowres_collar_staging() {
+  // 1. Streaming bucket partial-sort cutoff invariant (per_bkt_keep - 1 pivot):
+  //    Even when the retained prefix [0, K) is unordered after std::nth_element,
+  //    bkt_floor must equal the true K-th strongest score (not an arbitrary larger
+  //    element at index K-1 when partitioning at index K), matching a full-sort oracle.
+  {
+    struct Peak {
+      uint16_t bx, by, r3, pad;
+      float d_in;
+    };
+    auto peak_gt = [](const Peak &a, const Peak &b) noexcept {
+      if (a.d_in != b.d_in) return a.d_in > b.d_in;
+      if (a.by != b.by) return a.by < b.by;
+      if (a.bx != b.bx) return a.bx < b.bx;
+      return a.r3 < b.r3;
+    };
+    constexpr size_t kCap = 512u;
+    for (size_t keep : {32u, 48u, 128u}) {
+      uint64_t rng = 0xC0FFEE1234ULL + keep;
+      std::vector<Peak> stream(2400u);
+      for (size_t i = 0u; i < stream.size(); ++i) {
+        // Adversarial ramp + pseudo-random bursts so true top-K peaks arrive after multiple flushes.
+        const float base = static_cast<float>((i * 37u) % 997u) + 0.25f * static_cast<float>(i / 200u);
+        const float bonus = ((next_rng(rng) & 15u) == 0u) ? 950.0f + static_cast<float>(next_rng(rng) % 200u) : 0.0f;
+        stream[i] = Peak{
+            static_cast<uint16_t>(i & 1023u),
+            static_cast<uint16_t>((i * 7u) & 1023u),
+            static_cast<uint16_t>(4u + (i % 9u)),
+            0u,
+            base + bonus};
+      }
+      Peak bkt[kCap] = {};
+      size_t n = 0u;
+      float floor_v = 1.0f;
+      for (const Peak &p : stream) {
+        if (p.d_in < floor_v) continue;
+        bkt[n++] = p;
+        if (n == kCap) {
+          Peak *const cutoff = bkt + (keep - 1u);
+          std::nth_element(bkt, cutoff, bkt + kCap, peak_gt);
+          floor_v = cutoff->d_in;
+          n = keep;
+        }
+      }
+      std::sort(bkt, bkt + n, peak_gt);
+      const size_t got_k = std::min(n, keep);
+      std::vector<Peak> oracle = stream;
+      std::sort(oracle.begin(), oracle.end(), peak_gt);
+      CHECK(got_k == keep);
+      for (size_t i = 0u; i < keep; ++i) {
+        CHECK(bkt[i].d_in == oracle[i].d_in);
+        CHECK(bkt[i].bx == oracle[i].bx && bkt[i].by == oracle[i].by && bkt[i].r3 == oracle[i].r3);
+      }
+    }
+  }
+
+  // 2. Low-resolution (<= 600 x 360) partial-crop collar re-projection staging:
+  //    When a <= 600x360 frame locks with 20 <= num_idx < 64 sharp bullseyes and
+  //    triggers the outer-collar upgrade probe, a probe that fails to exceed num_idx
+  //    must NOT clobber the incumbent hub list or mask; the transfer must recover 100%.
+  {
+    constexpr uint32_t tx_w = AIRGAP_DEFAULT_WIDTH;
+    constexpr uint32_t tx_h = AIRGAP_DEFAULT_HEIGHT;
+    constexpr uint32_t cam_w = 576u; // <= 600u triggers low-res collar upgrade probe
+    constexpr uint32_t cam_h = 336u; // <= 360u triggers low-res collar upgrade probe
+    auto cfg = airgap::default_config();
+    cfg.max_camera_width = cam_w;
+    cfg.max_camera_height = cam_h;
+    cfg.max_transfer_bytes = 4096u;
+
+    std::vector<uint8_t> payload(1536u);
+    uint64_t rng = 0x5150C011A4ULL;
+    for (auto &b : payload) b = static_cast<uint8_t>(next_rng(rng));
+
+    AlignedBuf send_buf(airgap::sender_workspace_bytes(cfg, payload.size()).value);
+    AlignedBuf rx_buf(airgap::receiver_workspace_bytes(cfg).value);
+    airgap::SenderView tx;
+    airgap::ReceiverView rx;
+    CHECK(tx.init(cfg, payload, "lowres.bin", send_buf.span()) == AIRGAP_OK);
+    CHECK(rx.init(cfg, rx_buf.span()) == AIRGAP_OK);
+
+    std::vector<uint8_t> full_frame(tx_w * tx_h);
+    std::vector<uint8_t> low_crop(cam_w * cam_h);
+    airgap_frame_stats_t st{};
+    uint32_t probed_partial_locks = 0u;
+
+    // Area-average downsample a 1152 x 672 sub-window (2:1 -> 576 x 336) so ~42..49 sharp
+    // bullseyes (< 64) are visible and outer margins are cropped out (forcing n_up <= num_idx).
+    for (uint32_t q = 0u; q < 24u && st.transfer_complete == 0u; ++q) {
+      CHECK(tx.render_frame(q, AIRGAP_PIXFMT_GRAY8, full_frame, tx_w) == AIRGAP_OK);
+      const uint32_t x0 = (q & 1u) ? 256u : 128u;
+      const uint32_t y0 = (q & 2u) ? 144u : 96u;
+      for (uint32_t y = 0u; y < cam_h; ++y) {
+        const uint8_t *r0 = full_frame.data() + (y0 + 2u * y) * tx_w + x0;
+        const uint8_t *r1 = r0 + tx_w;
+        for (uint32_t x = 0u; x < cam_w; ++x) {
+          const uint32_t sum = uint32_t(r0[2u * x]) + uint32_t(r0[2u * x + 1u]) +
+                               uint32_t(r1[2u * x]) + uint32_t(r1[2u * x + 1u]);
+          low_crop[y * cam_w + x] = static_cast<uint8_t>((sum + 2u) >> 2u);
+        }
+      }
+      const airgap_status_t ing = rx.ingest_frame(
+          AIRGAP_PIXFMT_GRAY8, low_crop.data(), cam_w, cam_h, cam_w, &st);
+      CHECK(ing == AIRGAP_NEED_MORE || ing == AIRGAP_COMPLETE);
+      if (st.anchors_detected >= 20u && st.anchors_detected < 64u) {
+        ++probed_partial_locks;
+      }
+    }
+    CHECK(probed_partial_locks >= 1u);
+    CHECK(st.transfer_complete == 1u);
+    std::vector<uint8_t> recovered(payload.size());
+    size_t out_len = 0u;
+    CHECK(rx.copy_payload(recovered, out_len) == AIRGAP_OK);
+    CHECK(out_len == payload.size() && recovered == payload);
+    CHECK(rx_buf.ptr[rx_buf.len] == 0xA5u);
+  }
+  std::printf("  [PASS] Peak bucket nth_element cutoff & <=600x360 collar staging recovery\n");
+}
+
+
 } // namespace
 
 int main() {
   std::printf("=== purrfec-airgap (AIRGAP_1.0) Unit, Hostile ABI, Cross-ISA & 100k Fuzz Suite ===\n");
   test_abi_and_hostile_contracts();
+  test_replay_and_transfer_changes();
+  test_peak_cutoff_and_lowres_collar_staging();
   test_r6_filename_sanitization();
   test_cross_isa_and_display_profiles();
   test_return_beacon_coldjoin_and_rollover();

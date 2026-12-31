@@ -10,6 +10,21 @@
 namespace airgap::internal {
 namespace {
 
+// Before verification there is no output to copy. Reuse its storage for an
+// exact set of high packet IDs. Wirehair admits at most K + extra repairs.
+// A short FIFO loses duplicates in a loop of just a few large frames.
+static constexpr uint32_t kReceiverExtraRepairs = 64u;
+static constexpr uint32_t high_pid_slots(uint32_t blocks) noexcept {
+  return 2u * (blocks + kReceiverExtraRepairs);
+}
+
+static uint32_t max_receiver_blocks(uint64_t cap) noexcept {
+  // continuous_fountain_block_bytes keeps K <= 32776 through the 32 MiB cap.
+  static_assert(AIRGAP_MAX_TRANSFER_BYTES + AIRGAP_MANIFEST_WIRE_BYTES <= 32776u * 1024u);
+  return static_cast<uint32_t>(std::min<uint64_t>(
+      32776u, (cap + AIRGAP_MANIFEST_WIRE_BYTES + 7u) / 8u));
+}
+
 static bool query_max_receiver_wh_arena(
     uint64_t max_transfer_bytes, size_t *out_wh_bytes) noexcept {
   static constexpr uint32_t kWhRegimePeaks[] = {
@@ -20,7 +35,7 @@ static bool query_max_receiver_wh_arena(
   size_t max_arena = 0u;
   WirehairV3DecoderOptions dopt{};
   dopt.isa_override = WirehairV3Isa_Auto;
-  dopt.max_extra_repairs = 64u;
+  dopt.max_extra_repairs = kReceiverExtraRepairs;
 
   auto eval_fb = [&](uint64_t fb, uint32_t bsz) noexcept -> bool {
     WirehairV3Descriptor desc{};
@@ -105,7 +120,8 @@ static bool compute_receiver_layout(const airgap_config_t *cfg, ReceiverLayout *
   cur += L->wh_bytes;
 
   L->off_payload = cur;
-  L->payload_bytes = align_up_64(static_cast<size_t>(cfg->max_transfer_bytes));
+  const size_t id_bytes = sizeof(uint32_t) * high_pid_slots(max_receiver_blocks(cfg->max_transfer_bytes));
+  L->payload_bytes = align_up_64(std::max(id_bytes, static_cast<size_t>(cfg->max_transfer_bytes)));
   cur += L->payload_bytes;
 
   L->off_transient = cur;
@@ -122,6 +138,25 @@ static bool compute_receiver_layout(const airgap_config_t *cfg, ReceiverLayout *
 }
 
 } // namespace
+
+void clear_receiver_fountain(airgap_receiver_t *receiver) noexcept {
+  receiver->fountain_initialized = false;
+  receiver->transfer_complete = false;
+  receiver->corrupt_payload = false;
+  receiver->has_latched_epoch = false;
+  receiver->has_latched_display_profile = false;
+  receiver->latched_epoch = 0u;
+  receiver->latched_display_profile = 0u;
+  receiver->session_seed = 0u;
+  receiver->raw_fountain_bytes = 0u;
+  receiver->padded_fountain_bytes = 0u;
+  receiver->block_bytes = 0u;
+  receiver->total_blocks = 0u;
+  receiver->final_block_bytes = 0u;
+  receiver->unique_blocks = 0u;
+  receiver->wh_dec = nullptr;
+  std::memset(&receiver->manifest, 0, sizeof(receiver->manifest));
+}
 
 bool ensure_receiver_fountain(
     airgap_receiver_t *r,
@@ -155,12 +190,12 @@ bool ensure_receiver_fountain(
   }
   WirehairV3DecoderOptions dopt{};
   dopt.isa_override = WirehairV3Isa_Auto;
-  dopt.max_extra_repairs = 64u;
+  dopt.max_extra_repairs = kReceiverExtraRepairs;
   WirehairV3Requirements req{};
   if (wirehair_v3_decoder_requirements(&desc, &dopt, &req) != WirehairV3_Success) {
     return false;
   }
-  if (req.arena_bytes > r->wh_arena_bytes) {
+  if (req.arena_bytes > r->wh_arena_bytes || req.block_count > max_receiver_blocks(r->cfg.max_transfer_bytes)) {
     return false;
   }
   WirehairV3Decoder *dec = nullptr;
@@ -179,8 +214,7 @@ bool ensure_receiver_fountain(
   r->wh_desc = desc;
   r->wh_dec = dec;
   std::memset(r->seen_packets_bits, 0, sizeof(r->seen_packets_bits));
-  r->recent_hi_cursor = 0u;
-  std::memset(r->recent_hi_pids, 0xFF, sizeof(r->recent_hi_pids));
+  std::memset(r->completed_payload, 0xFF, sizeof(uint32_t) * high_pid_slots(r->total_blocks));
   return true;
 }
 
@@ -203,23 +237,34 @@ bool push_verified_fountain_packets(
       } else {
         r->seen_packets_bits[packet_id >> 6u] |= bit;
       }
-    } else if (packet_id != 0xFFFFFFFFu) {
-      for (uint32_t k = 0u; k < 4096u; ++k) {
-        if (r->recent_hi_pids[k] == packet_id) {
+    } else {
+      // Multiplicative hashing and linear probing. The reserved sentinel is
+      // outside the valid packet range. Do not evict IDs before completion.
+      const uint32_t count = high_pid_slots(r->total_blocks);
+      const uint32_t hash = packet_id * 2654435761u;
+      uint32_t i = static_cast<uint32_t>((static_cast<uint64_t>(hash) * count) >> 32u);
+      for (uint32_t probes = 0u; ; ++probes) {
+        if (probes == count) {
+          r->corrupt_payload = true;
+          return false;
+        }
+        uint8_t *slot = r->completed_payload + sizeof(uint32_t) * i;
+        uint32_t key = 0u;
+        std::memcpy(&key, slot, sizeof(key));
+        if (key == packet_id) {
           is_new_pkt = false;
           break;
         }
-      }
-      if (is_new_pkt) {
-        r->recent_hi_pids[r->recent_hi_cursor & 4095u] = packet_id;
-        r->recent_hi_cursor++;
+        if (key == 0xFFFFFFFFu) {
+          std::memcpy(slot, &packet_id, sizeof(packet_id));
+          break;
+        }
+        if (++i == count) i = 0u;
       }
     }
     if (!is_new_pkt) {
       continue;
     }
-    r->unique_blocks++;
-
     const uint32_t pkt_len = (packet_id + 1u == r->total_blocks)
         ? r->final_block_bytes
         : r->block_bytes;
@@ -233,6 +278,7 @@ bool push_verified_fountain_packets(
       return false;
     }
 
+    ++r->unique_blocks;
     if (wr == WirehairV3_Success) {
       const void *msg_view = nullptr;
       uint64_t msg_bytes = 0u;
@@ -371,23 +417,8 @@ airgap_status_t airgap_receiver_reset(airgap_receiver_t *receiver) {
   if (receiver == nullptr || receiver->magic != airgap::internal::kReceiverMagic) {
     return AIRGAP_ERR_INVALID_ARG;
   }
-  receiver->fountain_initialized = false;
+  airgap::internal::clear_receiver_fountain(receiver);
   receiver->continuous_initialized = false;
-  receiver->transfer_complete = false;
-  receiver->corrupt_payload = false;
-  receiver->has_latched_epoch = false;
-  receiver->has_latched_display_profile = false;
-  receiver->latched_epoch = 0u;
-  receiver->latched_display_profile = 0u;
-  receiver->session_seed = 0u;
-  receiver->raw_fountain_bytes = 0u;
-  receiver->padded_fountain_bytes = 0u;
-  receiver->block_bytes = 0u;
-  receiver->total_blocks = 0u;
-  receiver->final_block_bytes = 0u;
-  receiver->unique_blocks = 0u;
-  receiver->wh_dec = nullptr;
-  std::memset(&receiver->manifest, 0, sizeof(receiver->manifest));
   receiver->last_rx_locked = false;
   receiver->has_snr_ema = false;
   receiver->last_measured_px_per_tile = 0.0;

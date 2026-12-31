@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' blob:; connect-src 'self'; worker-src 'self'; media-src 'self' blob:; object-src 'none'; base-uri 'none'" />
   <title>purrfec-airgap — Offline Display-to-Camera Fountain Bridge</title>
-  <link rel="stylesheet" href="./styles.css?v=20261231-7203e8f" />
+  <link rel="stylesheet" href="./styles.css?v=20261231-stall2-7203e8f" />
 </head>
 <body>
   <header>
@@ -33,13 +33,16 @@
           <option value="1">Display: Fast IPS / OLED</option>
         </select>
         <select id="fpsSelect" aria-label="Target refresh rate">
+          <option value="5">5 FPS</option>
+          <option value="10">10 FPS (Try for blur)</option>
+          <option value="15">15 FPS</option>
           <option value="20">20 FPS</option>
           <option value="30" selected>30 FPS (Phone Default)</option>
           <option value="60">60 FPS</option>
           <option value="120">120 FPS (High-Speed Camera Only)</option>
         </select>
-        <button id="txToggleBtn" class="primary" type="button" disabled>Start Optical Fountain</button>
-        <button id="txBeaconCamBtn" type="button" disabled>Enable 2-Laptop Beacon Cam</button>
+        <button id="txToggleBtn" class="primary" type="button" disabled data-sizer="Start Optical Fountain"><span>Start Optical Fountain</span></button>
+        <button id="txBeaconCamBtn" type="button" disabled data-sizer="Disable 2-Laptop Beacon Cam"><span>Enable 2-Laptop Beacon Cam</span></button>
         <button id="fullscreenBtn" type="button">Fullscreen Canvas</button>
       </div>
 
@@ -47,70 +50,40 @@
         <div id="rxQrBox" class="rx-qr-box" role="img" aria-label="QR code to open AirGap Receive mode"></div>
         <div class="rx-qr-copy">
           <div class="rx-qr-title">Scan on phone to open Receive mode</div>
-          <p class="rx-qr-sub">Opens the camera receiver directly on your phone — then tap <strong>Start Optical Fountain</strong> and point your camera anywhere at the pattern below.</p>
+          <p class="rx-qr-sub">The QR code opens Receive mode only. Press <strong>Start Optical Fountain</strong> here, then <strong>Start Camera</strong> on the other device. Keep the frame counter moving.</p>
           <a id="rxQrLink" class="rx-qr-url" href="?mode=rx">?mode=rx</a>
         </div>
       </div>
 
       <div id="dropZone" class="canvas-wrap tx-canvas-wrap">
-        <canvas id="txCanvas" width="1664" height="960"></canvas>
-        <div id="txLiveBadge" class="tx-live-badge hidden" aria-live="polite">LIVE FOUNTAIN · Frame #0</div>
-        <div id="txPausedOverlay" class="tx-paused-overlay hidden" role="button" tabindex="0" aria-label="Start Optical Fountain">
-          <div class="tx-paused-card">
-            <div class="tx-paused-tag">PAUSED · READY TO STREAM</div>
-            <div class="tx-paused-title">Click to Start Optical Fountain</div>
-            <div class="tx-paused-sub">Press Start to stream live optical fountain frames so the receiver can recover 100% of the file.</div>
-            <span class="tx-paused-cta">▶ Start Optical Fountain</span>
-          </div>
-        </div>
+        <canvas id="txCanvas" width="1664" height="960" aria-label="Optical fountain pattern"></canvas>
+        <button id="txLiveBadge" class="hidden" type="button" aria-label="Pause Fountain"></button>
+        <button id="txPausedOverlay" class="hidden" type="button" aria-label="Start Optical Fountain">
+          <span id="txPausedStatus">Paused</span>
+          <span class="tx-paused-cta">▶ Start Optical Fountain</span>
+          <span class="tx-paused-sub">Keep this tab visible. Point the other device at the moving pattern.</span>
+        </button>
       </div>
+      <p class="tx-instructions">After a sender reload, even for the same file, or a profile or beacon change, tap Reset Fountain on the receiver. Press Start again here. Use Universal at 10 fps if the camera sees blur.</p>
       <video id="txBeaconVideo" autoplay playsinline muted class="sr-video"></video>
       <canvas id="txBeaconScratch" width="640" height="360" class="hidden"></canvas>
 
       <div class="hud-grid">
-        <div class="metric"><div class="k">Payload</div><div id="txFileInfo" class="v">No file loaded</div></div>
+        <div class="metric"><div class="k">Payload</div><div id="txFileInfo" role="status" class="v">No file loaded</div></div>
         <div class="metric"><div class="k">Active Display Profile</div><div id="txModeInfo" class="v">—</div></div>
         <div class="metric"><div class="k">Fountain Blocks</div><div id="txBlocksInfo" class="v">—</div></div>
         <div class="metric"><div class="k">Frames Emitted</div><div id="txFrameSeq" class="v">0</div></div>
-        <div class="metric"><div class="k">Raw Goodput</div><div id="txGoodput" class="v">0.00 MB/s</div></div>
-        <div class="metric"><div class="k">2-Laptop Beacon Link</div><div id="txBeaconHud" class="v">1-Way Open-Loop</div></div>
+        <div class="metric"><div class="k">Estimated Raw Goodput</div><div id="txGoodput" class="v">0.00 MB/s</div></div>
+        <div class="metric"><div class="k">2-Laptop Beacon Link</div><div id="txBeaconHud" role="status" class="v">1-Way Open-Loop</div></div>
         <div class="metric"><div class="k">Manifest SHA-256</div><div id="txSha256" class="v">—</div></div>
       </div>
     </section>
 
     <section id="recvSection" class="panel hidden">
-      <div class="controls">
+      <div id="rxCameraActions" class="controls">
         <button id="camStartBtn" class="primary" type="button" disabled>Start Camera</button>
         <button id="camStopBtn" type="button" disabled>Stop Camera</button>
-        <button id="rxBeaconToggleBtn" type="button" disabled>Show 2-Laptop Return Beacon</button>
-        <button id="loopbackBtn" type="button" disabled>Run In-Browser WASM Loopback Self-Test</button>
-        <button id="rxResetBtn" type="button" disabled>Reset Fountain</button>
-      </div>
-
-      <div id="rxViewfinderWrap" class="canvas-wrap rx-canvas-wrap">
-        <video id="camVideo" autoplay playsinline muted class="sr-video"></video>
-        <canvas id="rxCanvas" width="1664" height="960"></canvas>
-        <canvas id="rxOverlay" width="1664" height="960"></canvas>
-        <div id="rxGuidanceBanner" class="rx-guidance-banner info hidden" aria-live="polite">
-          <div id="rxGuidancePill" class="rx-guidance-pill">Point camera at the optical pattern</div>
-          <div id="rxGuidanceSub" class="rx-guidance-sub">Verified preview &amp; download link appear at 100%</div>
-        </div>
-        <div id="rxViewfinderFooter" class="rx-vf-footer hidden">
-          <canvas id="rxMiniMap" class="rx-minimap hidden" width="130" height="75" aria-label="16:9 sender screen coverage map"></canvas>
-          <div class="rx-vf-meta">
-            <div class="rx-vf-row">
-              <span id="rxVfProgress" class="rx-vf-prog">0.0% · 0 / ? blocks</span>
-              <span id="rxVfAim" class="rx-vf-aim hidden"></span>
-            </div>
-            <span id="rxVfHint" class="rx-vf-hint">Verified preview &amp; download link appear at 100%</span>
-          </div>
-        </div>
-        <img id="rxPreviewImg" class="rx-preview-img hidden" alt="Decoded image" />
-      </div>
-
-      <div id="rxDownloadBox" class="download-box hidden">
-        <div id="rxVerifiedLabel">SHA-256 Verified Payload Ready</div>
-        <a id="rxDownloadLink" href="#" download="recovered.bin">Download Verified File</a>
+        <button id="camLensBtn" type="button" class="hidden" disabled>Switch Lens</button>
       </div>
 
       <div id="rxBeaconPanel" class="beacon-panel hidden">
@@ -121,8 +94,46 @@
         <canvas id="rxBeaconCanvas" width="640" height="320"></canvas>
       </div>
 
+      <div id="rxDownloadBox" class="download-box hidden">
+        <div id="rxVerifiedLabel" role="status">SHA-256 Verified Payload Ready</div>
+        <a id="rxDownloadLink" href="#" download="recovered.bin">Download Verified File</a>
+        <img id="rxPreviewImg" class="rx-preview-img hidden" alt="Decoded image">
+      </div>
+
+      <div id="rxViewfinderWrap" class="canvas-wrap rx-canvas-wrap">
+        <video id="camVideo" autoplay playsinline muted class="sr-video"></video>
+        <div id="rxGuidanceBanner" class="rx-guidance-banner info hidden">
+          <div id="rxGuidancePill" class="rx-guidance-pill"></div>
+          <div id="rxGuidanceSub" class="rx-guidance-sub" role="status"></div>
+          <button id="camRetryBtn" type="button" class="btn hidden">Retry preview</button>
+          <button id="mainRetryBtn" type="button" class="btn hidden" disabled>Resume decoding</button>
+        </div>
+        <div class="rx-plane">
+          <canvas id="rxCanvas" width="1664" height="960"></canvas>
+          <canvas id="rxOverlay" width="1664" height="960"></canvas>
+        </div>
+        <div id="rxViewfinderFooter" class="rx-vf-footer hidden">
+          <canvas id="rxMiniMap" class="rx-minimap hidden" width="130" height="75" aria-label="Sender screen coverage map"></canvas>
+          <div class="rx-vf-meta">
+            <div class="rx-vf-row">
+              <span id="rxVfProgress" class="rx-vf-prog">0.0% · 0 / ? blocks</span>
+              <span id="rxVfAim" class="rx-vf-aim hidden"></span>
+            </div>
+            <span id="rxVfHint" class="rx-vf-hint">Keep scanning until verified.</span>
+          </div>
+        </div>
+      </div>
+
+      <p class="rx-instructions">Scan the other device’s <strong>moving</strong> pattern. Stay in focus and keep scanning until the file is verified. A still image can only give you one frame.</p>
+
+      <div class="controls rx-optional">
+        <button id="rxBeaconToggleBtn" type="button" disabled>Show 2-Laptop Return Beacon</button>
+        <button id="loopbackBtn" type="button" disabled>Run In-Browser WASM Loopback Self-Test</button>
+        <button id="rxResetBtn" type="button" disabled>Reset Fountain</button>
+      </div>
+
       <progress id="rxProgress" aria-label="File recovery progress" class="progress-bar" max="1000" value="0"></progress>
-      <div id="rxAutoSaveNote" class="rx-autosave-note">Verified preview &amp; download link appear at 100% (SHA-256 verified).</div>
+      <div id="rxAutoSaveNote" class="rx-autosave-note">After verification, images appear here. Use Download Verified File to save.</div>
 
       <div class="hud-grid">
         <div class="metric"><div class="k">Camera Stream</div><div id="rxCamHud" class="v">Idle</div></div>
@@ -142,6 +153,7 @@
         <div class="diag-rows">
           <div class="diag-line"><span class="dk">Bullseyes &amp; Crop</span><span id="diagAnchors" class="dv">Waiting for camera…</span></div>
           <div class="diag-line"><span class="dk">Sync &amp; Frame Time</span><span id="diagHeaders" class="dv">—</span></div>
+          <div class="diag-line"><span class="dk">Total rejected units</span><span id="diagRejects" class="dv">—</span></div>
           <div class="diag-line"><span class="dk">Radiance &amp; Glare</span><span id="diagBands" class="dv">—</span></div>
         </div>
         <div class="diag-table-wrap">
@@ -168,6 +180,6 @@
     </section>
   </main>
 
-  <script type="module" src="./app.mjs?v=20261231-7203e8f"></script>
+  <script type="module" src="./app.mjs?v=20261231-stall2-7203e8f"></script>
 </body>
 </html>

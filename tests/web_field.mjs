@@ -85,15 +85,20 @@ test("running Reset re-arms once, overlay debounce, session changes and versione
   } });
   const frames = [], callbacks = [], epochs = [], sent = [];
   const ctx = {
-    clearRect() {}, drawImage() {},
+    clearRect() {}, drawImage() {}, putImageData() {},
+    beginPath() {}, moveTo() {}, lineTo() {}, closePath() {}, stroke() {}, fill() {}, fillRect() {},
     createImageData: () => ({ data: new Uint8ClampedArray(4) }),
     getImageData: () => ({ data: new Uint8ClampedArray(4) }),
   };
   class Element {
+    width = 320;
+    height = 180;
     classList = { add() {}, remove() {}, toggle() {} };
     addEventListener(type, fn) { this[type] = fn; }
     setAttribute() {}
     removeAttribute() {}
+    focus() {}
+    select() {}
     getContext() { return ctx; }
   }
   const nodes = new Map();
@@ -190,6 +195,173 @@ test("running Reset re-arms once, overlay debounce, session changes and versione
   }
   assert.equal(new URL(sent[0].wasmUrl).search, appUrl.search);
   for (const url of fetched) assert.equal(url.search, appUrl.search);
+
+  // Multi-lens mobile camera constraints, continuous focus, 100ms HAL switch, diagnostics & ROI sub-rect guard
+  const gumCalls = [];
+  let focusCalls = [];
+  let stoppedIds = [];
+  const makeTrack = (id, label, withContFocus = true) => ({
+    label,
+    muted: false,
+    readyState: "live",
+    stop() { stoppedIds.push(id); },
+    getSettings: () => ({
+      deviceId: id,
+      groupId: "secret-group-uuid",
+      width: 1920,
+      height: 1080,
+      frameRate: 30,
+      facingMode: "environment",
+      focusMode: "continuous",
+    }),
+    getCapabilities: () => ({
+      focusMode: withContFocus ? ["manual", "continuous"] : ["manual"],
+      exposureMode: ["continuous"],
+      frameRate: { min: 15, max: 60 },
+      width: { min: 640, max: 4000 },
+      height: { min: 480, max: 3000 },
+    }),
+    applyConstraints: async c => { focusCalls.push({ id, c }); },
+  });
+  Object.defineProperty(globalThis, "navigator", {
+    configurable: true,
+    value: {
+      userAgent: "Mozilla/5.0 (Linux; Android 15; SM-S931B/DS) AppleWebKit/537.36 Chrome/134.0.0.0 Mobile Safari/537.36",
+      mediaDevices: {
+        getUserMedia: async constraints => {
+          gumCalls.push(constraints);
+          const reqId = constraints?.video?.deviceId?.exact || "rear-wide";
+          const lbl = reqId === "rear-tele" ? "camera2 2, facing back" : "camera2 0, facing back";
+          const trk = makeTrack(reqId, lbl, true);
+          return { getTracks: () => [trk], getVideoTracks: () => [trk] };
+        },
+        enumerateDevices: async () => [
+          { kind: "videoinput", deviceId: "front-0", label: "camera2 1, facing front" },
+          { kind: "videoinput", deviceId: "rear-wide", label: "camera2 0, facing back" },
+          { kind: "videoinput", deviceId: "rear-tele", label: "camera2 2, facing back" },
+        ],
+      },
+    },
+  });
+  Object.assign(el("camVideo"), {
+    readyState: 4, videoWidth: 1920, videoHeight: 1080,
+    play() {}, pause() {},
+    requestVideoFrameCallback: fn => callbacks.push(fn),
+  });
+
+  await el("camStartBtn").click();
+  assert.deepEqual(gumCalls[0].video.frameRate, { ideal: 30, max: 60 });
+  assert.deepEqual(gumCalls[0].video.facingMode, { ideal: "environment" });
+  assert.equal(focusCalls.length, 1);
+  assert.deepEqual(focusCalls[0].c, { advanced: [{ focusMode: "continuous" }] });
+  assert.equal(el("camLensBtn").disabled, false);
+
+  // Switch lens: stops active track, waits >= 100ms, opens rear-tele without resetting worker blocks
+  const resetsBeforeSwitch = sent.filter(m => m.type === "reset").length;
+  await el("camLensBtn").click();
+  assert.ok(stoppedIds.includes("rear-wide"));
+  assert.equal(gumCalls.length, 2);
+  assert.deepEqual(gumCalls[1].video.deviceId, { exact: "rear-tele" });
+  assert.deepEqual(gumCalls[1].video.frameRate, { ideal: 30, max: 60 });
+  assert.equal(focusCalls.length, 2);
+  assert.equal(focusCalls[1].id, "rear-tele");
+  assert.equal(sent.filter(m => m.type === "reset").length, resetsBeforeSwitch);
+
+  // Trigger a frame grab and verify ROI sub-rect activation -> 2 degraded frames -> permanently disabled for session
+  while (callbacks.length > 1) callbacks.shift()(); // retire stale token callback from pre-switch stream
+  const curGen = sent.at(-1).gen;
+  const triggerFrameAndReply = (anchors, corners = [400, 300, 760, 300, 760, 520, 400, 520]) => {
+    const prevSent = sent.length;
+    now += 40;
+    callbacks.shift()?.();
+    frames.shift()?.();
+    assert.ok(sent.length > prevSent, "expected a fresh frame postMessage");
+    const fmsg = sent.at(-1);
+    assert.equal(fmsg.type, "frame");
+    worker.message({
+      data: {
+        type: "frameResult",
+        gen: curGen,
+        grabMs: 1,
+        wasmMs: 4,
+        camMeta: fmsg.camMeta,
+        feedback: null,
+        st: {
+          status: 1,
+          anchorsDetected: anchors,
+          uniqueBlocksCollected: 512,
+          blocksNeeded: 7438,
+          transferComplete: false,
+          measuredPxPerTile: 28,
+          meanPilotSnrDb: 18,
+          estimatedBlendAlpha: 0.05,
+          estimatedGhostBeta: 0.01,
+          unitsDecodedThisFrame: 12,
+          unitsMrcCombined: 0,
+          unitsSicAssisted: 0,
+          unitsMacRejected: 0,
+          detectedDisplayProfile: 0,
+          cornersXY: corners,
+        },
+        diag: {
+          lockMode: 3,
+          cornerMask: 3,
+          tilesTotal: 390,
+          tilesVisible: 320,
+          tilesCropped: 4,
+          tilesGlared: 0,
+          hdrPhasesValid: 1,
+          hdrPhase0Fseq: 5,
+          hdrPhase1Fseq: 0,
+          fseqDelta: 1,
+          hdrBandMask: 7,
+          hdrTopOk: true,
+          hdrMidOk: true,
+          hdrBotOk: true,
+          activeResampleGrid: 64,
+          reprojRmsPx: 0.4,
+          glarePct: 0,
+          stairMinDn: 20,
+          stairMaxDn: 230,
+          levelDecodedFrame: [2, 2, 4, 2, 2, 0],
+          levelDecodedTotal: [10, 10, 20, 10, 10, 0],
+          levelRejectedTotal: [0, 0, 0, 0, 0, 0],
+          levelSnrDb: [18, 17, 16, 15, 14, 0],
+          bandSnrDb: [18, 18, 18, 18],
+          resampleDpwUs: 100,
+          fecDecodeUs: 500,
+        },
+      },
+    });
+    return fmsg.camMeta;
+  };
+
+  // Frame 1: full frame with 72 anchors in small sub-region -> activates rxRoi (rxRoiPreAnchors = 72)
+  const meta1 = triggerFrameAndReply(72);
+  assert.equal(meta1.useRoi, false);
+  // Frame 2: grabbed WITH useRoi=true; reply has 22 anchors (< min(40, floor(0.70*72))=40) -> streak 1
+  const meta2 = triggerFrameAndReply(22);
+  assert.equal(meta2.useRoi, true);
+  // Frame 3: still useRoi=true; second consecutive degraded reply (18 < 40) -> clears rxRoi & sets roiDisabledForSession=true!
+  const meta3 = triggerFrameAndReply(18);
+  assert.equal(meta3.useRoi, true);
+  // Frame 4: grabbed with safe full-frame (useRoi=false), and even 80 anchors will NOT re-enable rxRoi in this session!
+  const meta4 = triggerFrameAndReply(80);
+  assert.equal(meta4.useRoi, false);
+  const meta5 = triggerFrameAndReply(80);
+  assert.equal(meta5.useRoi, false);
+
+  // Verify Copy Diagnostics includes sanitized track settings, capabilities, label, videoInputCount, and roiDisabledForSession
+  await el("copyDiagBtn").click({ preventDefault() {}, stopPropagation() {} });
+  const diagJson = JSON.parse(el("diagCopyFallback").value);
+  assert.equal(diagJson.cam.trackLabel, "camera2 2, facing back");
+  assert.equal(diagJson.cam.videoInputCount, 3);
+  assert.equal(diagJson.cam.roiDisabledForSession, true);
+  assert.equal(diagJson.cam.trackSettings.frameRate, 30);
+  assert.equal(diagJson.cam.trackSettings.deviceId, undefined);
+  assert.equal(diagJson.cam.trackSettings.groupId, undefined);
+  assert.deepEqual(diagJson.cam.trackCapabilities.focusMode, ["manual", "continuous"]);
+  assert.equal(diagJson.cam.trackCapabilities.videoInputCount, 3);
 });
 
 test("Worker resets a corrupt mixed stream and verifies the replacement file", async () => {

@@ -26,6 +26,11 @@ const {
   StuckSenderTracker,
   VideoFramePacer,
   computeReceiverGuidance,
+  buildCameraVideoConstraints,
+  applySafeContinuousFocus,
+  selectSwitchableCameras,
+  summarizeCameraTrack,
+  checkRoiSubRectDegradation,
 } = await import(assetUrl("./guidance.mjs"));
 
 const SECRET_PHOTO_REL = "./secret-photo.jpg";
@@ -53,12 +58,14 @@ const WASM_SIMD128_PROBE = new Uint8Array([
 ]);
 
 let airgapMod = null;
-let resolvedWasmUrl = null;
+const PAGE_BUILD = "20261231-stall2-7203e8f";
+let resolvedWasmUrl;
 let sender = null;
 let receiver = null;
 let rxCapW = 0;
 let rxCapH = 0;
 let currentPayload = null;
+let demoPayload = null;
 let currentFilename = "payload.bin";
 let activeMode = "send";
 let secretPhotoAutoLoaded = false;
@@ -71,6 +78,22 @@ let rxWorkerBackend = "";
 let rxWorkerError = null;
 let rxWorkerDroppedFrames = 0;
 let lastBeaconState = null;
+
+// A second tap can arrive as another detail=1 click on touch devices.
+// Only debounce this button. Keyboard activation remains immediate.
+let lastToggleTapMs = -Infinity;
+function acceptToggle(ev) {
+  if (!ev?.detail) return true;
+  const now = performance.now();
+  if (ev.detail > 1 || now - lastToggleTapMs < 350) return false;
+  lastToggleTapMs = now;
+  return true;
+}
+
+function setButtonText(id, label) {
+  const button = el(id);
+  (button.firstElementChild || button).textContent = label;
+}
 
 let txRunning = false;
 let txSessionEpoch = -1;
@@ -104,6 +127,13 @@ let rxSlowStreak = 0;
 let rxFastStreak = 0;
 let rxRoi = null;
 let rxRoiUnlockStreak = 0;
+let rxRoiPreAnchors = 0;
+let rxRoiDegradedStreak = 0;
+let rxRoiDisabledForSession = false;
+let rxCameraCandidates = [];
+let rxActiveDeviceId = null;
+let rxVideoInputCount = 0;
+let rxSwitchingLens = false;
 let lastDiagSnapshot = null;
 let rxBeaconVisible = false;
 let rxBeaconImg = null;
@@ -190,21 +220,490 @@ function ensureImageExtension(filename, mime) {
   return base + (extMap[mime] || "");
 }
 
+// Reveal the view once after a deliberate Start, then the verified result.
+// Never follow a user who scrolled away or reposition a return beacon.
+let rxViewIntent = null;
+let rxLastStartTap = -Infinity;
+let movedStart = null;
+function underOldStart(ev) {
+  const box = movedStart?.box;
+  return box && performance.now() < movedStart.until &&
+    ev.clientX >= box.left - 1 && ev.clientX <= box.right + 1 &&
+    ev.clientY >= box.top - 1 && ev.clientY <= box.bottom + 1;
+}
+
+// A second touch on Start can land on Reset or the self-test after the
+// reveal. Only guard the original button area. Stop and keys stay live.
+el("recvSection")?.addEventListener("click", ev => {
+  if (!ev?.detail || !underOldStart(ev)) return;
+  const control = ev.target?.closest?.("button, a, summary");
+  if (!control || control.id === "camStopBtn" ||
+      (control.id === "camStartBtn" && !rxDownloadUrl)) return;
+  ev.preventDefault();
+  ev.stopImmediatePropagation();
+}, true);
+
+function cancelRxView(ev) {
+  if (ev.type === "pointerdown" && underOldStart(ev)) return;
+  if (ev?.target?.id === "camRetryBtn" || ev?.target?.id === "mainRetryBtn") return;
+  if (ev?.target?.id === "camStartBtn" && performance.now() - rxLastStartTap < 450) return;
+  rxViewIntent = null;
+}
+for (const type of ["pointerdown", "touchmove", "wheel", "keydown"]) {
+  window.addEventListener?.(type, cancelRxView, { capture: true, passive: true });
+}
+
+function revealRxView(url = null) {
+  const intent = rxViewIntent;
+  if (!intent || typeof window.scrollBy !== "function") return;
+  const gen = rxCamGen;
+  setTimeout(() => {
+    if (intent !== rxViewIntent || gen !== rxCamGen || document.hidden ||
+        activeMode !== "recv" || rxBeaconVisible || (url && url !== rxDownloadUrl)) return;
+    if (Math.abs(window.scrollY - intent.scroll) > 4) {
+      rxViewIntent = null;
+      return;
+    }
+    const target = el(url ? "rxDownloadBox" : "rxCameraActions");
+    if (!target?.getClientRects?.().length) return;
+    const { top, width, height } = target.getBoundingClientRect();
+    const viewport = window.visualViewport;
+    const offset = viewport?.offsetTop || 0;
+    const visible = viewport?.height || window.innerHeight;
+    // The camera and image can still be waiting for their first pixels.
+    const needed = url
+      ? Math.max(height, el("rxPreviewImg")?.hasAttribute("src") ? 160 + 0.6 * visible : 0)
+      : height + 210 + Math.min(width, 0.54 * visible);
+    if (top < offset || top + Math.min(visible - 8, needed) > offset + visible) {
+      const box = intent.startBox;
+      const inset = Math.max(6, (visible - needed) / 2);
+      window.scrollBy({ top: top - offset - inset, behavior: "instant" });
+      if (box && Math.abs(window.scrollY - intent.scroll) > 1) {
+        // Only the first movement can retarget the original Start press.
+        // A later result often brings Download to the more recent Start position.
+        intent.startBox = null;
+        if (!url || performance.now() - intent.at < 900) {
+          movedStart = { box, until: performance.now() + 400 };
+        }
+      }
+      intent.scroll = window.scrollY;
+    }
+    if (url) rxViewIntent = null;
+  }, Math.max(0, intent.at + 450 - performance.now()));
+}
+
+let rxMainPaused = false;
+let mainResumeTimer = null;
+const receiveLabel = el("tabRecvBtn").querySelector?.("span") || el("tabRecvBtn");
+const normalReceiveLabel = receiveLabel.textContent;
+let rxWatch = null;
+let rxAnimId = null;
+let rxVideoId = null;
+let rxVideoToken = 0;
+let rxPreviewAttempt = null;
+let rxPreviewRecovery = null;
+let rxStartedMs = 0;
+let rxLoopMs = 0;
+let rxBusySince = null;
+let rxFrameErrors = 0;
+let rxWarning = "";
+let rxHistory = [];
+
+function showRxWarning(title, detail, retryPreview = false) {
+  el("camRetryBtn").classList.toggle("hidden", !retryPreview);
+  rxWarning = title;
+  const banner = el("rxGuidanceBanner");
+  banner.classList.remove("hidden", "info", "ok", "warn");
+  banner.classList.add("alert");
+  const pill = el("rxGuidancePill");
+  if (pill.textContent !== title) pill.textContent = title;
+  const sub = el("rxGuidanceSub");
+  if (sub.textContent !== detail) sub.textContent = detail;
+}
+
+function cancelCameraCallbacks() {
+  ++rxVideoToken;
+  rxPreviewAttempt = null;
+  rxPreviewRecovery = null;
+  el("camRetryBtn").classList.add("hidden");
+  if (rxAnimId !== null) cancelAnimationFrame(rxAnimId);
+  if (rxVideoId !== null) {
+    try { el("camVideo").cancelVideoFrameCallback?.(rxVideoId); } catch { /* Stale token is fenced. */ }
+  }
+  rxVideoId = rxAnimId = null;
+}
+
+function syncLensSwitchButton() {
+  const btn = el("camLensBtn");
+  if (!btn) return;
+  const show = Boolean((rxRunning || camStream) && rxCameraCandidates.length >= 2);
+  btn.classList.toggle("hidden", !show);
+  btn.disabled = !show || rxSwitchingLens;
+}
+
+async function refreshCameraDevices(activeTrack = null) {
+  try {
+    if (typeof navigator?.mediaDevices?.enumerateDevices === "function") {
+      const devices = await navigator.mediaDevices.enumerateDevices();
+      const { videoInputCount, candidates } = selectSwitchableCameras(devices);
+      rxVideoInputCount = videoInputCount;
+      rxCameraCandidates = candidates;
+      const curId = activeTrack?.getSettings?.()?.deviceId || null;
+      if (curId) rxActiveDeviceId = curId;
+      else if (!rxActiveDeviceId && candidates.length) rxActiveDeviceId = candidates[0].deviceId;
+    }
+  } catch {
+    rxCameraCandidates = [];
+  }
+  syncLensSwitchButton();
+}
+
+function activeCameraSlot(track) {
+  const id = track?.getSettings?.()?.deviceId || rxActiveDeviceId;
+  return id ? rxCameraCandidates.findIndex(d => d.deviceId === id) : -1;
+}
+
 function stopCamera(hudText = "Stopped") {
+  clearMainPause();
   ++rxCamGen;
-  rxRunning = false;
-  rxWorkerBusy = false;
-  rxRoi = null;
-  rxRoiUnlockStreak = 0;
-  rxFramePacer.reset();
-  camStream?.getTracks().forEach((t) => t.stop());
+  rxSwitchingLens = false;
+  if (rxWorkerBusy) retireRxWorker("Scan stopped during decode");
+  rxRunning = rxWorkerBusy = false;
+  rxBusySince = null;
+  cancelCameraCallbacks();
+  clearInterval(rxWatch);
+  rxWatch = null;
+  const stream = camStream;
   camStream = null;
+  stream?.getTracks().forEach(t => t.stop());
+  el("camVideo").srcObject = null;
   el("camStartBtn").disabled = !airgapMod;
   el("camStopBtn").disabled = true;
+  syncLensSwitchButton();
   if (hudText) setCamHud(hudText);
+  el("rxGuidanceBanner").classList.add("hidden");
+}
+
+function failScan(title, detail) {
+  stopCamera(title);
+  showRxWarning(title, detail);
+  revealRxView();
+}
+
+function clearScan(keepDecoder = false) {
+  clearMainPause();
+  rxViewIntent = null;
+  rxPreviewAttempt = null;
+  rxPreviewRecovery = null;
+  el("camRetryBtn").classList.add("hidden");
+  rxResetNoticeUntil = 0;
+  lastDiagSnapshot = lastBeaconState = null;
+  rxWarning = "";
+  rxHistory = [];
+  rxStuckTracker.reset();
+  rxFramePacer.reset();
+  rxRoi = null;
+  rxUseFullAxis = false;
+  rxRoiUnlockStreak = rxZeroLockStreak = rxAxisIdx = rxSlowStreak = rxFastStreak = 0;
+  rxRoiPreAnchors = rxRoiDegradedStreak = 0;
+  if (!keepDecoder) rxRoiDisabledForSession = false;
+  rxLastFrameMs = rxEmaFps = rxEmaGrabMs = rxEmaWasmMs = rxEmaLockedWasmMs = rxEmaUnlockedWasmMs = 0;
+  rxWorkerBusy = false;
+  rxWorkerDroppedFrames = rxFrameErrors = 0;
+  rxBusySince = null;
+  if (rxWorkerReady) rxWorkerError = null;
+  if (!keepDecoder) {
+    receiver?.destroy();
+    receiver = null;
+    rxCapW = rxCapH = 0;
+  }
+  clearRxImagePreview();
+  if (rxDownloadUrl) URL.revokeObjectURL(rxDownloadUrl);
+  rxDownloadUrl = null;
+  el("rxDownloadLink").removeAttribute("href");
+  el("rxDownloadLink").download = "recovered.bin";
+  el("rxVerifiedLabel").textContent = "";
+  el("rxAutoSaveNote").textContent = "After verification, images appear here. Use Download Verified File to save.";
+  el("diagCopyFallback").value = "";
+  for (const id of ["diagCopyFallback", "rxDownloadBox", "rxGuidanceBanner", "rxViewfinderFooter"]) {
+    el(id).classList.add("hidden");
+  }
+  el("rxProgress").value = 0;
+  el("rxBlocks").textContent = "0 / ? blocks";
+  el("rxBeaconSummary").textContent = "Waiting for sender lock…";
+  for (const id of ["rxGeom", "rxPresetK1", "rxScaleHud", "rxStripsHud", "rxChannelHud",
+      "diagAnchors", "diagHeaders", "diagBands", "diagRejects"]) el(id).textContent = "—";
+  for (let i = 0; i < 5; ++i) {
+    for (const key of ["dSnr", "dDec", "dRej"]) el(key + i).textContent = "—";
+  }
+  for (const id of ["rxCanvas", "rxOverlay", "rxBeaconCanvas", "rxMiniMap"]) {
+    const c = el(id);
+    c.getContext("2d")?.clearRect(0, 0, c.width, c.height);
+  }
+}
+
+function scheduleCamera() {
+  if (!rxRunning || rxMainPaused || document.hidden || rxAnimId !== null) return;
+  const token = rxVideoToken;
+  rxAnimId = requestAnimationFrame(() => {
+    if (token !== rxVideoToken) return;
+    rxAnimId = null;
+    rxLoopMs = performance.now();
+    rxCameraLoop();
+  });
+}
+
+function armCameraCallbacks() {
+  cancelCameraCallbacks();
+  if (!rxRunning || rxMainPaused || document.hidden) return;
+  const video = el("camVideo");
+  const token = rxVideoToken;
+  rxStartedMs = rxLoopMs = performance.now();
+  rxFramePacer.reset();
+  const arm = () => {
+    if (token !== rxVideoToken || !rxRunning || !video.requestVideoFrameCallback) return;
+    try {
+      rxVideoId = video.requestVideoFrameCallback(() => {
+        if (token !== rxVideoToken || !rxRunning) return;
+        if (rxPreviewAttempt && activePreview(video)) rxPreviewAttempt = null;
+        rxFramePacer.notifyRvfcFrame();
+        arm();
+      });
+    } catch {
+      rxVideoId = null; // Keep polling quality/playback clocks from rAF.
+    }
+  };
+  arm();
+  scheduleCamera();
+}
+
+function checkScan() {
+  if (!rxRunning || document.hidden) return;
+  const now = performance.now();
+  const track = camStream?.getVideoTracks?.()[0];
+  if (!track || track.readyState === "ended") {
+    failScan("Camera stream ended", "Start Camera to reconnect.");
+  } else if (rxMainPaused) {
+    return;
+  } else if (rxBusySince !== null && now - rxBusySince > 2000) {
+    if (now - rxBusySince > 5000) {
+      // A slow reply can contain the verified file. Only the user should abandon it.
+      showRxWarning("Decoder still busy after 5 s", "You can wait with the camera on. Reset Fountain below restarts from zero. Stop Camera ends the scan.");
+    } else {
+      showRxWarning("Waiting for the decoder worker", "A slow frame may still finish. The camera stays on. Stop Camera ends the scan.");
+    }
+  } else if (now - rxLoopMs > 1800) {
+    showRxWarning("Camera display was interrupted", "Resuming the scan.");
+    armCameraCallbacks();
+  } else {
+    warnOnStaleCamera(now);
+  }
+}
+
+function cameraHoldReason(now) {
+  if (!rxRunning || rxMainPaused || document.hidden || !camStream || now < rxResetNoticeUntil ||
+      (rxBusySince !== null && now - rxBusySince > 2000) ||
+      now - rxStartedMs <= 2000) return "";
+  if (rxStuckTracker.lastGainMs !== null && now - rxStuckTracker.lastGainMs < 2000) return "";
+  const video = el("camVideo");
+  const track = camStream.getVideoTracks?.()[0];
+  if (!track || track.readyState === "ended") return "";
+  if (activePreview(video) && now - (rxFramePacer.lastPresentationMs ?? rxStartedMs) <= 2000) return "";
+  const status = lastDiagSnapshot?.progress;
+  // Playback time may advance on a frozen picture. Optical variation is
+  // useful positive evidence when the browser lacks presentation counters.
+  if (!video.paused && !track.muted && status?.distinct >= 3 && !status.isStuck &&
+      now - (rxStuckTracker.lastLockMs ?? 0) < 1000 && status.reason !== "repeat") return "";
+  return video.paused || track.muted ? "Camera paused or muted"
+    : rxFramePacer.lastAdvanceMs !== null && now - rxFramePacer.lastAdvanceMs > 2000
+      ? "No camera updates" : "Camera timing unclear";
+}
+
+// A paused video can keep reporting callbacks and quality frame counts
+// after srcObject is reset, even while playback time and pixels stay fixed.
+function activePreview(video) {
+  return !video.paused && !camStream?.getVideoTracks?.()[0]?.muted;
+}
+
+// A pending reply from the previous attachment still belongs to this file.
+// Only a grab from the new attachment can show whether Retry helped.
+function observePreviewRecovery(st, meta) {
+  const retry = rxPreviewRecovery;
+  if (!retry) return;
+  const gained = st.uniqueBlocksCollected > retry.blocks;
+  retry.blocks = Math.max(retry.blocks, st.uniqueBlocksCollected);
+  if (meta.videoToken !== rxVideoToken) return;
+  retry.observed = true;
+  if (gained) {
+    retry.gained = true;
+    rxPreviewAttempt = null;
+  }
+  // One presentation can be followed by another long freeze.
+  if (meta.presentationMs != null) {
+    retry.firstPresentation ??= meta.presentationMs;
+    if (meta.presentationMs - retry.firstPresentation >= 1000) rxPreviewRecovery = null;
+  }
+}
+
+function warnOnStaleCamera(now) {
+  const timing = cameraHoldReason(now);
+  if (rxPreviewAttempt?.failed) {
+    showRxWarning("Preview could not resume",
+      "Retry preview keeps your blocks. Stop Camera then Start Camera starts a fresh scan.", Boolean(timing));
+    return true;
+  }
+  const retry = rxPreviewRecovery;
+  if (!timing) {
+    if (retry && (!retry.observed || now - rxStartedMs <= 2000)) {
+      showRxWarning(retry.gained ? "More blocks received" : "Retrying camera preview",
+        "Your collected blocks are still here. Checking for fresh pictures.");
+      return true;
+    }
+    el("camRetryBtn").classList.add("hidden");
+    return false;
+  }
+  if (retry?.gained) {
+    showRxWarning(timing,
+      "The count rose after Retry preview. Try it again to keep your blocks. Stop Camera then Start Camera starts from zero.", true);
+    return true;
+  }
+  const status = lastDiagSnapshot?.progress;
+  const restart = "Retry preview keeps your blocks. Stop Camera then Start Camera starts a fresh scan.";
+  if (status?.isStuck) {
+    showRxWarning(timing + " · same frame #" + status.stuckFseq + " still visible",
+      "Counter stopped? Press Start Optical Fountain. Counter moving? " + restart, true);
+  } else {
+    showRxWarning(timing, "Check the sender and preview. " + restart, true);
+  }
+  return true;
+}
+
+// Reconnect the existing video element on a user gesture. Preserve the
+// camera track, outstanding worker reply, decoder, generation and history.
+el("camRetryBtn").addEventListener("click", async () => {
+  if (!cameraHoldReason(performance.now())) return;
+  const stream = camStream;
+  const video = el("camVideo");
+  let play;
+  try {
+    video.pause();
+    video.srcObject = null;
+    video.srcObject = stream;
+    play = video.play();
+  } catch (err) {
+    try { if (!video.srcObject) video.srcObject = stream; } catch { /* Offer a fresh scan below. */ }
+    play = Promise.reject(err);
+  }
+  armCameraCallbacks();
+  const token = rxVideoToken;
+  const attempt = rxPreviewAttempt = { failed: false };
+  // Visibility can reset the phase tracker without clearing verified blocks.
+  const blocks = lastDiagSnapshot?.wirehair?.uniqueBlocks ?? rxStuckTracker.lastBlocks;
+  rxPreviewRecovery = { blocks, observed: false, gained: false };
+  showRxWarning("Retrying camera preview", "Your collected blocks are still here.");
+  try {
+    await play;
+  } catch {
+    // Reset after a payload error can keep the same stream and generation.
+    // A fresh presentation or reset retires any delayed play rejection.
+    if (attempt !== rxPreviewAttempt || token !== rxVideoToken || !rxRunning ||
+        stream !== camStream || document.hidden ||
+        (activePreview(video) && rxFramePacer.lastPresentationMs !== null)) return;
+    attempt.failed = true;
+    warnOnStaleCamera(performance.now());
+  } finally {
+    if (attempt === rxPreviewAttempt && !attempt.failed) rxPreviewAttempt = null;
+  }
+});
+
+// The main-thread fallback cannot be interrupted inside WASM. Once it
+// returns, keep the result and wait for consent before risking another stall.
+function clearMainPause() {
+  if (!rxMainPaused) return;
+  rxMainPaused = false;
+  clearTimeout(mainResumeTimer);
+  mainResumeTimer = null;
+  el("mainRetryBtn").disabled = true;
+  el("mainRetryBtn").classList.add("hidden");
+  receiveLabel.textContent = normalReceiveLabel;
+  rxWarning = "";
+}
+
+function pauseMainDecode() {
+  cancelCameraCallbacks();
+  rxMainPaused = true;
+  receiveLabel.textContent = "Receive · camera on";
+  setCamHud("Slow frame · decoding paused");
+  showRxWarning("Preview paused after a slow frame",
+    "Camera stays on. Resume keeps your blocks but may freeze controls again. Reduce glare first. Stop Camera ends the scan.");
+  const button = el("mainRetryBtn");
+  button.disabled = true;
+  button.classList.remove("hidden");
+  // A second tap may have been queued while the first decode blocked JS.
+  mainResumeTimer = setTimeout(() => {
+    if (rxMainPaused && rxRunning) button.disabled = false;
+  }, 450);
+  revealRxView();
+}
+
+el("mainRetryBtn").addEventListener("click", ev => {
+  const button = el("mainRetryBtn");
+  if (!rxMainPaused || !rxRunning || button.disabled || document.hidden ||
+      activeMode !== "recv" || ev?.detail > 1) return;
+  const track = camStream?.getVideoTracks?.()[0];
+  if (!track || track.readyState === "ended") {
+    failScan("Camera stream ended", "Start Camera to reconnect.");
+    return;
+  }
+  const now = performance.now();
+  const box = ev?.detail ? button.getBoundingClientRect?.() : null;
+  if (box) movedStart = { box, until: now + 450 };
+  rxViewIntent = { at: now, scroll: window.scrollY, startBox: box };
+  clearMainPause();
+  rxStuckTracker.reset();
+  el("rxGuidanceBanner").classList.add("hidden");
+  setCamHud("Resuming with your collected blocks…");
+  // beginScan would reset or replace the decoder.
+  armCameraCallbacks();
+});
+
+async function beginScan(gen) {
+  try {
+    if (!rxWorkerReady && rxWorkerBytes) {
+      setCamHud("Restarting decoder worker…");
+      // A later Start can reuse this initialization. Only its current scan
+      // generation may start dispatching frames after the await.
+      if (!rxWorkerInit) {
+        rxWorkerInit = initRxWorker(rxWorkerBytes).finally(() => { rxWorkerInit = null; });
+      }
+      await rxWorkerInit;
+      if (gen !== rxCamGen) return;
+      if (!rxWorkerReady) {
+        failScan("Decoder worker unavailable", "Check both Pattern IDs. Start Camera to retry or reload this page.");
+        return;
+      }
+    }
+    if (rxWorkerReady) {
+      rxWorker.postMessage({ type: "reset", gen });
+    } else {
+      ensureReceiver();
+    }
+    rxRunning = true;
+    setCamHud("Waiting for camera frames…");
+    armCameraCallbacks();
+    clearInterval(rxWatch);
+    rxWatch = setInterval(checkScan, 300);
+    revealRxView();
+    rxWatch.unref?.();
+  } catch (err) {
+    if (gen !== rxCamGen) return;
+    if (rxWorkerReady) retireRxWorker(err.message);
+    failScan("Decoder could not start", "Start Camera to retry. " + err.message);
+  }
 }
 
 function clearRxImagePreview() {
+  el("rxViewfinderWrap")?.classList.remove("hidden");
   const img = el("rxPreviewImg");
   if (img) {
     img.classList.add("hidden");
@@ -272,6 +771,7 @@ function handleDecodedCameraFrame(st, diag, bstate, grabMs, wasmMs, camMeta, man
   }
 
   const tNow = performance.now();
+  observePreviewRecovery(st, camMeta);
   if (rxLastFrameMs > 0 && tNow > rxLastFrameMs) {
     const instFps = 1000 / (tNow - rxLastFrameMs);
     rxEmaFps = rxEmaFps > 0 ? (0.85 * rxEmaFps + 0.15 * instFps) : instFps;
@@ -286,105 +786,130 @@ function handleDecodedCameraFrame(st, diag, bstate, grabMs, wasmMs, camMeta, man
   updateReceiverHud(st, cw, ch, diag, bstate, manifestOverride, payloadOverride);
 }
 
-function initRxWorker(wasmUrl) {
-  if (typeof Worker !== "function" || !wasmUrl) {
-    rxWorkerFallback = true;
-    rxWorkerError = typeof Worker !== "function" ? "Worker API unavailable" : "No WASM URL";
-    return Promise.resolve(false);
+// Compare a public, fixed test frame across builds (including scalar vs SIMD).
+// This short label is a diagnostic hint only. It never authorizes a transfer.
+let patternId = "unavailable";
+async function identifyPattern() {
+  let probe;
+  try {
+    probe = airgapMod.createSender(new Uint8Array(64), { filename: "probe.bin" });
+    const frame = probe.renderFrame(0, null, AirgapPixelFormat.GRAY8);
+    const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", frame));
+    return hexShort(digest).slice(0, 8);
+  } catch {
+    return "unavailable";
+  } finally {
+    probe?.destroy();
   }
-  return new Promise((resolve) => {
-    let settled = false;
-    const finish = (ok) => {
-      if (!settled) {
-        settled = true;
-        if (!ok) {
-          rxWorker?.terminate();
-          rxWorker = null;
-        }
-        resolve(ok);
-      }
-    };
-    const timer = setTimeout(() => {
-      if (!rxWorkerReady) {
-        rxWorkerFallback = true;
-        rxWorkerError = "Worker init timed out (1500ms)";
-        finish(false);
-      }
-    }, 1500);
+}
 
+// A hard frame can hold a worker for seconds. If a working decoder dies,
+// retry in another worker on explicit Start or Reset. Moving that input to
+// synchronous MAIN decoding would also block Stop and the recovery UI.
+let rxWorkerBytes = null;
+let rxWorkerInit = null;
+
+function updateBuildLabel() {
+  const backend = airgapMod.backendName(airgapMod.activeBackend(AirgapBackend.AUTO));
+  const mode = rxWorkerReady ? "WORKER" : (rxWorkerBytes ? "WORKER STOPPED" : "MAIN");
+  el("wasmBadge").textContent = "AIRGAP v" + airgapMod.versionString() + " · " +
+    backend.toUpperCase() + " · " + mode + " · Pattern ID " + patternId;
+}
+
+function retireRxWorker(reason) {
+  const old = rxWorker;
+  rxWorker = null;
+  rxWorkerReady = rxWorkerBusy = false;
+  rxWorkerFallback = !rxWorkerBytes;
+  rxWorkerError = reason;
+  rxWorkerBackend = "";
+  old?.terminate?.();
+  updateBuildLabel();
+}
+
+function decoderFailure(message, status, retryable = false) {
+  rxWorkerBusy = false;
+  rxBusySince = null;
+  if (status === AirgapStatus.ERR_CORRUPT_PAYLOAD) {
+    failScan("Verification failed", "No file was released. Check the sender, then start the camera again.");
+    return;
+  }
+  if (retryable && ++rxFrameErrors < 3) {
+    showRxWarning("Frame skipped", "Retrying the next camera frame.");
+    return;
+  }
+  if (rxWorkerReady) retireRxWorker(message);
+  failScan("Decoder stopped", "Start Camera to retry from zero. " + message);
+}
+
+async function initRxWorker(wasmBytes) {
+  if (typeof Worker !== "function") {
+    retireRxWorker("Worker API unavailable");
+    return;
+  }
+  return new Promise(resolve => {
+    let w;
+    const fail = message => {
+      if (rxWorker !== w) return;
+      clearTimeout(timer);
+      const active = rxWorkerReady && rxRunning;
+      retireRxWorker(message);
+      if (active) failScan("Decoder worker stopped", "Start Camera to retry from zero on this page.");
+      resolve();
+    };
+    const timer = setTimeout(() => fail("Worker init timed out"), 1500);
     try {
-      const w = new Worker(assetUrl("./rx_worker.mjs"), { type: "module" });
+      w = new Worker(assetUrl("./rx_worker.mjs"), { type: "module" });
       rxWorker = w;
-      w.addEventListener("message", (ev) => {
-        if (rxWorker !== w) return;
-        const msg = ev.data;
-        if (!msg || typeof msg !== "object") return;
+      w.addEventListener("message", ({ data: msg }) => {
+        if (rxWorker !== w || !msg) return;
         if (msg.type === "ready") {
           clearTimeout(timer);
+          rxWorkerBytes = wasmBytes;
           rxWorkerReady = true;
+          rxWorkerError = null;
           rxWorkerFallback = false;
           rxWorkerBackend = String(msg.backendName || "");
-          if (msg.feedback) lastBeaconState = msg.feedback;
-          finish(true);
+          updateBuildLabel();
+          resolve();
           return;
         }
-        if (msg.type === "resetDone") {
-          if (msg.feedback) lastBeaconState = msg.feedback;
-          refreshRxBeaconCanvas();
+        if (msg.type === "workerError" && msg.stage === "init") {
+          fail(msg.message);
           return;
         }
+        if (msg.gen !== rxCamGen) return;
         if (msg.type === "sessionReset") {
-          if (!rxRunning || msg.gen !== rxCamGen) return;
-          showSessionReset(msg.feedback);
-          return;
-        }
-        if (msg.type === "frameResult") {
-          if (!rxRunning || msg.gen !== rxCamGen) return;
-          rxWorkerBusy = false;
-          const payloadU8 = msg.payloadBuf instanceof ArrayBuffer ? new Uint8Array(msg.payloadBuf) : null;
-          handleDecodedCameraFrame(
-            msg.st, msg.diag, msg.feedback, msg.grabMs, msg.wasmMs,
-            msg.camMeta, msg.manifest, payloadU8
-          );
+          if (rxRunning) showSessionReset(msg.feedback);
           return;
         }
         if (msg.type === "workerError") {
-          clearTimeout(timer);
-          if (msg.stage === "frame" && msg.gen !== rxCamGen) return;
+          rxWorkerError = msg.stage + " · " + msg.message;
+          decoderFailure(rxWorkerError, msg.status, msg.stage === "frame");
+        } else if (msg.type === "resetDone") {
+          lastBeaconState = msg.feedback;
+          refreshRxBeaconCanvas();
+        } else if (msg.type === "frameResult" && rxRunning) {
           rxWorkerBusy = false;
-          rxWorkerError = `${msg.stage || "worker"}: ${msg.message || "unknown error"}`;
-          if (msg.stage === "init") {
-            rxWorkerReady = false;
-            rxWorkerFallback = true;
-            finish(false);
-          } else if (rxRunning) {
-            setCamHud(`Worker error (${rxWorkerError}) — switching to main thread`);
-            rxWorkerFallback = true;
+          rxBusySince = null;
+          rxFrameErrors = 0;
+          const bytes = msg.payloadBuf instanceof ArrayBuffer ? new Uint8Array(msg.payloadBuf) : null;
+          try {
+            handleDecodedCameraFrame(msg.st, msg.diag, msg.feedback, msg.grabMs, msg.wasmMs,
+              msg.camMeta, msg.manifest, bytes);
+          } catch (err) {
+            decoderFailure(err.message, err.status);
           }
         }
       });
-      w.addEventListener("error", (ev) => {
-        if (rxWorker !== w) return;
-        clearTimeout(timer);
-        rxWorkerBusy = false;
-        rxWorkerReady = false;
-        rxWorkerFallback = true;
-        rxWorkerError = ev?.message || "Worker script error";
-        finish(false);
-      });
-      w.postMessage({
-        type: "init",
-        wasmUrl: wasmUrl.href,
-        maxW: MAX_CAMERA_AXIS,
-        maxH: MAX_CAMERA_AXIS,
-        maxTransferBytes: MAX_TRANSFER_BYTES,
-      });
+      w.addEventListener("error", ev => fail(ev.message || "Worker script error"));
+      w.addEventListener("messageerror", () => fail("Unreadable worker response"));
+      // Use the identical bytes on both threads, even across a cache change.
+      w.postMessage({ type: "init", wasmUrl: resolvedWasmUrl.href, wasmBytes, maxW: MAX_CAMERA_AXIS,
+        maxH: MAX_CAMERA_AXIS, maxTransferBytes: MAX_TRANSFER_BYTES });
     } catch (err) {
-      clearTimeout(timer);
-      rxWorkerReady = false;
-      rxWorkerFallback = true;
-      rxWorkerError = err?.message || String(err);
-      finish(false);
+      w = rxWorker;
+      fail(err.message || String(err));
     }
   });
 }
@@ -392,6 +917,8 @@ function initRxWorker(wasmUrl) {
 async function initWasm() {
   const badge = el("wasmBadge");
   const hasSimd = typeof WebAssembly.validate === "function" && WebAssembly.validate(WASM_SIMD128_PROBE);
+  let wasmBytes;
+  let loadError;
   const candidates = [
     ["./wasm/purrfec_airgap_simd128.wasm", "./wasm/purrfec_airgap_scalar.wasm"],
     ["../build/wasm/purrfec_airgap_simd128.wasm", "../build/wasm/purrfec_airgap_scalar.wasm"],
@@ -403,29 +930,33 @@ async function initWasm() {
     for (const rel of order) {
       try {
         const candidateUrl = assetUrl(rel);
-        airgapMod = await loadAirgapWasm(candidateUrl);
+        const response = await fetch(candidateUrl);
+        if (!response.ok) continue;
+        wasmBytes = await response.arrayBuffer();
+        airgapMod = await loadAirgapWasm(wasmBytes);
         resolvedWasmUrl = candidateUrl;
         break;
-      } catch {
-        // Try next candidate path
+      } catch (err) {
+        loadError = err;
       }
     }
     if (airgapMod) break;
   }
   if (!airgapMod) {
-    badge.textContent = "WASM module not found (run scripts/build_wasm.sh build/wasm)";
+    badge.textContent = "Decoder unavailable. Reload this page. " + (loadError?.message || "WASM file missing.");
     return;
   }
-  const workerOk = await initRxWorker(resolvedWasmUrl);
-  const backendId = airgapMod.activeBackend(AirgapBackend.AUTO);
-  const workerSuffix = workerOk ? " · WORKER" : "";
-  badge.textContent = `AIRGAP v${airgapMod.versionString()} · ${airgapMod.backendName(backendId).toUpperCase()}${workerSuffix}`;
+  if (window.crypto?.subtle) patternId = await identifyPattern();
+  await initRxWorker(wasmBytes);
+  updateBuildLabel();
+  el("demoFileBtn").disabled = false;
+  el("fullscreenBtn").disabled = false;
   el("camStartBtn").disabled = false;
   el("rxBeaconToggleBtn").disabled = false;
   el("loopbackBtn").disabled = false;
   el("rxResetBtn").disabled = false;
   el("txBeaconCamBtn").disabled = false;
-  if (currentPayload) {
+  if (currentPayload && !sender) {
     loadPayloadBytes(currentPayload, currentFilename);
   } else if (activeMode === "send" && fileLoadGen === 0) {
     await loadSecretPhoto({ auto: true });
@@ -457,48 +988,110 @@ function updateTxModeHud() {
     `91 Bullseyes · 5 Wavelet Shells · ${DISPLAY_PROFILE_NAMES[txActiveProfile] || "Universal"}`;
 }
 
+let txWatch = null;
+let txLastDrawMs = 0;
+let txJustStartedMs = 0;
+let txMessage = "";
+let txAcknowledged = false;
+let txGeneration = 0;
+
 function syncTxRunUi() {
-  const btn = el("txToggleBtn");
-  if (btn) btn.textContent = txRunning ? "Pause Fountain" : "Start Optical Fountain";
-  const pausedOv = el("txPausedOverlay");
-  if (pausedOv) {
-    pausedOv.classList.toggle("hidden", Boolean(txRunning || !sender));
+  const active = txRunning && !document.hidden;
+  setButtonText("txToggleBtn", txRunning ? "Pause Fountain" : "Start Optical Fountain");
+  el("txPausedOverlay").classList.toggle("hidden", Boolean(active || !sender));
+  el("txPausedStatus").textContent = txMessage || (txRunning ? "Waiting for this tab" : "Paused");
+  el("txLiveBadge").classList.toggle("hidden", !active);
+  if (active) el("txLiveBadge").textContent = "Starting…";
+}
+
+function clearTxFrame() {
+  ++txGeneration;
+  if (txAnimId !== null) cancelAnimationFrame(txAnimId);
+  txAnimId = null;
+  const canvas = el("txCanvas");
+  canvas.getContext("2d")?.clearRect(0, 0, canvas.width, canvas.height);
+  el("txGoodput").textContent = "0.00 MB/s";
+}
+
+function scheduleTx() {
+  if (!txRunning || !sender || document.hidden || txAnimId !== null) return;
+  const gen = txGeneration;
+  try {
+    txAnimId = requestAnimationFrame(function txTick(time) {
+      if (gen !== txGeneration) return;
+      txAnimId = null;
+      try {
+        txLoop(time);
+      } catch (err) {
+        pauseTxFountain("Draw failed. Press Start to retry.");
+        el("txBeaconHud").textContent = "Sender stopped · " + err.message;
+        return;
+      }
+      scheduleTx();
+    });
+  } catch {
+    pauseTxFountain("Animation unavailable. Reload this tab.");
   }
-  const liveBadge = el("txLiveBadge");
-  if (liveBadge) {
-    liveBadge.classList.toggle("hidden", Boolean(!txRunning || !sender));
-    if (txRunning && sender) {
-      liveBadge.textContent = `● LIVE FOUNTAIN · Frame #${txFrameSeq}`;
-    }
-  }
+}
+
+function restartTxClock() {
+  txStartMs = txLastDrawMs = performance.now();
+  txStartSeq = txFrameSeq;
+  txNextTickMs = 0;
+  syncTxRunUi();
+  scheduleTx();
+}
+
+function resetBeaconStatus() {
+  el("txBeaconHud").textContent = txBeaconEnabled ? "Scanning for return beacon…" : "1-Way Open-Loop";
 }
 
 function startTxFountain() {
   if (!sender || txRunning) return;
+  if (txAcknowledged) {
+    // The native completion flag remains set for the lifetime of the sender.
+    loadPayloadBytes(currentPayload, currentFilename);
+    if (!sender) return;
+  }
+  resetBeaconStatus();
   txRunning = true;
-  txStartMs = performance.now();
-  txStartSeq = txFrameSeq;
-  txNextTickMs = 0;
-  syncTxRunUi();
-  txAnimId = requestAnimationFrame(txLoop);
+  txMessage = "";
+  txJustStartedMs = performance.now();
+  txWatch = setInterval(() => {
+    if (!document.hidden && performance.now() - txLastDrawMs > 1800) {
+      pauseTxFountain("Animation stopped. Keep this tab visible and press Start.");
+    }
+  }, 400);
+  restartTxClock();
 }
 
-function pauseTxFountain() {
+function pauseTxFountain(message = "") {
   txRunning = false;
-  if (txAnimId !== null) {
-    cancelAnimationFrame(txAnimId);
-    txAnimId = null;
-  }
-  const canvas = el("txCanvas");
-  if (canvas) {
-    canvas.getContext("2d")?.clearRect(0, 0, canvas.width, canvas.height);
-  }
+  txMessage = message;
+  clearInterval(txWatch);
+  txWatch = null;
+  clearTxFrame();
+  syncTxRunUi();
+}
+
+function forgetSender() {
+  pauseTxFountain();
+  resetBeaconStatus();
+  sender?.destroy();
+  sender = currentPayload = null;
+  txFrameSeq = 0;
+  el("txFrameSeq").textContent = "0";
+  el("txToggleBtn").disabled = true;
+  el("txBlocksInfo").textContent = el("txSha256").textContent = "—";
   syncTxRunUi();
 }
 
 function loadPayloadBytes(bytes, filename) {
+  txAcknowledged = false;
+  resetBeaconStatus();
   pauseTxFountain();
   if (bytes.byteLength > MAX_TRANSFER_BYTES) {
+    forgetSender();
     const info = el("txFileInfo");
     if (info) info.textContent = `File exceeds 32 MiB limit (${(bytes.byteLength / 1048576).toFixed(1)} MiB)`;
     return;
@@ -517,10 +1110,14 @@ function loadPayloadBytes(bytes, filename) {
   txActiveProfile = displayProfile;
 
   try {
+    if (txSessionEpoch >= 0) txMessage = "Sender reloaded · tap Reset Fountain on the receiver";
     txSessionEpoch = (txSessionEpoch + 1) & 0xff;
     sender = airgapMod.createSender(bytes, {
       sessionEpoch: txSessionEpoch,
       displayProfile,
+      // User files opt into the built-in digest-derived seed to distinguish
+      // same-length transfers. Keep the historical sample frame reproducible.
+      sessionSeed: bytes === demoPayload ? undefined : 0,
       flags,
       backend: AirgapBackend.AUTO,
       maxCameraWidth: 1280,
@@ -529,6 +1126,7 @@ function loadPayloadBytes(bytes, filename) {
       maxTransferBytes: Math.min(MAX_TRANSFER_BYTES, Math.max(1024 * 1024, bytes.byteLength)),
     });
   } catch (err) {
+    forgetSender();
     el("txFileInfo").textContent = `Sender error: ${err?.message || String(err)}`;
     el("txToggleBtn").disabled = true;
     return;
@@ -576,66 +1174,64 @@ function pollTxReturnBeacon() {
   const u8 = new Uint8Array(img.data.buffer, img.data.byteOffset, img.data.byteLength);
   const fb = sender.ingestBeacon(u8, w, h, AirgapPixelFormat.RGBA8);
   if (fb.transferComplete) {
-    pauseTxFountain();
+    txAcknowledged = true;
+    pauseTxFountain("Received · reset receiver before resending");
     el("txBeaconHud").textContent = `ACK Verified (tag 0x${fb.peerSha256Tag.toString(16)}) · Auto-Stopped`;
     return;
   }
   if (fb.beaconDetected) {
-    el("txBeaconHud").textContent = fb.peerRxLocked
+    const status = fb.peerRxLocked
       ? `Beacon Locked · Peer RX Active`
       : "Beacon Seen · Waiting for RX Lock";
+    if (el("txBeaconHud").textContent !== status) el("txBeaconHud").textContent = status;
   }
 }
 
 function txLoop(nowMs) {
-  txAnimId = null;
-  if (!txRunning || !sender) return;
-  if (document.hidden) {
-    txNextTickMs = 0;
-    txAnimId = requestAnimationFrame(txLoop);
-    return;
-  }
-  const targetFps = Number(el("fpsSelect").value) || 30;
-  const stepMs = 1000 / targetFps;
-  if (txNextTickMs <= 0) {
-    txNextTickMs = nowMs;
-  }
-  if (nowMs >= txNextTickMs) {
-    txNextTickMs = (nowMs - txNextTickMs > 250)
-      ? (nowMs + stepMs)
-      : (txNextTickMs + stepMs);
-    if (txFrameSeq >= 2 && (txFrameSeq & 1) === 0) {
+  if (!txRunning || !sender || document.hidden) return;
+  const stepMs = 1000 / (Number(el("fpsSelect").value) || 30);
+  if (txNextTickMs <= 0) txNextTickMs = nowMs;
+  if (nowMs + 0.25 < txNextTickMs) return;
+  // Never burst a backlog of missed frames after suspension.
+  txNextTickMs = Math.max(nowMs, txNextTickMs + stepMs);
+  if (txFrameSeq >= 2 && (txFrameSeq & 1) === 0 && txBeaconEnabled) {
+    try {
       pollTxReturnBeacon();
-      if (!txRunning) return;
+    } catch {
+      closeBeaconCamera();
+      el("txBeaconHud").textContent = "Return camera failed · continuing one way";
     }
-    if (txStartMs <= 0) {
-      txStartMs = nowMs;
-      txStartSeq = txFrameSeq;
-    }
-    const ctx = el("txCanvas").getContext("2d");
-    sender.renderFrame(txFrameSeq, txRgbaView, AirgapPixelFormat.RGBA8);
-    ctx.putImageData(txImageData, 0, 0);
-    txFrameSeq += 1;
-
-    const framesSinceStart = txFrameSeq - txStartSeq;
-    if ((framesSinceStart & 3) === 0) {
-      const liveBadge = el("txLiveBadge");
-      if (liveBadge) liveBadge.textContent = `● LIVE FOUNTAIN · Frame #${txFrameSeq}`;
-    }
-    if (framesSinceStart >= 8 && (framesSinceStart & 7) === 0) {
-      const frameBytes = txActiveProfile === AirgapDisplayProfile.FAST_IPS_OLED ? 15762 : 14274;
-      const elapsedS = Math.max(0.001, (nowMs - txStartMs) / 1000);
-      const mbps = (framesSinceStart * frameBytes) / (elapsedS * 1e6);
-      el("txFrameSeq").textContent = String(txFrameSeq);
-      el("txGoodput").textContent = `${mbps.toFixed(2)} MB/s`;
-    }
+    if (!txRunning) return;
   }
-  if (txRunning) txAnimId = requestAnimationFrame(txLoop);
+  const ctx = el("txCanvas").getContext("2d");
+  const q = txFrameSeq >>> 0;
+  sender.renderFrame(q, txRgbaView, AirgapPixelFormat.RGBA8);
+  ctx.putImageData(txImageData, 0, 0);
+  txLastDrawMs = performance.now();
+  ++txFrameSeq;
+  el("txFrameSeq").textContent = String(txFrameSeq);
+  el("txLiveBadge").textContent = "Live · Frame #" + (q & 4095) + " · Tap to pause";
+  const rendered = txFrameSeq - txStartSeq;
+  if ((rendered & 7) === 0) {
+    const frameBytes = txActiveProfile === AirgapDisplayProfile.FAST_IPS_OLED ? 15762 : 14274;
+    const elapsedS = Math.max(0.001, (txLastDrawMs - txStartMs) / 1000);
+    el("txGoodput").textContent = (rendered * frameBytes / (elapsedS * 1e6)).toFixed(2) + " MB/s";
+  }
+}
+
+function closeBeaconCamera() {
+  ++txBeaconGen;
+  txBeaconEnabled = false;
+  txBeaconStream?.getTracks().forEach(t => t.stop());
+  txBeaconStream = null;
+  el("txBeaconVideo").srcObject = null;
+  setButtonText("txBeaconCamBtn", "Enable 2-Laptop Beacon Cam");
+  el("txBeaconHud").textContent = "1-Way Open-Loop";
 }
 
 function refreshRxBeaconCanvas() {
   if (!rxBeaconVisible || !airgapMod) return;
-  const bstate = receiver ? receiver.feedback() : lastBeaconState;
+  const bstate = lastBeaconState || receiver?.feedback();
   if (!bstate) return;
   const cnv = el("rxBeaconCanvas");
   const ctx = cnv.getContext("2d");
@@ -652,6 +1248,21 @@ function refreshRxBeaconCanvas() {
         : "Waiting for sender lock…");
 }
 
+// Some ABI 4 builds leave their last successful optical fit in diagnostics
+// after losing lock. Show totals but never describe stale phases as current.
+function currentDiagnostics(st, diag) {
+  if (!diag || (st.anchorsDetected >= 2 && diag.lockMode)) return diag;
+  return {
+    ...diag, lockMode: 0, cornerMask: 0, tilesVisible: 0, tilesCropped: 0, tilesGlared: 0,
+    hdrPhasesValid: 0, hdrPhase0Fseq: 0, hdrPhase1Fseq: 0, fseqDelta: 0,
+    hdrBandMask: 0, hdrTopOk: false, hdrMidOk: false, hdrBotOk: false,
+    activeResampleGrid: 0, reprojRmsPx: 0, glarePct: 0, stairMinDn: 0, stairMaxDn: 0,
+    levelDecodedFrame: [0, 0, 0, 0, 0, 0], levelSnrDb: [0, 0, 0, 0, 0, 0],
+    bandSnrDb: [0, 0, 0, 0], resampleDpwUs: 0, fecDecodeUs: 0,
+  };
+}
+
+
 function showGuidance(guidance) {
   const gBanner = el("rxGuidanceBanner");
   const gPill = el("rxGuidancePill");
@@ -660,13 +1271,15 @@ function showGuidance(guidance) {
     gBanner.classList.remove("hidden", "info", "ok", "warn", "alert");
     gBanner.classList.add(guidance.level || "info");
     gPill.textContent = guidance.pillText;
-    gSub.textContent = guidance.subText;
+    if (gSub.textContent !== guidance.subText) gSub.textContent = guidance.subText;
   }
 }
 
 function showSessionReset(feedback) {
+  clearScan(true);
   lastBeaconState = feedback;
-  resetReceiverUi();
+  refreshRxBeaconCanvas();
+  rxWarning = "Transfer reset after failed verification";
   rxResetNoticeUntil = performance.now() + 3000;
   showGuidance({
     level: "warn",
@@ -677,7 +1290,10 @@ function showSessionReset(feedback) {
 
 function updateReceiverHud(st, frameW, frameH, diagOverride = null, bstateOverride = null, manifestOverride = null, payloadOverride = null) {
   if (bstateOverride) lastBeaconState = bstateOverride;
-  el("rxBlocks").textContent = st.blocksNeeded
+  else if (receiver) lastBeaconState = receiver.feedback();
+  el("rxBlocks").textContent = st.blocksNeeded && st.uniqueBlocksCollected >= st.blocksNeeded && !st.transferComplete
+    ? st.blocksNeeded + " target reached · waiting for independent blocks"
+    : st.blocksNeeded
     ? `${st.uniqueBlocksCollected} / ${st.blocksNeeded} blocks`
     : `${st.uniqueBlocksCollected} blocks`;
   const permille = st.transferComplete
@@ -687,7 +1303,7 @@ function updateReceiverHud(st, frameW, frameH, diagOverride = null, bstateOverri
         : 0);
   el("rxProgress").value = permille;
 
-  const diag = diagOverride || (receiver ? receiver.diagnostics() : null);
+  const diag = currentDiagnostics(st, diagOverride || receiver?.diagnostics());
   const visPct = diag && diag.tilesTotal > 0
     ? Number(((100 * diag.tilesVisible) / diag.tilesTotal).toFixed(1))
     : 0;
@@ -695,11 +1311,11 @@ function updateReceiverHud(st, frameW, frameH, diagOverride = null, bstateOverri
     ? Number(((100 * diag.tilesCropped) / diag.tilesTotal).toFixed(1))
     : 0;
 
-  const profLabel = st.detectedDisplayProfile === AirgapDisplayProfile.FAST_IPS_OLED
+  const profLabel = !st.blocksNeeded ? "Waiting for header" : st.detectedDisplayProfile === AirgapDisplayProfile.FAST_IPS_OLED
     ? "Fast IPS/OLED"
     : "Universal";
   el("rxGeom").textContent = `${st.anchorsDetected} / 91 · ${visPct.toFixed(0)}% vis`;
-  el("rxPresetK1").textContent =
+  el("rxPresetK1").textContent = !diag?.lockMode ? "Searching for grid" :
     `5-Shell Bobcat (${diag?.activeResampleGrid || 64}×${diag?.activeResampleGrid || 64}) · ${profLabel}`;
   el("rxScaleHud").textContent = (st.anchorsDetected >= 1 || st.measuredPxPerTile > 4.0)
     ? `${st.measuredPxPerTile.toFixed(1)} px/tile · ${partialCropPct > 0 ? `Crop (${visPct.toFixed(0)}% vis / ${partialCropPct.toFixed(0)}% crop)` : "Full View (100%)"}`
@@ -728,31 +1344,32 @@ function updateReceiverHud(st, frameW, frameH, diagOverride = null, bstateOverri
       `DN ${diag.stairMinDn.toFixed(0)}..${diag.stairMaxDn.toFixed(0)}${dnWarn} · glare ${diag.glarePct.toFixed(1)}% · ` +
       `Collar SNR ${st.meanPilotSnrDb.toFixed(1)} dB · α=${st.estimatedBlendAlpha.toFixed(2)} β=${st.estimatedGhostBeta.toFixed(2)}`;
 
+    if (!diag.lockMode) {
+      el("diagAnchors").textContent = "No current grid lock";
+      el("diagHeaders").textContent = el("diagBands").textContent = "—";
+    }
+    el("diagRejects").textContent = String(diag.levelRejectedTotal[0]);
     const shellSnrDb = {};
     const shellDecodedFrame = {};
     const shellDecodedTotal = {};
     const shellRejectedTotal = {};
-    const hasPerShellRej = (
-      (diag.levelRejectedTotal[1] || 0) +
-      (diag.levelRejectedTotal[2] || 0) +
-      (diag.levelRejectedTotal[3] || 0) +
-      (diag.levelRejectedTotal[4] || 0) +
-      (diag.levelRejectedTotal[5] || 0)
-    ) > 0;
+    const hasPerShellRej = true;
     for (let lv = 0; lv < 5; lv++) {
       const snrVal = diag.levelSnrDb[lv] > 0.05 ? Number(diag.levelSnrDb[lv].toFixed(2)) : 0;
-      const rejVal = hasPerShellRej ? (diag.levelRejectedTotal[lv + 1] >>> 0) : 0;
+      const rejVal = hasPerShellRej ? (diag.levelRejectedTotal[lv + 1] >>> 0) : null;
       el(`dSnr${lv}`).textContent = snrVal > 0 ? snrVal.toFixed(1) : "—";
       el(`dDec${lv}`).textContent = `${diag.levelDecodedFrame[lv]}/${diag.levelDecodedTotal[lv]}`;
-      el(`dRej${lv}`).textContent = String(rejVal);
+      el(`dRej${lv}`).textContent = rejVal === null ? "—" : String(rejVal);
       shellSnrDb[SHELL_KEYS[lv]] = snrVal;
       shellDecodedFrame[SHELL_KEYS[lv]] = diag.levelDecodedFrame[lv];
       shellDecodedTotal[SHELL_KEYS[lv]] = diag.levelDecodedTotal[lv];
       shellRejectedTotal[SHELL_KEYS[lv]] = rejVal;
     }
 
+    const activeTrack = camStream?.getVideoTracks?.()[0];
+    const trackInfo = summarizeCameraTrack(activeTrack, rxVideoInputCount, activeCameraSlot(activeTrack));
     lastDiagSnapshot = {
-      version: airgapMod ? airgapMod.versionString() : "1.0.0",
+      version: airgapMod.versionString(),
       ts: new Date().toISOString(),
       ua: navigator.userAgent,
       cam: {
@@ -760,9 +1377,14 @@ function updateReceiverHud(st, frameW, frameH, diagOverride = null, bstateOverri
         frameH,
         sourceW: el("camVideo")?.videoWidth || 0,
         sourceH: el("camVideo")?.videoHeight || 0,
-        scheduling: typeof el("camVideo")?.requestVideoFrameCallback === "function" ? "video" : "animation",
+        scheduling: rxFramePacer.source,
         dynamicMaxAxis: rxUseFullAxis ? MAX_CAMERA_AXIS : ADAPTIVE_AXES[rxAxisIdx],
         roi: rxRoi?.active ? { sx: rxRoi.sx, sy: rxRoi.sy, sw: rxRoi.sw, sh: rxRoi.sh } : null,
+        roiDisabledForSession: rxRoiDisabledForSession,
+        trackLabel: trackInfo.label,
+        trackSettings: trackInfo.settings,
+        trackCapabilities: trackInfo.capabilities,
+        videoInputCount: trackInfo.videoInputCount,
         fps: Number(rxEmaFps.toFixed(1)),
         grabMs: Number(rxEmaGrabMs.toFixed(2)),
         wasmMs: Number(rxEmaWasmMs.toFixed(2)),
@@ -819,12 +1441,27 @@ function updateReceiverHud(st, frameW, frameH, diagOverride = null, bstateOverri
 
   const nowMs = performance.now();
   const stuckInfo = rxStuckTracker.update(st, diag, nowMs);
+  if (lastDiagSnapshot) {
+    lastDiagSnapshot.progress = stuckInfo;
+    const last = rxHistory[rxHistory.length - 1];
+    if (!last || nowMs - last.ms >= 200 || st.transferComplete || last.reason !== stuckInfo.reason) {
+      rxHistory.push({ ms: Math.round(nowMs), reason: stuckInfo.reason,
+        mask: diag.hdrPhasesValid, even: diag.hdrPhasesValid & 1 ? diag.hdrPhase0Fseq : null,
+        odd: diag.hdrPhasesValid & 2 ? diag.hdrPhase1Fseq : null, delta: diag.hdrPhasesValid ? diag.fseqDelta : null,
+        blocks: st.uniqueBlocksCollected, rejected: st.unitsMacRejected,
+        anchors: st.anchorsDetected, tiles: st.tilesVisible, alpha: +st.estimatedBlendAlpha.toFixed(2) });
+      if (rxHistory.length > 48) rxHistory.shift();
+    }
+  }
+  if (nowMs >= rxResetNoticeUntil || st.transferComplete) rxWarning = stuckInfo.reason || "";
   const viewportProj = (st.anchorsDetected >= 3)
     ? projectViewportOntoDisplay(st.cornersXY, frameW, frameH, diag)
     : null;
   const guidance = computeReceiverGuidance(st, diag, stuckInfo, rxZeroLockStreak, viewportProj);
 
-  if (nowMs >= rxResetNoticeUntil || st.transferComplete) showGuidance(guidance);
+  if (st.transferComplete || (nowMs >= rxResetNoticeUntil && !warnOnStaleCamera(nowMs))) {
+    showGuidance(guidance);
+  }
   const vfFooter = el("rxViewfinderFooter");
   const vfProg = el("rxVfProgress");
   const vfAim = el("rxVfAim");
@@ -832,9 +1469,7 @@ function updateReceiverHud(st, frameW, frameH, diagOverride = null, bstateOverri
   if (vfFooter && vfProg && vfHint) {
     vfFooter.classList.remove("hidden");
     vfProg.textContent = guidance.progressLabel;
-    vfHint.textContent = st.transferComplete
-      ? "SHA-256 verified — ready below!"
-      : "Verified preview & download link appear at 100%";
+    vfHint.textContent = guidance.autoSaveHint;
     if (vfAim) {
       const ar = guidance?.arrows;
       const syms = [];
@@ -890,6 +1525,7 @@ function updateReceiverHud(st, frameW, frameH, diagOverride = null, bstateOverri
       `Verified ${dlName} (${payload.byteLength} B · SHA-256 ${hexShort(man.sha256)})`;
     const dlBox = el("rxDownloadBox");
     dlBox.classList.remove("hidden");
+    el("rxViewfinderWrap")?.classList.add("hidden");
     if (camStream || rxRunning) {
       stopCamera(imgMime ? "Complete · Image Decoded" : "Complete");
     } else {
@@ -910,11 +1546,7 @@ function updateReceiverHud(st, frameW, frameH, diagOverride = null, bstateOverri
     }
     if (rxAutoDownloadedGen !== finishGen) {
       rxAutoDownloadedGen = finishGen;
-      try {
-        dlBox.scrollIntoView({ behavior: "smooth", block: "nearest" });
-      } catch {
-        // Ignore if smooth scrollIntoView is unsupported
-      }
+      revealRxView(rxDownloadUrl);
     }
   }
 }
@@ -1003,10 +1635,27 @@ function updateReceiverMiniMap(st, diag, stuckInfo, viewportProj, guidance) {
 }
 
 function updateNativeDisplayRoi(st, diag, vw, vh, sx, sy, sw, sh, cw, ch) {
+  if (rxRoiDisabledForSession) {
+    rxRoi = null;
+    return;
+  }
+  const roiGuard = checkRoiSubRectDegradation(
+    Boolean(rxRoi?.active), rxRoiPreAnchors, st.anchorsDetected, rxRoiDegradedStreak
+  );
+  rxRoiDegradedStreak = roiGuard.streak;
+  if (roiGuard.disableForSession) {
+    rxRoi = null;
+    rxRoiPreAnchors = 0;
+    rxRoiDegradedStreak = 0;
+    rxRoiDisabledForSession = true;
+    return;
+  }
+
   if (st.anchorsDetected < 4) {
     rxRoiUnlockStreak += 1;
     if (rxRoiUnlockStreak >= 2) {
       rxRoi = null;
+      rxRoiPreAnchors = 0;
     }
     return;
   }
@@ -1015,6 +1664,7 @@ function updateNativeDisplayRoi(st, diag, vw, vh, sx, sy, sw, sh, cw, ch) {
   if (!diag || diag.tilesCropped > 20 || st.anchorsDetected < 56) {
     if (rxRoi?.active && diag && diag.tilesCropped > 40) {
       rxRoi = null;
+      rxRoiPreAnchors = 0;
     }
     return;
   }
@@ -1051,6 +1701,7 @@ function updateNativeDisplayRoi(st, diag, vw, vh, sx, sy, sw, sh, cw, ch) {
 
   if (nsw * nsh >= 0.72 * vw * vh) {
     rxRoi = null;
+    rxRoiPreAnchors = 0;
     return;
   }
 
@@ -1067,39 +1718,26 @@ function updateNativeDisplayRoi(st, diag, vw, vh, sx, sy, sw, sh, cw, ch) {
       return;
     }
   }
+  if (!rxRoi?.active) {
+    rxRoiPreAnchors = st.anchorsDetected >>> 0;
+    rxRoiDegradedStreak = 0;
+  }
   rxRoi = { active: true, vw, vh, sx: nx0, sy: ny0, sw: Math.min(vw - nx0, nsw), sh: Math.min(vh - ny0, nsh) };
 }
 
-function armVideoFrameCallback(video, gen) {
-  if (!video || typeof video.requestVideoFrameCallback !== "function") return;
-  const onVideoFrame = () => {
-    if (!rxRunning || gen !== rxCamGen) return;
-    rxFramePacer.notifyRvfcFrame();
-    arm();
-  };
-  const arm = () => {
-    try {
-      video.requestVideoFrameCallback(onVideoFrame);
-    } catch {
-      // Some mobile tracks expose the method but reject registration.
-      // Keep the animation loop polling the media clock.
-    }
-  };
-  arm();
-}
-
 function rxCameraLoop() {
-  if (!rxRunning || !camStream) return;
+  if (!rxRunning || rxMainPaused || !camStream) return;
   try {
     const video = el("camVideo");
     if (video.readyState >= 2 && video.videoWidth > 0 && video.videoHeight > 0) {
       const useWorker = Boolean(rxWorker && rxWorkerReady && !rxWorkerFallback);
       const pace = rxFramePacer.poll(video, performance.now(), useWorker && rxWorkerBusy);
+      if (rxPreviewAttempt && activePreview(video) && rxFramePacer.lastPresentationMs !== null) rxPreviewAttempt = null;
       if (pace.droppedDelta > 0) {
         rxWorkerDroppedFrames += pace.droppedDelta;
       }
       if (!pace.shouldGrab) {
-        if (rxRunning) requestAnimationFrame(rxCameraLoop);
+        scheduleCamera();
         return;
       }
 
@@ -1132,7 +1770,8 @@ function rxCameraLoop() {
       const img = ctx.getImageData(0, 0, cw, ch);
       const tGrab1 = performance.now();
       const grabMs = tGrab1 - tGrab0;
-      const camMeta = { vw, vh, sx, sy, sw, sh, cw, ch, useRoi };
+      const camMeta = { vw, vh, sx, sy, sw, sh, cw, ch, useRoi, videoToken: rxVideoToken,
+        presentationMs: activePreview(video) ? rxFramePacer.lastPresentationMs : null };
 
       if (useWorker) {
         // getImageData() returns a fresh ArrayBuffer; transfer ownership directly without an extra JS memcpy.
@@ -1150,6 +1789,7 @@ function rxCameraLoop() {
           [buf]
         );
         rxWorkerBusy = true;
+        rxBusySince = performance.now();
       } else {
         if (!receiver || cw > rxCapW || ch > rxCapH) {
           ensureReceiver(MAX_CAMERA_AXIS, MAX_CAMERA_AXIS);
@@ -1157,20 +1797,28 @@ function rxCameraLoop() {
         const u8 = new Uint8Array(img.data.buffer, img.data.byteOffset, img.data.byteLength);
         const st = receiver.ingestFrame(u8, cw, ch, AirgapPixelFormat.RGBA8);
         const wasmMs = performance.now() - tGrab1;
+        // Time spent in synchronous WASM is not a missed animation callback.
+        rxLoopMs = performance.now();
         handleDecodedCameraFrame(st, receiver.diagnostics(), receiver.feedback(), grabMs, wasmMs, camMeta);
+        rxFrameErrors = 0;
+        if (rxRunning && !st.transferComplete && wasmMs > 5000) pauseMainDecode();
       }
     } else {
       setCamHud(`Waiting for video (state ${video.readyState})…`);
     }
   } catch (err) {
     if (err?.status === AirgapStatus.ERR_CORRUPT_PAYLOAD && receiver) {
-      receiver.reset();
-      showSessionReset(receiver.feedback());
+      try {
+        receiver.reset();
+        showSessionReset(receiver.feedback());
+      } catch (resetError) {
+        decoderFailure(resetError.message || String(resetError), resetError.status);
+      }
     } else {
-      setCamHud(`Error: ${err?.message || String(err)}`);
+      decoderFailure(err.message || String(err), err.status, true);
     }
   }
-  if (rxRunning) requestAnimationFrame(rxCameraLoop);
+  scheduleCamera();
 }
 
 function detectInitialReceiveMode() {
@@ -1214,6 +1862,7 @@ function renderReceiveQrCard() {
 }
 
 async function loadSecretPhoto({ auto = false } = {}) {
+  if (!auto) forgetSender();
   if (auto) {
     if (secretPhotoAutoLoaded || currentPayload || fileLoadGen !== 0) {
       return;
@@ -1227,6 +1876,7 @@ async function loadSecretPhoto({ auto = false } = {}) {
     const buf = new Uint8Array(await resp.arrayBuffer());
     if (myGen !== fileLoadGen) return;
     if (auto && currentPayload) return;
+    demoPayload = buf;
     loadPayloadBytes(buf, fitManifestFilename("secret-photo.jpg"));
   } catch {
     if (myGen !== fileLoadGen) return;
@@ -1238,6 +1888,7 @@ async function loadSecretPhoto({ auto = false } = {}) {
 }
 
 function activateTab(mode, { primed = false } = {}) {
+  rxViewIntent = null;
   const isSend = mode !== "recv";
   activeMode = isSend ? "send" : "recv";
   const sendBtn = el("tabSendBtn");
@@ -1275,15 +1926,19 @@ window.addEventListener("hashchange", () => {
 async function handleSelectedFile(f) {
   if (!f) return;
   const myGen = ++fileLoadGen;
-  pauseTxFountain();
+  forgetSender();
   if (typeof f.size === "number" && f.size > MAX_TRANSFER_BYTES) {
     const info = el("txFileInfo");
     if (info) info.textContent = `File exceeds 32 MiB limit (${(f.size / 1048576).toFixed(1)} MiB)`;
     return;
   }
-  const buf = new Uint8Array(await f.arrayBuffer());
-  if (myGen !== fileLoadGen) return;
-  loadPayloadBytes(buf, fitManifestFilename(f.name));
+  try {
+    const buf = new Uint8Array(await f.arrayBuffer());
+    if (myGen !== fileLoadGen) return;
+    loadPayloadBytes(buf, fitManifestFilename(f.name));
+  } catch (err) {
+    if (myGen === fileLoadGen) el("txFileInfo").textContent = "Unable to read file · " + err.message;
+  }
 }
 
 el("fileInput").addEventListener("change", async (ev) => {
@@ -1310,11 +1965,7 @@ dropZone.addEventListener("drop", async (ev) => {
 el("txBeaconCamBtn").addEventListener("click", async () => {
   const myGen = ++txBeaconGen;
   if (txBeaconEnabled || txBeaconStream) {
-    txBeaconEnabled = false;
-    txBeaconStream?.getTracks().forEach((t) => t.stop());
-    txBeaconStream = null;
-    el("txBeaconCamBtn").textContent = "Enable 2-Laptop Beacon Cam";
-    el("txBeaconHud").textContent = "1-Way Open-Loop";
+    closeBeaconCamera();
     if (currentPayload) loadPayloadBytes(currentPayload, currentFilename);
     return;
   }
@@ -1337,131 +1988,171 @@ el("txBeaconCamBtn").addEventListener("click", async () => {
       return;
     }
     txBeaconEnabled = true;
-    el("txBeaconCamBtn").textContent = "Disable 2-Laptop Beacon Cam";
+    setButtonText("txBeaconCamBtn", "Disable 2-Laptop Beacon Cam");
     el("txBeaconHud").textContent = "Scanning for Return Beacon…";
     if (currentPayload) loadPayloadBytes(currentPayload, currentFilename);
   } catch (err) {
+    if (myGen !== txBeaconGen) return;
+    closeBeaconCamera();
     el("txBeaconHud").textContent = `Beacon Cam Error: ${err?.message || String(err)}`;
   }
 });
 
-el("txToggleBtn").addEventListener("click", () => {
-  if (txRunning) {
-    pauseTxFountain();
-  } else {
-    startTxFountain();
+el("txToggleBtn").addEventListener("click", ev => {
+  if (!sender || !acceptToggle(ev)) return;
+  if (txRunning) pauseTxFountain();
+  else startTxFountain();
+});
+
+el("txPausedOverlay").addEventListener("click", startTxFountain);
+function pauseFromPattern(ev) {
+  if (txRunning && (ev?.detail || 0) < 2 && performance.now() - txJustStartedMs >= 350) pauseTxFountain();
+}
+el("txCanvas").addEventListener("click", pauseFromPattern);
+el("txLiveBadge").addEventListener("click", pauseFromPattern);
+
+el("fullscreenBtn").addEventListener("click", async () => {
+  try {
+    if (dropZone.requestFullscreen) await dropZone.requestFullscreen();
+    else if (dropZone.webkitRequestFullscreen) await dropZone.webkitRequestFullscreen();
+    else throw new Error();
+  } catch {
+    el("txBeaconHud").textContent = "Fullscreen unavailable. Use landscape and keep this tab visible.";
   }
 });
 
-el("txPausedOverlay")?.addEventListener("click", (ev) => {
-  ev.stopPropagation();
-  startTxFountain();
-});
-
-el("txPausedOverlay")?.addEventListener("keydown", (ev) => {
-  if (ev.key === "Enter" || ev.key === " ") {
-    ev.preventDefault();
-    startTxFountain();
-  }
-});
-
-el("txCanvas").addEventListener("click", () => {
-  if (!sender || (txRunning && performance.now() - txStartMs < 350)) return;
-  if (txRunning) {
-    pauseTxFountain();
-  } else {
-    startTxFountain();
-  }
-});
-
-el("fullscreenBtn").addEventListener("click", () => {
-  const wrap = el("dropZone") || el("txCanvas");
-  if (wrap.requestFullscreen) {
-    wrap.requestFullscreen();
-  } else if (wrap.webkitRequestFullscreen) {
-    wrap.webkitRequestFullscreen();
-  }
-});
-
-el("camStartBtn").addEventListener("click", async () => {
-  const myGen = ++rxCamGen;
-  clearRxImagePreview();
-  if (camStream) {
-    camStream.getTracks().forEach((t) => t.stop());
-    camStream = null;
-  }
-  rxRunning = false;
-  rxWorkerBusy = false;
-  rxWorkerDroppedFrames = 0;
-  lastDiagSnapshot = null;
-  rxZeroLockStreak = 0;
-  rxUseFullAxis = false;
-  rxAxisIdx = 0;
-  rxSlowStreak = 0;
-  rxFastStreak = 0;
-  rxRoi = null;
-  rxRoiUnlockStreak = 0;
+el("camStartBtn").addEventListener("click", async ev => {
+  const now = performance.now();
+  if (rxDownloadUrl && ev?.detail && (ev.detail > 1 || now - rxLastStartTap < 450)) return;
+  if (ev?.detail) rxLastStartTap = now;
+  stopCamera("");
+  clearScan();
+  movedStart = null;
+  rxViewIntent = { at: now, scroll: window.scrollY,
+    startBox: ev?.detail ? el("camStartBtn")?.getBoundingClientRect?.() : null };
+  const gen = rxCamGen;
   el("camStartBtn").disabled = true;
   el("camStopBtn").disabled = false;
   setCamHud("Opening camera…");
-
+  let playTimer;
   try {
+    if (!navigator.mediaDevices?.getUserMedia) {
+      throw new Error("Use an HTTPS page in a browser with camera access.");
+    }
     const stream = await navigator.mediaDevices.getUserMedia({
-      video: {
-        facingMode: { ideal: "environment" },
-        width: { ideal: 1920 },
-        height: { ideal: 1080 },
-        frameRate: { ideal: 60, max: 60 },
-      },
+      video: buildCameraVideoConstraints({
+        ua: navigator?.userAgent,
+        uaDataMobile: navigator?.userAgentData?.mobile,
+        deviceId: null,
+      }),
       audio: false,
     });
-    if (myGen !== rxCamGen) {
-      stream.getTracks().forEach((t) => t.stop());
+    if (gen !== rxCamGen) {
+      stream.getTracks().forEach(t => t.stop());
+      return;
+    }
+    const track = stream.getVideoTracks?.()[0];
+    await applySafeContinuousFocus(track);
+    if (gen !== rxCamGen) {
+      stream.getTracks().forEach(t => t.stop());
       return;
     }
     camStream = stream;
-    const video = el("camVideo");
-    video.srcObject = stream;
-    await video.play();
-    if (myGen !== rxCamGen) {
-      stream.getTracks().forEach((t) => t.stop());
+    await refreshCameraDevices(track);
+    if (gen !== rxCamGen) {
       if (camStream === stream) camStream = null;
+      stream.getTracks().forEach(t => t.stop());
       return;
     }
-    const initW = Math.min(MAX_CAMERA_AXIS, video.videoWidth || MAX_CAMERA_AXIS);
-    const initH = Math.min(MAX_CAMERA_AXIS, video.videoHeight || MAX_CAMERA_AXIS);
-    if (rxWorker && rxWorkerReady && !rxWorkerFallback) {
-      rxWorker.postMessage({ type: "ensure", maxW: initW, maxH: initH });
-      rxWorker.postMessage({ type: "reset" });
-    } else {
-      ensureReceiver(initW, initH);
+    const video = el("camVideo");
+    video.srcObject = stream;
+    await Promise.race([video.play(), new Promise((_, reject) => {
+      playTimer = setTimeout(() => reject(new Error("Video playback timed out.")), 8000);
+    })]);
+    if (gen === rxCamGen) {
+      await beginScan(gen);
+      syncLensSwitchButton();
     }
-    el("rxDownloadBox").classList.add("hidden");
-    rxStuckTracker.reset();
-    rxFramePacer.reset();
-    rxWorkerDroppedFrames = 0;
-    rxLastFrameMs = 0;
-    rxEmaFps = 0;
-    rxEmaGrabMs = 0;
-    rxEmaWasmMs = 0;
-    rxEmaLockedWasmMs = 0;
-    rxEmaUnlockedWasmMs = 0;
-    rxResetNoticeUntil = 0;
-    rxRunning = true;
-    armVideoFrameCallback(video, myGen);
-    requestAnimationFrame(rxCameraLoop);
   } catch (err) {
-    if (myGen === rxCamGen) {
-      rxRunning = false;
-      el("camStartBtn").disabled = false;
-      el("camStopBtn").disabled = true;
-      setCamHud(`Camera error: ${err?.message || String(err)}`);
-    }
+    if (gen !== rxCamGen) return;
+    const denied = err.name === "NotAllowedError";
+    failScan(denied ? "Camera permission denied" : "Camera could not start",
+      denied ? "Allow camera access in this browser, then tap Start Camera." : String(err.message || err));
+  } finally {
+    clearTimeout(playTimer);
   }
 });
 
 el("camStopBtn").addEventListener("click", () => {
-  stopCamera("Stopped");
+  stopCamera("Stopped · Start Camera begins a new scan");
+});
+
+el("camLensBtn")?.addEventListener("click", async () => {
+  if (!rxRunning || rxSwitchingLens || rxCameraCandidates.length < 2) return;
+  rxSwitchingLens = true;
+  syncLensSwitchButton();
+  const gen = rxCamGen;
+  const curTrack = camStream?.getVideoTracks?.()[0];
+  const curSlot = activeCameraSlot(curTrack);
+  const nextDev = rxCameraCandidates[(curSlot + 1 + rxCameraCandidates.length) % rxCameraCandidates.length];
+  const blocks = lastDiagSnapshot?.wirehair?.uniqueBlocks ?? rxStuckTracker.lastBlocks;
+
+  cancelCameraCallbacks();
+  const video = el("camVideo");
+  try { video.pause?.(); } catch { /* Ignore pause error on detached stream. */ }
+  const oldStream = camStream;
+  camStream = null;
+  video.srcObject = null;
+  oldStream?.getTracks().forEach(t => t.stop());
+  setCamHud("Switching camera lens…");
+
+  let playTimer;
+  try {
+    // Allow multi-camera Android Camera2 HAL to release the previous sensor before opening the next lens.
+    await new Promise(r => setTimeout(r, 100));
+    if (gen !== rxCamGen || !rxRunning) return;
+    const stream = await navigator.mediaDevices.getUserMedia({
+      video: buildCameraVideoConstraints({
+        ua: navigator?.userAgent,
+        uaDataMobile: navigator?.userAgentData?.mobile,
+        deviceId: nextDev.deviceId,
+      }),
+      audio: false,
+    });
+    if (gen !== rxCamGen || !rxRunning) {
+      stream.getTracks().forEach(t => t.stop());
+      return;
+    }
+    const nextTrack = stream.getVideoTracks?.()[0];
+    await applySafeContinuousFocus(nextTrack);
+    if (gen !== rxCamGen || !rxRunning) {
+      stream.getTracks().forEach(t => t.stop());
+      return;
+    }
+    camStream = stream;
+    rxActiveDeviceId = nextDev.deviceId;
+    rxRoi = null;
+    rxRoiPreAnchors = 0;
+    rxRoiDegradedStreak = 0;
+    rxRoiUnlockStreak = 0;
+    video.srcObject = stream;
+    await Promise.race([video.play(), new Promise((_, reject) => {
+      playTimer = setTimeout(() => reject(new Error("Video playback timed out.")), 8000);
+    })]);
+    if (gen !== rxCamGen || !rxRunning) return;
+    await refreshCameraDevices(nextTrack);
+    rxPreviewRecovery = { blocks, observed: false, gained: false };
+    showRxWarning("Switched camera lens", "Your collected blocks are still here.");
+    armCameraCallbacks();
+  } catch (err) {
+    if (gen === rxCamGen) {
+      failScan("Camera switch failed", "Start Camera to reconnect. " + String(err?.message || err));
+    }
+  } finally {
+    clearTimeout(playTimer);
+    rxSwitchingLens = false;
+    syncLensSwitchButton();
+  }
 });
 
 el("rxBeaconToggleBtn").addEventListener("click", () => {
@@ -1471,57 +2162,89 @@ el("rxBeaconToggleBtn").addEventListener("click", () => {
     ? "Hide 2-Laptop Return Beacon"
     : "Show 2-Laptop Return Beacon";
   if (rxBeaconVisible) {
-    if (!receiver && !lastBeaconState && airgapMod) ensureReceiver(MAX_CAMERA_AXIS, MAX_CAMERA_AXIS);
+    if (!receiver && !lastBeaconState && airgapMod && rxWorkerFallback) ensureReceiver();
     refreshRxBeaconCanvas();
   }
 });
 
-el("rxResetBtn").addEventListener("click", () => {
-  clearRxImagePreview();
-  if (rxRunning) ++rxCamGen;
-  receiver?.reset();
-  if (rxWorker && rxWorkerReady) {
-    rxWorker.postMessage({ type: "reset" });
+el("rxResetBtn").addEventListener("click", async () => {
+  const running = rxRunning;
+  if (rxWorkerBusy && rxWorker?.terminate) retireRxWorker("Reset during decode");
+  if (running) {
+    ++rxCamGen;
+    rxRunning = false;
+    cancelCameraCallbacks();
+    clearInterval(rxWatch);
+    rxWatch = null;
+  } else {
+    stopCamera("Reset · tap Start Camera");
   }
-  resetReceiverUi();
-  if (rxRunning) armVideoFrameCallback(el("camVideo"), rxCamGen);
+  clearScan();
+  if (running) {
+    await beginScan(rxCamGen);
+  } else if (rxWorkerReady) {
+    try {
+      rxWorker.postMessage({ type: "reset", gen: rxCamGen });
+    } catch (err) {
+      retireRxWorker(err.message);
+    }
+  }
 });
 
-function resetReceiverUi() {
-  rxResetNoticeUntil = 0;
-  rxWorkerBusy = false;
-  lastDiagSnapshot = null;
-  rxZeroLockStreak = 0;
-  rxUseFullAxis = false;
-  rxAxisIdx = 0;
-  rxSlowStreak = 0;
-  rxFastStreak = 0;
-  rxRoi = null;
-  rxRoiUnlockStreak = 0;
-  rxEmaLockedWasmMs = 0;
-  rxEmaUnlockedWasmMs = 0;
-  rxWorkerDroppedFrames = 0;
-  rxStuckTracker.reset();
-  rxFramePacer.reset();
-  el("rxDownloadBox").classList.add("hidden");
-  el("rxGuidanceBanner")?.classList.add("hidden");
-  el("rxViewfinderFooter")?.classList.add("hidden");
-  el("rxProgress").value = 0;
-  el("rxBlocks").textContent = "0 blocks";
-  refreshRxBeaconCanvas();
-}
-
+let scanHidden = document.hidden;
 document.addEventListener("visibilitychange", () => {
+  rxViewIntent = null;
+  if (txRunning) {
+    clearTxFrame();
+    restartTxClock();
+  }
   rxStuckTracker.reset();
-  rxFramePacer.reset();
+  const changed = scanHidden !== document.hidden;
+  scanHidden = document.hidden;
+  if (!changed || !rxRunning || scanHidden) rxFramePacer.reset();
+  if (changed && rxRunning) {
+    if (rxBusySince !== null) rxBusySince = performance.now();
+    armCameraCallbacks();
+  }
 });
+
+function scanSnapshot() {
+  const now = performance.now();
+  const age = t => t === null ? null : Math.max(0, Math.round(now - t));
+  const track = camStream?.getVideoTracks?.()[0];
+  const trackInfo = summarizeCameraTrack(track, rxVideoInputCount, activeCameraSlot(track));
+  const { width, height, frameRate, facingMode } = trackInfo.settings;
+  return {
+    ...(lastDiagSnapshot || { status: "no_frames_yet" }),
+    copied: new Date().toISOString(),
+    patternId,
+    pageBuild: PAGE_BUILD,
+    live: {
+      running: rxRunning, hidden: document.hidden, warning: rxWarning, mainPaused: rxMainPaused,
+      workerBusyMs: age(rxBusySince), lastResultMsAgo: age(rxLastFrameMs || null),
+      lastCameraAdvanceMsAgo: age(rxFramePacer.lastAdvanceMs), source: rxFramePacer.source,
+      lastPresentationMsAgo: age(rxFramePacer.lastPresentationMs),
+      video: { paused: el("camVideo").paused, readyState: el("camVideo").readyState },
+      track: {
+        width, height, frameRate, facingMode,
+        label: trackInfo.label,
+        muted: track?.muted,
+        state: track?.readyState,
+        videoInputCount: trackInfo.videoInputCount,
+        settings: trackInfo.settings,
+        capabilities: trackInfo.capabilities,
+      },
+      roiDisabledForSession: rxRoiDisabledForSession,
+      workerError: rxWorkerError, droppedBusyFrames: rxWorkerDroppedFrames,
+    },
+    recent: rxHistory,
+  };
+}
 
 el("copyDiagBtn").addEventListener("click", async (ev) => {
   ev.preventDefault();
   ev.stopPropagation();
-  const text = lastDiagSnapshot
-    ? JSON.stringify(lastDiagSnapshot, null, 2)
-    : JSON.stringify({ status: "no_frames_yet", ts: new Date().toISOString() }, null, 2);
+  const text = JSON.stringify(scanSnapshot(), null, 2);
   const btn = el("copyDiagBtn");
   const fb = el("diagCopyFallback");
   try {
@@ -1545,7 +2268,7 @@ el("copyDiagBtn").addEventListener("click", async (ev) => {
 el("loopbackBtn").addEventListener("click", () => {
   if (!airgapMod) return;
   stopCamera("");
-  clearRxImagePreview();
+  clearScan();
   let lbBytes = currentPayload;
   let lbName = currentPayload ? currentFilename : "loopback.bin";
   if (!lbBytes || lbBytes.byteLength === 0 || lbBytes.byteLength > 262144) {
@@ -1605,4 +2328,4 @@ if (detectInitialReceiveMode()) {
 } else {
   activateTab("send");
 }
-initWasm();
+initWasm().catch(err => { el("wasmBadge").textContent = "Startup failed · " + err.message; });

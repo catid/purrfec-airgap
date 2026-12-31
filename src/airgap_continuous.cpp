@@ -470,6 +470,7 @@ struct ContinuousPersistent {
   bool     has_last_fseq;
   bool     epoch_confirmed;
   bool     has_ref_full_fseq;
+  bool     require_descriptor;
   uint32_t ref_full_fseq;
   uint32_t last_fseq;
   uint32_t consec_zero_dec;
@@ -1149,8 +1150,10 @@ static void detect_bullseyes_on_plane(
     RawPeak *bkt = p1.raw_peaks + b * kBucketCap;
     bkt[num_raw_b[b]++] = RawPeak{bx_u, by_u, r3_u, 0u, din};
     if (num_raw_b[b] == kBucketCap) {
-      std::nth_element(bkt, bkt + per_bkt_keep, bkt + kBucketCap, peak_gt);
-      bkt_floor[b] = bkt[per_bkt_keep - 1u].d_in;
+      // Only the pivot is in sorted position. The retained prefix can be unordered.
+      RawPeak *const cutoff = bkt + (per_bkt_keep - 1u);
+      std::nth_element(bkt, cutoff, bkt + kBucketCap, peak_gt);
+      bkt_floor[b] = cutoff->d_in;
       num_raw_b[b] = per_bkt_keep;
     }
   };
@@ -3122,7 +3125,8 @@ __attribute__((noinline)) static bool acquire_or_track_far_collar_homography(
     bool have_seed_H, const double seed_H[9],
     ContinuousTransientHdr &tr,
     double H_out[9], float res_dx_out[kNumHubs], float res_dy_out[kNumHubs],
-    float &out_est_tile, uint32_t &out_num_idx, double &out_rms_px) noexcept {
+    float &out_est_tile, uint32_t &out_num_idx, double &out_rms_px,
+    uint32_t min_accepted = 20u) noexcept {
   if (w < 160u || h < 120u || w > 600u || h > 360u) return false;
 
   static constexpr float kDispCX[4] = {0.0f, 1664.0f, 1664.0f, 0.0f};
@@ -3364,10 +3368,9 @@ __attribute__((noinline)) static bool acquire_or_track_far_collar_homography(
   const float est_t = 0.5f * (std::hypot(p1x - p0x, p1y - p0y) + std::hypot(p2x - p0x, p2y - p0y));
   if (!(est_t >= 7.5f && est_t <= 26.0f)) return false;
 
-  std::memset(res_dx_out, 0, kNumHubs * sizeof(float));
-  std::memset(res_dy_out, 0, kNumHubs * sizeof(float));
-  std::memset(tr.hub_detected, 0, sizeof(tr.hub_detected));
-
+  // A probe can lose to an existing fit. Keep its hub list and mask intact
+  // until we know this projection is acceptable. clean_nodes is scratch.
+  static_assert(kNumHubs <= sizeof(tr.clean_nodes) / sizeof(tr.clean_nodes[0]));
   uint32_t n_idx = 0u;
   const float max_x = static_cast<float>(w) - 3.0f;
   const float max_y = static_cast<float>(h) - 3.0f;
@@ -3385,11 +3388,20 @@ __attribute__((noinline)) static bool acquire_or_track_far_collar_homography(
       ih.cy = cv;
       ih.l_black = 0.35f;
       ih.l_white = 0.65f;
-      tr.idx_nodes[n_idx++] = ih;
-      tr.hub_detected[hv * kHubsX + hu] = 1u;
+      tr.clean_nodes[n_idx++] = ih;
     }
   }
-  if (n_idx < 20u) return false;
+  if (n_idx < 20u || n_idx < min_accepted) return false;
+
+  std::memset(res_dx_out, 0, kNumHubs * sizeof(float));
+  std::memset(res_dy_out, 0, kNumHubs * sizeof(float));
+  std::memset(tr.hub_detected, 0, sizeof(tr.hub_detected));
+  std::memcpy(tr.idx_nodes, tr.clean_nodes, n_idx * sizeof(IndexedHub));
+  for (uint32_t i = 0u; i < n_idx; ++i) {
+    const IndexedHub &h_node = tr.idx_nodes[i];
+    tr.hub_detected[static_cast<uint32_t>(h_node.v) * kHubsX +
+                    static_cast<uint32_t>(h_node.u)] = 1u;
+  }
 
   std::memcpy(H_out, best_H, sizeof(best_H));
   out_est_tile = est_t;
@@ -3845,7 +3857,7 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
     double rms_up = 0.0;
     if (acquire_or_track_far_collar_homography(
             lin_q12, width, height, /*have_seed_H=*/true, H_loc,
-            tr, H_up, res_dx_up, res_dy_up, tile_up, n_up, rms_up) &&
+            tr, H_up, res_dx_up, res_dy_up, tile_up, n_up, rms_up, num_idx + 1u) &&
         n_up > num_idx) {
       std::memcpy(H_loc, H_up, sizeof(H_loc));
       std::memcpy(tr.hub_res_dx, res_dx_up, sizeof(tr.hub_res_dx));
@@ -3904,6 +3916,9 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
   }
 
   ContinuousPersistent &ps = *ps_cand;
+  const uint32_t entry_ref = ps.ref_full_fseq;
+  const bool had_reference = ps.has_ref_full_fseq;
+  const bool had_fountain = receiver->fountain_initialized;
   std::memcpy(ps.H, H_loc, sizeof(H_loc));
   std::memcpy(ps.hub_res_dx, tr.hub_res_dx, sizeof(ps.hub_res_dx));
   std::memcpy(ps.hub_res_dy, tr.hub_res_dy, sizeof(ps.hub_res_dy));
@@ -3995,6 +4010,12 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
     pool += refund;
   };
 
+  // A valid data unit identifies its epoch and cyclic phase, but not the
+  // complete fountain descriptor. Never mix a known foreign capture into
+  // the decoder, including units that converged before its first bootstrap.
+  bool descriptor_conflict = false;
+  bool distant_reference = false;
+  bool descriptor_seen = false;
   int frame_q_shift = 0;
   bool have_frame_ep8 = receiver->has_latched_epoch;
   uint8_t frame_cand_ep8 = static_cast<uint8_t>(
@@ -4004,21 +4025,25 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
                                          uint8_t boot_ep8, uint32_t boot_dprof, uint32_t q_raw_unshifted) noexcept -> bool {
     if ((boot_full_fseq & 7u) != (q_raw_unshifted & 7u)) return false;
     if (boot_dprof > AIRGAP_DISPLAY_FAST_IPS_OLED) return false;
-    if (receiver->has_latched_display_profile && receiver->latched_display_profile != boot_dprof) return false;
-    if (receiver->has_latched_epoch && ((boot_ep8 ^ receiver->latched_epoch) & 0xFFu) != 0u) return false;
-    if (receiver->cfg.session_seed != 0u &&
-        receiver->cfg.session_seed != kDefaultSessionSeed &&
-        tx_seed != receiver->cfg.session_seed) {
+    if (descriptor_conflict) return false;
+    const bool wrong_profile = receiver->has_latched_display_profile &&
+                               receiver->latched_display_profile != boot_dprof;
+    const bool wrong_epoch = receiver->has_latched_epoch &&
+                             ((boot_ep8 ^ receiver->latched_epoch) & 0xFFu) != 0u;
+    const bool wrong_pin = receiver->cfg.session_seed != 0u &&
+                           receiver->cfg.session_seed != kDefaultSessionSeed &&
+                           tx_seed != receiver->cfg.session_seed;
+    // A repeated q12 can be a completely different frame after a long gap.
+    // Use unsigned arithmetic to keep nearby phases valid at UINT32 wrap.
+    if (had_reference && (boot_full_fseq - entry_ref + 2048u >= 4096u)) distant_reference = true;
+    if (wrong_profile || wrong_epoch || wrong_pin ||
+        raw_fb < AIRGAP_MANIFEST_WIRE_BYTES ||
+        raw_fb > AIRGAP_MANIFEST_WIRE_BYTES + receiver->cfg.max_transfer_bytes ||
+        !ensure_receiver_fountain(receiver, continuous_fountain_block_bytes(raw_fb), raw_fb, tx_seed)) {
+      descriptor_conflict = true;
       return false;
     }
-    if (raw_fb < AIRGAP_MANIFEST_WIRE_BYTES ||
-        raw_fb > AIRGAP_MANIFEST_WIRE_BYTES + receiver->cfg.max_transfer_bytes) {
-      return false;
-    }
-    const uint32_t blk_sz = continuous_fountain_block_bytes(raw_fb);
-    if (!ensure_receiver_fountain(receiver, blk_sz, raw_fb, tx_seed)) {
-      return false;
-    }
+    descriptor_seen = true;
     if (!receiver->has_latched_epoch) {
       receiver->has_latched_epoch = true;
       receiver->latched_epoch = boot_ep8;
@@ -4105,7 +4130,8 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
     return true;
   };
 
-  auto stage_converged_i16 = [&](UnitSlotI16 &slot, uint16_t shell_kind, uint16_t uidx, uint32_t expected_slot) noexcept -> bool {
+  auto stage_converged_i16 = [&](UnitSlotI16 &slot, uint16_t shell_kind, uint16_t uidx, uint32_t expected_slot,
+                                 bool probe_only = false) noexcept -> bool {
     (void)expected_slot;
     using namespace airgap::inner;
     if (slot.decoded != 0u) return true;
@@ -4179,6 +4205,7 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
       }
     }
 
+    if (probe_only) return verified_now;  // No new data or per-shell units.
     if (verified_now) {
       slot.decoded = 1u;
       slot.fail_count = 0u;
@@ -4667,10 +4694,25 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
   if (!sample_s2 && tok_core > 0) tok_s1 += std::min<int32_t>(tok_core, 4800);
   const bool fine_rx = !receiver->fountain_initialized || (receiver->block_bytes == 8u);
   if (est_tile_loc >= 21.0f) {
+    // A loop can return to a cached phase after other phases. On cache hits,
+    // re-read at most two visible Boot142s from fresh observations. Preserve
+    // all original MRC state when the observations are too weak.
+    unsigned probes_left = had_reference ? 2u : 0u;
+    UnitSlotI16 fresh_probe;
     auto process_s1_domino = [&](uint32_t q_target, uint32_t uidx, uint32_t t0, uint32_t t1) noexcept {
       if (!tr.tile_vis[t0] || !tr.tile_vis[t1]) return;
-      UnitSlotI16 &slot = get_ring_slot_i16(ps.s1_ring, uidx, q_target);
-      if (slot.decoded) { ++already_dec_frame; return; }
+      UnitSlotI16 &cached = get_ring_slot_i16(ps.s1_ring, uidx, q_target);
+      const bool probe = cached.decoded != 0u;
+      if (probe) {
+        ++already_dec_frame;
+        if (!probes_left || descriptor_conflict ||
+            tr.tile_qmain[t0] != q_target || tr.tile_qmain[t1] != q_target ||
+            airgap::inner::classify_unit(q_target, 1u, uidx) != airgap::inner::UnitKind::Boot142) return;
+        --probes_left;
+        fresh_probe = {};
+        fresh_probe.fseq = q_target;
+      }
+      UnitSlotI16 &slot = probe ? fresh_probe : cached;
 
       const uint32_t ts[2] = {t0, t1};
       bool any_added = false;
@@ -4733,7 +4775,7 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
         if (slot.obs_count < 250u) slot.obs_count++;
         if (any_main || any_sic || slot.obs_count >= 2u) {
           const uint32_t exp_slot = (fine_rx || uidx >= 128u) ? (91u + uidx) : uidx;
-          if (stage_converged_i16(slot, 1u, static_cast<uint16_t>(uidx), exp_slot) && any_sic) {
+          if (stage_converged_i16(slot, 1u, static_cast<uint16_t>(uidx), exp_slot, probe) && any_sic) {
             ++sic_cancels;
           }
         }
@@ -5048,7 +5090,8 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
         eu.unit_idx   = uidx;
         eu.q_fseq     = q_eff;
         eu.num_slices = n_slices;
-        std::memcpy(eu.data, pay, 32u);
+        // ConvergedUnit::pay32 has 16 bytes. Only one or two slices are valid.
+        std::memcpy(eu.data, pay, static_cast<size_t>(n_slices) * 8u);
       }
       return;
     }
@@ -5074,7 +5117,15 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
     }
   };
 
-  if (receiver->fountain_initialized && ps.num_early > 0u) {
+  // A long jump is harmless when no decoded slots were reused. Fresh
+  // descriptor plus stale slots requires a clean optical restart.
+  if (distant_reference && already_dec_frame) descriptor_conflict = true;
+  const bool hold_capture = descriptor_conflict || (ps.require_descriptor && !descriptor_seen);
+  if (descriptor_conflict && !had_fountain) {
+    // A cold exposure spanning two transfers must not select one by scan order.
+    clear_receiver_fountain(receiver);
+  }
+  if (!hold_capture && receiver->fountain_initialized && ps.num_early > 0u) {
     const uint32_t ne = ps.num_early;
     ps.num_early = 0u;
     for (uint32_t ei = 0u; ei < ne; ++ei) {
@@ -5083,7 +5134,7 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
     }
   }
 
-  for (uint32_t ci = 0u; ci < p2.num_conv; ++ci) {
+  for (uint32_t ci = 0u; !hold_capture && ci < p2.num_conv; ++ci) {
     ConvergedUnit &cu = p2.conv[ci];
     const auto uk = static_cast<airgap::inner::UnitKind>(cu.unit_kind);
     const uint32_t q_eff = static_cast<uint32_t>((static_cast<int>(cu.q_fseq) + frame_q_shift) & 4095);
@@ -5307,6 +5358,15 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
 #endif
   dg.frames_locked++;
 
+  if (hold_capture) {
+    // Discard optical history and uncommitted slices only. Wirehair progress
+    // survives. A far-field link can need two captures for a fresh bootstrap.
+    BootFarHalfSlot halves[4];
+    if (!descriptor_conflict) std::memcpy(halves, ps.bootfar_ring, sizeof(halves));
+    reset_continuous_receiver(receiver);
+    if (!descriptor_conflict) std::memcpy(ps.bootfar_ring, halves, sizeof(halves));
+  }
+  ps.require_descriptor = hold_capture;
   if (out_stats != nullptr) *out_stats = stats;
   if (receiver->corrupt_payload) return AIRGAP_ERR_CORRUPT_PAYLOAD;
   return receiver->transfer_complete ? AIRGAP_COMPLETE : AIRGAP_NEED_MORE;

@@ -14,6 +14,8 @@ namespace airgap::internal {
 static constexpr uint64_t kSenderMagic   = 0x41495247534E4431ULL; // "AIRGSND1"
 static constexpr uint64_t kReceiverMagic = 0x4149524752435631ULL; // "AIRGRCV1"
 
+void clear_receiver_fountain(airgap_receiver_t *receiver) noexcept;
+
 bool ensure_receiver_fountain(
     airgap_receiver_t *r,
     uint32_t blk_sz,
@@ -100,8 +102,6 @@ struct alignas(64) airgap_receiver_t {
   size_t    cont_persistent_bytes;
 
   uint64_t seen_packets_bits[4096];
-  uint32_t recent_hi_cursor;
-  uint32_t recent_hi_pids[4096];
 
   bool     has_last_diag_fseq;
   uint32_t last_diag_fseq;
