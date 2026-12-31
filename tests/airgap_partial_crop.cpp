@@ -102,6 +102,35 @@ int main(int argc, char **argv) {
   airgap_manifest_t man{};
   CHECK(sender.manifest(man) == AIRGAP_OK && man.block_bytes == 8 && man.total_blocks == 7438);
 
+  constexpr int width = 1280, height = 720;
+  Bytes camera(width * height);
+  CHECK(sender.render_frame(0, AIRGAP_PIXFMT_GRAY8, src, W) == AIRGAP_OK);
+  const double c = std::cos(0.02) * 64 / 48, s = std::sin(0.02) * 64 / 48;
+  // This pose at x=820 produced a warped 24-hub coarse fit (2.96 px RMS).
+  // The finer search must run in the same capture, before tracking can help.
+  for (int centerX : {780, 820}) {
+    constexpr int centerY = 456;
+    for (int i = 0; i < width * height; ++i) {
+      const int dx = i % width - width / 2, dy = i / width - height / 2;
+      const double x = centerX + c * dx - s * dy, y = centerY + s * dx + c * dy;
+      camera[i] = 24;
+      if (x < 0 || y < 0 || x >= W - 1 || y >= H - 1) continue;
+      const auto *p = src.data() + int(x) + W * int(y);
+      const double u = x - int(x), v = y - int(y);
+      const double z = (p[0] * (1-u) + p[1] * u) * (1-v) + (p[W] * (1-u) + p[W+1] * u) * v;
+      camera[i] = uint8_t(std::max(0, int(-22 + 242 * z / 255 + 0.5)));
+    }
+    CHECK(rx.reset() == AIRGAP_OK);
+    airgap_frame_stats_t st{};
+    airgap_receiver_diagnostics_t d{};
+    CHECK(rx.ingest_frame(AIRGAP_PIXFMT_GRAY8, camera.data(), width, height, width, &st) == AIRGAP_NEED_MORE);
+    CHECK(rx.diagnostics(d) == AIRGAP_OK);
+    std::printf("coarse x=%d hubs=%u rms=%.3f blocks=%u\n", centerX, st.anchors_detected,
+                d.reproj_rms_px, st.unique_blocks_collected);
+    CHECK(st.anchors_detected >= 80 && d.reproj_rms_px < 0.5);
+    CHECK(st.unique_blocks_collected > 1300);
+  }
+
   enum class View { Sweep, Blurred, Held, Pan, RapidPan };
   auto run = [&](const char *name, View view, int limit, int lower_x = 0, int lower_y = 0) {
     const bool live = view == View::Held || view == View::Pan || view == View::RapidPan;
@@ -199,7 +228,7 @@ int main(int argc, char **argv) {
   // Sweeps differ only in where the camera stops along the lower edge.
   run("static", View::Sweep, 22, 1159, 439);
   run("coverage", View::Sweep, 22, 1140, 435);
-  run("phase-outlier", View::Sweep, 22, 1130, 438);
+  run("timing-outlier", View::Sweep, 22, 1130, 438);
   run("blurred", View::Blurred, 12);
   run("held", View::Held, 50);
   run("pan", View::Pan, 50);

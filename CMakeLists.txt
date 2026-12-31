@@ -82,6 +82,10 @@ if(NOT TARGET wirehair::wirehair)
 endif()
 
 if(NOT TARGET bobcat::bobcat)
+  set(BOBCAT_ENABLE_REGIME_SHORT OFF)
+  set(BOBCAT_ENABLE_REGIME_TBCC ON)
+  set(BOBCAT_ENABLE_REGIME_PLOTKIN OFF)
+  set(BOBCAT_ENABLE_REGIME_LDPC OFF)
   set(BOBCAT_BUILD_SHARED OFF)
   set(BOBCAT_BUILD_SOFT_DECISION OFF)
   set(BOBCAT_BUILD_TESTS OFF)
@@ -98,25 +102,17 @@ if(NOT TARGET bobcat::bobcat)
       FetchContent_Declare(
         bobcat
         GIT_REPOSITORY https://github.com/catid/bobcat.git
-        GIT_TAG        a7cca251253096edcd5a01fcd73ab2c1b47e7538
+        GIT_TAG        7203e8f69d71785ebefb8b0de953ae6ee1ecb560
         EXCLUDE_FROM_ALL
       )
     else()
       FetchContent_Declare(
         bobcat
         GIT_REPOSITORY https://github.com/catid/bobcat.git
-        GIT_TAG        a7cca251253096edcd5a01fcd73ab2c1b47e7538
+        GIT_TAG        7203e8f69d71785ebefb8b0de953ae6ee1ecb560
       )
     endif()
     FetchContent_MakeAvailable(bobcat)
-  endif()
-
-  # GCC on AArch64 inlines unrelated encoders into the 224-bit path, giving
-  # encode_frame a 14,832-byte stack frame. Keep those helpers out of line.
-  if(_airgap_is_aarch64 AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND TARGET bobcat_fec_core_obj)
-    get_target_property(_airgap_bobcat_source bobcat_fec_core_obj SOURCE_DIR)
-    set_property(SOURCE "${_airgap_bobcat_source}/src/fec/api.cpp"
-        TARGET_DIRECTORY bobcat_fec_core_obj APPEND PROPERTY COMPILE_OPTIONS -fno-inline-functions-called-once)
   endif()
 endif()
 

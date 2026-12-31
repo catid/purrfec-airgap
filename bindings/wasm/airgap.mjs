@@ -490,7 +490,9 @@ export class AirgapReceiver {
       this.#handlePtr, pixfmt >>> 0, this.#framePtr, width >>> 0, height >>> 0, stride >>> 0, this.#statsPtr
     );
     if (st < 0) {
-      throw new Error(`airgap_receiver_ingest_frame failed: ${readCString(this.#ex, this.#ex.airgap_status_string(st))}`);
+      const error = new Error(`airgap_receiver_ingest_frame failed: ${readCString(this.#ex, this.#ex.airgap_status_string(st))}`);
+      error.status = st;
+      throw error;
     }
 
     const dv = new DataView(this.#ex.memory.buffer, this.#statsPtr, 136);

@@ -9,7 +9,7 @@ sysroot="${WASI_SYSROOT:-${WASI_SDK_PATH:-/opt/wasi-sdk}/share/wasi-sysroot}"
 for mode in scalar simd128; do
   objs="$dir/_obj_$mode"
   "$cxx" --target=wasm32-wasi --sysroot="$sysroot" -O2 -std=c++20 -fno-exceptions -fno-rtti \
-    -DAIRGAP_WASM_TBCC=1 -DBOBCAT_STATIC -I"$bobcat/include" -nostartfiles \
+    -DBOBCAT_STATIC -I"$bobcat/include" -nostartfiles \
     -Wl,--no-entry,--export=check_inner,--stack-first,-z,stack-size=262144 \
     "$root/tests/airgap_wasm_inner.cpp" "$objs/bc_api.o" "$objs/bc_$mode.o" "$objs/wasi_stubs.o" \
     -o "$objs/inner.wasm"

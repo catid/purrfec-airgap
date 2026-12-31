@@ -125,9 +125,9 @@ static inline float sample_luma_bilerp(
   const float fy = v - static_cast<float>(y0);
   const uint8_t *r0 = luma + static_cast<size_t>(y0) * w + x0;
   const uint8_t *r1 = r0 + w;
-  const float v0 = (1.0f - fx) * static_cast<float>(r0[0]) + fx * static_cast<float>(r0[1]);
-  const float v1 = (1.0f - fx) * static_cast<float>(r1[0]) + fx * static_cast<float>(r1[1]);
-  return (1.0f - fy) * v0 + fy * v1;
+  const float row0 = (1.0f - fx) * static_cast<float>(r0[0]) + fx * static_cast<float>(r0[1]);
+  const float row1 = (1.0f - fx) * static_cast<float>(r1[0]) + fx * static_cast<float>(r1[1]);
+  return (1.0f - fy) * row0 + fy * row1;
 }
 
 } // namespace
@@ -399,18 +399,18 @@ bool decode_return_beacon_luma(
             for (int sy = -1; sy <= 1; ++sy) {
               const float Ys = Yc + 2.0f * static_cast<float>(sy);
               const float u0 = cand_scratch[i].cx + X0 * ex + Ys * nx;
-              const float v0 = cand_scratch[i].cy + X0 * ey + Ys * ny;
+              const float row0 = cand_scratch[i].cy + X0 * ey + Ys * ny;
               const float u1 = cand_scratch[i].cx + X1 * ex + Ys * nx;
-              const float v1 = cand_scratch[i].cy + X1 * ey + Ys * ny;
-              if (u0 < 0.5f || v0 < 0.5f || u0 >= static_cast<float>(width) - 1.5f ||
-                  v0 >= static_cast<float>(height) - 1.5f ||
-                  u1 < 0.5f || v1 < 0.5f || u1 >= static_cast<float>(width) - 1.5f ||
-                  v1 >= static_cast<float>(height) - 1.5f) {
+              const float row1 = cand_scratch[i].cy + X1 * ey + Ys * ny;
+              if (u0 < 0.5f || row0 < 0.5f || u0 >= static_cast<float>(width) - 1.5f ||
+                  row0 >= static_cast<float>(height) - 1.5f ||
+                  u1 < 0.5f || row1 < 0.5f || u1 >= static_cast<float>(width) - 1.5f ||
+                  row1 >= static_cast<float>(height) - 1.5f) {
                 oob = true;
                 break;
               }
-              s0 += sample_luma_bilerp(luma, width, height, u0, v0);
-              s1 += sample_luma_bilerp(luma, width, height, u1, v1);
+              s0 += sample_luma_bilerp(luma, width, height, u0, row0);
+              s1 += sample_luma_bilerp(luma, width, height, u1, row1);
             }
             if (oob) break;
             const float d = s0 - s1;

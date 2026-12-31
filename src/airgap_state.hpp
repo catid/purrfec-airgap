@@ -54,6 +54,7 @@ struct alignas(64) airgap_sender_t {
   size_t   cam_luma_cap;
   airgap::internal::BeaconBullseyeCand *beacon_cands;
   uint32_t beacon_cands_cap;
+  airgap::inner::InnerPlans plans;
 };
 
 struct alignas(64) airgap_receiver_t {
@@ -105,6 +106,7 @@ struct alignas(64) airgap_receiver_t {
   bool     has_last_diag_fseq;
   uint32_t last_diag_fseq;
   airgap_receiver_diagnostics_t diag;
+  airgap::inner::InnerPlans plans;
 };
 
 static_assert(sizeof(airgap_receiver_diagnostics_t) == 256u,

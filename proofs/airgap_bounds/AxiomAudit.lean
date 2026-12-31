@@ -270,7 +270,7 @@ theorem witness_10 :
 
 
 private def kAuditKnots : Pwl5Knots :=
-  { v0 := 24, v1 := 68, v2 := 132, v3 := 196, v4 := 248 }
+  { knot0 := 24, knot1 := 68, knot2 := 132, knot3 := 196, knot4 := 248 }
 
 /-- Witness 11: Live ground instantiation of `lcd_ghosting_dfe_and_pwl5_monotonic_inversion` on a
     VA-LCD `(4, 18) ms` ghosting pair (`cB = 278, cP = 268`) and 5-knot sRGB+glare LUT. -/

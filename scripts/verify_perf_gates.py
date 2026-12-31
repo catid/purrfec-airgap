@@ -180,7 +180,7 @@ def check_source_tree(repo: Path) -> list[str]:
         if not p.is_file():
             continue
         rel = p.relative_to(repo).as_posix()
-        if rel.startswith((".git/", "build", "proofs/airgap_bounds/.lake/")):
+        if rel.startswith((".git/", ".beads/", "build", "proofs/airgap_bounds/.lake/")):
             continue
         if p.suffix in {".wasm", ".png", ".jpg", ".jpeg", ".o", ".a", ".so"}:
             continue

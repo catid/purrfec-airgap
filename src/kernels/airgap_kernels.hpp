@@ -110,9 +110,9 @@ static inline void dpw_reduce_small_step(
           const int32_t fy = cv & 255;
           const uint16_t *r0 = lin_q12 + static_cast<size_t>(y0) * w + x0;
           const uint16_t *r1 = r0 + w;
-          const int32_t v0 = (256 - fx) * static_cast<int32_t>(r0[0]) + fx * static_cast<int32_t>(r0[1]);
-          const int32_t v1 = (256 - fx) * static_cast<int32_t>(r1[0]) + fx * static_cast<int32_t>(r1[1]);
-          const int32_t raw_q12 = ((256 - fy) * v0 + fy * v1 + 32768) >> 16;
+          const int32_t row0 = (256 - fx) * static_cast<int32_t>(r0[0]) + fx * static_cast<int32_t>(r0[1]);
+          const int32_t row1 = (256 - fx) * static_cast<int32_t>(r1[0]) + fx * static_cast<int32_t>(r1[1]);
+          const int32_t raw_q12 = ((256 - fy) * row0 + fy * row1 + 32768) >> 16;
 
           const uint32_t q_i = qv * 2u + qu;
           if (raw_q12 >= glare_q12) {
@@ -170,9 +170,9 @@ static inline void dpw_reduce_small_step(
             const int32_t fy = cv & 255;
             const uint16_t *r0 = lin_q12 + static_cast<size_t>(y0) * w + x0;
             const uint16_t *r1 = r0 + w;
-            const int32_t v0 = (256 - fx) * static_cast<int32_t>(r0[0]) + fx * static_cast<int32_t>(r0[1]);
-            const int32_t v1 = (256 - fx) * static_cast<int32_t>(r1[0]) + fx * static_cast<int32_t>(r1[1]);
-            const int32_t raw_q12 = ((256 - fy) * v0 + fy * v1 + 32768) >> 16;
+            const int32_t row0 = (256 - fx) * static_cast<int32_t>(r0[0]) + fx * static_cast<int32_t>(r0[1]);
+            const int32_t row1 = (256 - fx) * static_cast<int32_t>(r1[0]) + fx * static_cast<int32_t>(r1[1]);
+            const int32_t raw_q12 = ((256 - fy) * row0 + fy * row1 + 32768) >> 16;
 
             if (raw_q12 >= glare_q12) { ++sat_cnt; q_sat = true; }
             const int32_t diff = raw_q12 - mid_q12;

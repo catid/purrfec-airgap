@@ -45,28 +45,28 @@ constexpr uint64_t load_le64(const uint8_t *p) noexcept {
          (static_cast<uint64_t>(p[7]) << 56u);
 }
 
-constexpr void sipround(uint64_t &v0, uint64_t &v1, uint64_t &v2, uint64_t &v3) noexcept {
-  v0 += v1; v1 = rotl64(v1, 13u); v1 ^= v0; v0 = rotl64(v0, 32u);
-  v2 += v3; v3 = rotl64(v3, 16u); v3 ^= v2;
-  v0 += v3; v3 = rotl64(v3, 21u); v3 ^= v0;
-  v2 += v1; v1 = rotl64(v1, 17u); v1 ^= v2; v2 = rotl64(v2, 32u);
+constexpr void sipround(uint64_t &lane0, uint64_t &lane1, uint64_t &lane2, uint64_t &lane3) noexcept {
+  lane0 += lane1; lane1 = rotl64(lane1, 13u); lane1 ^= lane0; lane0 = rotl64(lane0, 32u);
+  lane2 += lane3; lane3 = rotl64(lane3, 16u); lane3 ^= lane2;
+  lane0 += lane3; lane3 = rotl64(lane3, 21u); lane3 ^= lane0;
+  lane2 += lane1; lane1 = rotl64(lane1, 17u); lane1 ^= lane2; lane2 = rotl64(lane2, 32u);
 }
 
 constexpr uint64_t siphash24(const uint8_t key[16], const uint8_t *in, size_t inlen) noexcept {
   const uint64_t k0 = load_le64(key);
   const uint64_t k1 = load_le64(key + 8);
-  uint64_t v0 = 0x736f6d6570736575ULL ^ k0;
-  uint64_t v1 = 0x646f72616e646f6dULL ^ k1;
-  uint64_t v2 = 0x6c7967656e657261ULL ^ k0;
-  uint64_t v3 = 0x7465646279746573ULL ^ k1;
+  uint64_t lane0 = 0x736f6d6570736575ULL ^ k0;
+  uint64_t lane1 = 0x646f72616e646f6dULL ^ k1;
+  uint64_t lane2 = 0x6c7967656e657261ULL ^ k0;
+  uint64_t lane3 = 0x7465646279746573ULL ^ k1;
 
   const size_t blocks = inlen >> 3u;
   for (size_t i = 0; i < blocks; ++i) {
     const uint64_t m = load_le64(in + i * 8u);
-    v3 ^= m;
-    sipround(v0, v1, v2, v3);
-    sipround(v0, v1, v2, v3);
-    v0 ^= m;
+    lane3 ^= m;
+    sipround(lane0, lane1, lane2, lane3);
+    sipround(lane0, lane1, lane2, lane3);
+    lane0 ^= m;
   }
   uint64_t b = static_cast<uint64_t>(inlen & 0xFFu) << 56u;
   const uint8_t *rem = in + blocks * 8u;
@@ -80,16 +80,16 @@ constexpr uint64_t siphash24(const uint8_t key[16], const uint8_t *in, size_t in
     case 1: b |= static_cast<uint64_t>(rem[0]); break;
     case 0: break;
   }
-  v3 ^= b;
-  sipround(v0, v1, v2, v3);
-  sipround(v0, v1, v2, v3);
-  v0 ^= b;
-  v2 ^= 0xFFULL;
-  sipround(v0, v1, v2, v3);
-  sipround(v0, v1, v2, v3);
-  sipround(v0, v1, v2, v3);
-  sipround(v0, v1, v2, v3);
-  return v0 ^ v1 ^ v2 ^ v3;
+  lane3 ^= b;
+  sipround(lane0, lane1, lane2, lane3);
+  sipround(lane0, lane1, lane2, lane3);
+  lane0 ^= b;
+  lane2 ^= 0xFFULL;
+  sipround(lane0, lane1, lane2, lane3);
+  sipround(lane0, lane1, lane2, lane3);
+  sipround(lane0, lane1, lane2, lane3);
+  sipround(lane0, lane1, lane2, lane3);
+  return lane0 ^ lane1 ^ lane2 ^ lane3;
 }
 
 consteval bool verify_siphash24_kat() noexcept {
@@ -169,17 +169,32 @@ inline constexpr InnerProfileSpec kInnerSpecs[3] = {
     {224u, 168u, 21u},
 };
 
+// One immutable plan per profile, outside the receiver's transient image buffers.
+struct alignas(BOBCAT_WORKSPACE_ALIGN) InnerPlans {
+  static constexpr size_t capacity = 4800;
+  static_assert(capacity % BOBCAT_WORKSPACE_ALIGN == 0);
+  uint8_t data[3][capacity];
+
+  bool init() noexcept {
+    constexpr uint64_t wire[] = {
+        0x517f441ed195f381ULL, 0x8c2dbc3998bf515cULL, 0xb46088baf40ad301ULL};
+    for (unsigned i = 0; i < 3; ++i) {
+      const auto &s = kInnerSpecs[i];
+      const auto bytes = bobcat_plan_bytes(s.N, s.K_info);
+      if (!bytes || bytes > capacity || bobcat_wire_fingerprint(s.N, s.K_info) != wire[i] ||
+          bobcat_fec_plan_init(s.N, s.K_info, data[i], bytes) != BOBCAT_OK) return false;
+    }
+    return true;
+  }
+};
+
 struct alignas(64) InnerFecWorkspace {
-  static constexpr size_t   kBobcatScratchBytes = 32768u;
+  static constexpr size_t   kBobcatScratchBytes = BOBCAT_SCRATCH_MAX_LOW_RAM_32K_BYTES;
   static constexpr uint32_t kBobcatDecodeFlags  = BOBCAT_FLAG_LOW_RAM_32K;
 
   alignas(64) uint8_t bobcat_scratch[kBobcatScratchBytes];
   int8_t  llr_q4[224];
   uint8_t dec_cands[8][38];
-#if defined(AIRGAP_WASM_TBCC)
-  // Owned by one receiver during one capture. Bobcat updates branch costs in place.
-  alignas(64) uint8_t plans[3][4800];
-#endif
 };
 static_assert(alignof(InnerFecWorkspace) % BOBCAT_WORKSPACE_ALIGN == 0);
 static_assert(offsetof(InnerFecWorkspace, bobcat_scratch) % BOBCAT_WORKSPACE_ALIGN == 0);
@@ -199,19 +214,11 @@ inline bool inner_workspace_supported() noexcept {
   return true;
 }
 
-#if defined(AIRGAP_WASM_TBCC)
-void prepare_inner_plans(InnerFecWorkspace &ws) noexcept;
-bool decode_inner(InnerFecWorkspace &ws, uint8_t profile, const bobcat_decode_opts_t &opts,
-                  uint8_t *out, bobcat_diag_t *diag) noexcept;
-#else
-inline bool decode_inner(InnerFecWorkspace &ws, uint8_t profile, const bobcat_decode_opts_t &opts,
-                         uint8_t *out, bobcat_diag_t *diag) noexcept {
-  if (profile >= 3) return false;
-  const auto &spec = kInnerSpecs[profile];
-  return bobcat_decode_soft(spec.N, spec.K_info, ws.llr_q4, &opts, ws.bobcat_scratch,
-                            sizeof(ws.bobcat_scratch), out, diag) == BOBCAT_OK;
+inline bool decode_inner(const InnerPlans &plans, InnerFecWorkspace &ws, uint8_t profile,
+                         const bobcat_decode_opts_t &opts, uint8_t *out, bobcat_diag_t *diag) noexcept {
+  return profile < 3 && bobcat_decode_soft_with_plan(plans.data[profile], ws.llr_q4, &opts,
+      ws.bobcat_scratch, sizeof(ws.bobcat_scratch), out, diag) == BOBCAT_OK;
 }
-#endif
 
 // Outlier-immune Winsorized-L1 Q4 LLR calibration for int16_t MRC units (Sm1, Sfar, S0, S1)
 static inline bool prep_bobcat_llr_q4_i16(const int16_t *src, int8_t *out_q4) noexcept {
@@ -284,20 +291,18 @@ static inline bool prep_bobcat_llr_q4_s2(const int8_t *src0, int8_t *out_q4) noe
 }
 
 static inline void encode_bobcat_bpsk224(
-    uint8_t profile_id, const uint8_t *info_bytes, int8_t out_bpsk[224]) noexcept {
-  const InnerProfileSpec &spec = kInnerSpecs[profile_id < 3u ? profile_id : 0u];
+    const InnerPlans &plans, uint8_t profile_id, const uint8_t *info_bytes, int8_t out_bpsk[224]) noexcept {
   uint8_t cw[28] = {};
-  (void)bobcat_encode(224u, spec.K_info, info_bytes, cw);
+  (void)bobcat_encode_with_plan(plans.data[profile_id], info_bytes, cw);
   for (uint16_t p = 0u; p < 224u; ++p) {
     out_bpsk[p] = ((cw[p >> 3u] >> (p & 7u)) & 1u) ? int8_t{-1} : int8_t{+1};
   }
 }
 
 [[maybe_unused]] __attribute__((noinline)) static void encode_bobcat_packed_bits28(
-    uint8_t profile_id, const uint8_t *info_bytes, uint8_t out_bits28[28]) noexcept {
-  const InnerProfileSpec &spec = kInnerSpecs[profile_id < 3u ? profile_id : 0u];
+    const InnerPlans &plans, uint8_t profile_id, const uint8_t *info_bytes, uint8_t out_bits28[28]) noexcept {
   std::memset(out_bits28, 0, 28u);
-  (void)bobcat_encode(224u, spec.K_info, info_bytes, out_bits28);
+  (void)bobcat_encode_with_plan(plans.data[profile_id], info_bytes, out_bits28);
 }
 
 // ============================================================================
@@ -427,7 +432,7 @@ static inline bool deserialize_desc102(
 }
 
 static inline void encode_boot142_bpsk224(
-    uint32_t raw_fb, uint32_t tx_seed, uint32_t full_fseq, uint8_t tx_epoch8,
+    const InnerPlans &plans, uint32_t raw_fb, uint32_t tx_seed, uint32_t full_fseq, uint8_t tx_epoch8,
     uint32_t display_profile, uint8_t shell, uint16_t unit_idx, int8_t out_bpsk224[224]) noexcept {
   uint8_t d13[13];
   serialize_desc102(raw_fb, tx_seed, full_fseq, tx_epoch8, display_profile, d13);
@@ -442,7 +447,7 @@ static inline void encode_boot142_bpsk224(
     }
   }
   whiten_boot_bits(shell, unit_idx, q_low3, info18, 142u);
-  encode_bobcat_bpsk224(kProfBoot142, info18, out_bpsk224);
+  encode_bobcat_bpsk224(plans, kProfBoot142, info18, out_bpsk224);
 }
 
 static inline bool verify_boot142_cand(
@@ -472,7 +477,7 @@ static inline bool verify_boot142_cand(
 
 // Split BootFar-A (half=0) & BootFar-B (half=1) over 8-frame canonical epoch F_8 = full_fseq & ~7u
 static inline void encode_bootfar_bpsk224(
-    uint32_t raw_fb, uint32_t tx_seed, uint32_t full_fseq, uint8_t tx_epoch8,
+    const InnerPlans &plans, uint32_t raw_fb, uint32_t tx_seed, uint32_t full_fseq, uint8_t tx_epoch8,
     uint32_t display_profile, uint8_t half_b, uint8_t shell, uint16_t unit_idx,
     int8_t out_bpsk224[224]) noexcept {
   const uint32_t f8 = full_fseq & ~7u;
@@ -497,7 +502,7 @@ static inline void encode_bootfar_bpsk224(
   std::memcpy(info13, pay8, 8u);
   for (int i = 0; i < 5; ++i) info13[8 + i] = static_cast<uint8_t>((tag40 >> (i * 8)) & 0xFFu);
   whiten_boot_bits(shell, unit_idx, q_low3, info13, 104u);
-  encode_bobcat_bpsk224(kProfB8, info13, out_bpsk224);
+  encode_bobcat_bpsk224(plans, kProfB8, info13, out_bpsk224);
 }
 
 static inline bool verify_bootfar_cand(
@@ -543,7 +548,7 @@ static inline bool assemble_bootfar_pair(
 
 // Data units (B8 = 8B, H16 = 16B) with 40-bit SipHash-2-4
 static inline void encode_data_bpsk(
-    uint8_t profile_id, const uint8_t *pay_bytes, uint8_t tx_epoch8,
+    const InnerPlans &plans, uint8_t profile_id, const uint8_t *pay_bytes, uint8_t tx_epoch8,
     uint16_t canonical_q12, uint8_t shell, uint16_t unit_idx, int8_t *out_bpsk) noexcept {
   const uint16_t pay_bits = (profile_id == kProfB8) ? 64u : 128u;
   const uint16_t pb = pay_bits >> 3u;
@@ -552,7 +557,7 @@ static inline void encode_data_bpsk(
   const uint64_t tag40 = compute_data_tag40(tx_epoch8, canonical_q12, shell, unit_idx, profile_id, pay_bits, pay_bytes);
   for (int i = 0; i < 5; ++i) info[pb + i] = static_cast<uint8_t>((tag40 >> (i * 8)) & 0xFFu);
   whiten_data_bits(tx_epoch8, canonical_q12, shell, unit_idx, profile_id, info, static_cast<uint16_t>(pay_bits + 40u));
-  encode_bobcat_bpsk224(profile_id, info, out_bpsk);
+  encode_bobcat_bpsk224(plans, profile_id, info, out_bpsk);
 }
 
 static inline bool verify_data_cand(

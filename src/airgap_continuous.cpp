@@ -667,9 +667,9 @@ static inline float bilerp_q12_norm(
   const float fy = v - static_cast<float>(y0);
   const uint16_t *r0 = lin_q12 + static_cast<size_t>(y0) * w + x0;
   const uint16_t *r1 = r0 + w;
-  const float v0 = (1.0f - fx) * static_cast<float>(r0[0]) + fx * static_cast<float>(r0[1]);
-  const float v1 = (1.0f - fx) * static_cast<float>(r1[0]) + fx * static_cast<float>(r1[1]);
-  return ((1.0f - fy) * v0 + fy * v1) * (1.0f / 4096.0f);
+  const float row0 = (1.0f - fx) * static_cast<float>(r0[0]) + fx * static_cast<float>(r0[1]);
+  const float row1 = (1.0f - fx) * static_cast<float>(r1[0]) + fx * static_cast<float>(r1[1]);
+  return ((1.0f - fy) * row0 + fy * row1) * (1.0f / 4096.0f);
 }
 
 static inline void project_disp_raw(
@@ -1170,13 +1170,13 @@ static void detect_bullseyes_on_plane(
       const uint32_t c01 = row1[x];
       const uint32_t c11 = row1[x + 1];
       const bool r0_pick1 = (c10 < c00);
-      const uint32_t v0   = r0_pick1 ? c10 : c00;
+      const uint32_t min0 = r0_pick1 ? c10 : c00;
       const int      x0_m = x + static_cast<int>(r0_pick1);
       const bool r1_pick1 = (c11 < c01);
-      const uint32_t v1   = r1_pick1 ? c11 : c01;
+      const uint32_t min1 = r1_pick1 ? c11 : c01;
       const int      x1_m = x + static_cast<int>(r1_pick1);
-      const bool pick_r1  = (v1 < v0);
-      const uint32_t bv   = pick_r1 ? v1 : v0;
+      const bool pick_r1  = (min1 < min0);
+      const uint32_t bv   = pick_r1 ? min1 : min0;
       if (bv > 2662u) continue;
       const int bx = pick_r1 ? x1_m : x0_m;
       const int by = y + static_cast<int>(pick_r1);
@@ -2208,11 +2208,13 @@ static bool assemble_and_index_lattice(
 
   out_num_idx = n_in;
   out_rms_px  = std::sqrt(rms_sq / static_cast<double>(n_in));
+  // A warped coarse subset must leave the finer pyramid level available.
+  if (out_est_tile >= 32.0f && n_in <= 36u && out_rms_px > 2.6) return false;
   return true;
 }
 
 // ============================================================================
-// Per-Hub H8 Phase Demodulation & Spatially Local Rolling-Shutter Tracking
+// Per-Hub H8 Demodulation & Spatially Local Rolling-Shutter Tracking
 // ============================================================================
 static bool decode_hub_beacons_and_fseq(
     const uint16_t *lin_q12, uint32_t w, uint32_t h,
@@ -2829,7 +2831,7 @@ __attribute__((noinline)) airgap_status_t render_continuous_frame(
     using namespace airgap::inner;
     const UnitKind uk = classify_unit(fseq_src, shell_kind, uidx, tx_disp_prof);
     if (uk == UnitKind::Boot142) {
-      encode_boot142_bpsk224(
+      encode_boot142_bpsk224(sender->plans,
           sender->raw_fountain_bytes, sender->eff_session_seed,
           fseq_src, tx_epoch8, tx_disp_prof, static_cast<uint8_t>(shell_kind),
           static_cast<uint16_t>(uidx), out224);
@@ -2837,7 +2839,7 @@ __attribute__((noinline)) airgap_status_t render_continuous_frame(
     }
     if (uk == UnitKind::BootFarA || uk == UnitKind::BootFarB) {
       const uint8_t half_b = (uk == UnitKind::BootFarB) ? 1u : 0u;
-      encode_bootfar_bpsk224(
+      encode_bootfar_bpsk224(sender->plans,
           sender->raw_fountain_bytes, sender->eff_session_seed,
           fseq_src, tx_epoch8, tx_disp_prof, half_b, static_cast<uint8_t>(shell_kind),
           static_cast<uint16_t>(uidx), out224);
@@ -2850,13 +2852,13 @@ __attribute__((noinline)) airgap_status_t render_continuous_frame(
     if (uk == UnitKind::Data8B_B8) {
       uint8_t pay8[8];
       fetch_wh_slice8(pid0, pay8);
-      encode_data_bpsk(kProfB8, pay8, tx_epoch8, cq12,
+      encode_data_bpsk(sender->plans, kProfB8, pay8, tx_epoch8, cq12,
                        static_cast<uint8_t>(shell_kind), static_cast<uint16_t>(uidx), out224);
     } else {
       uint8_t pay16[16];
       fetch_wh_slice8(pid0, pay16);
       fetch_wh_slice8((pid0 + 1u) % kMaxSlicePktId, pay16 + 8u);
-      encode_data_bpsk(kProfH16, pay16, tx_epoch8, cq12,
+      encode_data_bpsk(sender->plans, kProfH16, pay16, tx_epoch8, cq12,
                        static_cast<uint8_t>(shell_kind), static_cast<uint16_t>(uidx), out224);
     }
   };
@@ -3480,14 +3482,14 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
               continue;
             }
 #endif
-            const uint32_t v0 = (static_cast<uint32_t>(lut[p[0]])  + 2u * static_cast<uint32_t>(lut[p[1]])  + static_cast<uint32_t>(lut[p[2]])  + 2u) >> 2u;
-            const uint32_t v1 = (static_cast<uint32_t>(lut[p[4]])  + 2u * static_cast<uint32_t>(lut[p[5]])  + static_cast<uint32_t>(lut[p[6]])  + 2u) >> 2u;
-            const uint32_t v2 = (static_cast<uint32_t>(lut[p[8]])  + 2u * static_cast<uint32_t>(lut[p[9]])  + static_cast<uint32_t>(lut[p[10]]) + 2u) >> 2u;
-            const uint32_t v3 = (static_cast<uint32_t>(lut[p[12]]) + 2u * static_cast<uint32_t>(lut[p[13]]) + static_cast<uint32_t>(lut[p[14]]) + 2u) >> 2u;
-            d[x + 0u] = static_cast<uint16_t>(v0);
-            d[x + 1u] = static_cast<uint16_t>(v1);
-            d[x + 2u] = static_cast<uint16_t>(v2);
-            d[x + 3u] = static_cast<uint16_t>(v3);
+            const uint32_t luma0 = (static_cast<uint32_t>(lut[p[0]])  + 2u * static_cast<uint32_t>(lut[p[1]])  + static_cast<uint32_t>(lut[p[2]])  + 2u) >> 2u;
+            const uint32_t luma1 = (static_cast<uint32_t>(lut[p[4]])  + 2u * static_cast<uint32_t>(lut[p[5]])  + static_cast<uint32_t>(lut[p[6]])  + 2u) >> 2u;
+            const uint32_t luma2 = (static_cast<uint32_t>(lut[p[8]])  + 2u * static_cast<uint32_t>(lut[p[9]])  + static_cast<uint32_t>(lut[p[10]]) + 2u) >> 2u;
+            const uint32_t luma3 = (static_cast<uint32_t>(lut[p[12]]) + 2u * static_cast<uint32_t>(lut[p[13]]) + static_cast<uint32_t>(lut[p[14]]) + 2u) >> 2u;
+            d[x + 0u] = static_cast<uint16_t>(luma0);
+            d[x + 1u] = static_cast<uint16_t>(luma1);
+            d[x + 2u] = static_cast<uint16_t>(luma2);
+            d[x + 3u] = static_cast<uint16_t>(luma3);
           }
           for (; x < width; ++x) {
             d[x] = static_cast<uint16_t>((static_cast<uint32_t>(lut[s[x * 4u + 0u]]) + 2u * static_cast<uint32_t>(lut[s[x * 4u + 1u]]) + static_cast<uint32_t>(lut[s[x * 4u + 2u]]) + 2u) >> 2u);
@@ -3939,9 +3941,6 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
       : nullptr;
 
   auto &p2 = *reinterpret_cast<ContinuousPhase2Scratch *>(overlay_base);
-#if defined(AIRGAP_WASM_TBCC)
-  airgap::inner::prepare_inner_plans(p2.inner_ws);
-#endif
   const bool sample_s2 = (est_tile_loc >= 42.5f);
   uint32_t glared_tiles = 0u;
   resample_visible_tiles(
@@ -4163,7 +4162,7 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
     bopts.max_verify_calls = 1u;
     bopts.verify_cb = bc_cb;
     bopts.verify_ctx = &vctx;
-    const bool stage1_greedy_ok = decode_inner(p2.inner_ws, prof, bopts, bc_msg, nullptr);
+    const bool stage1_greedy_ok = decode_inner(receiver->plans, p2.inner_ws, prof, bopts, bc_msg, nullptr);
     verified_now = stage1_greedy_ok;
     if (!verified_now) {
       const int32_t esc_cost = 20;
@@ -4173,7 +4172,7 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
         bopts.effort = BOBCAT_EFFORT_FAST;
         bopts.flags = InnerFecWorkspace::kBobcatDecodeFlags;
         bopts.max_verify_calls = 8u;
-        verified_now = decode_inner(p2.inner_ws, prof, bopts, bc_msg, &bdiag);
+        verified_now = decode_inner(receiver->plans, p2.inner_ws, prof, bopts, bc_msg, &bdiag);
         if (verified_now && bdiag.verify_calls <= 1u) {
           refund_esc_tokens(10, shell_kind);
         }
@@ -4193,7 +4192,7 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
               ((q[6] < 0) ? 0x40u : 0u) | ((q[7] < 0) ? 0x80u : 0u));
         }
       } else {
-        encode_bobcat_packed_bits28(prof, win_raw38, slot.tx_bits);
+        encode_bobcat_packed_bits28(receiver->plans, prof, win_raw38, slot.tx_bits);
       }
       if (slot.obs_count >= 2u) ++mrc_combines;
     }
@@ -4282,7 +4281,7 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
     bopts.max_verify_calls = 1u;
     bopts.verify_cb = bc_cb;
     bopts.verify_ctx = &vctx;
-    const bool stage1_greedy_ok = decode_inner(p2.inner_ws, prof, bopts, bc_msg, nullptr);
+    const bool stage1_greedy_ok = decode_inner(receiver->plans, p2.inner_ws, prof, bopts, bc_msg, nullptr);
     verified_now = stage1_greedy_ok;
     if (!verified_now) {
       const int32_t esc_cost = 20;
@@ -4292,7 +4291,7 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
         bopts.effort = BOBCAT_EFFORT_FAST;
         bopts.flags = InnerFecWorkspace::kBobcatDecodeFlags;
         bopts.max_verify_calls = 8u;
-        verified_now = decode_inner(p2.inner_ws, prof, bopts, bc_msg, &bdiag);
+        verified_now = decode_inner(receiver->plans, p2.inner_ws, prof, bopts, bc_msg, &bdiag);
         if (verified_now && bdiag.verify_calls <= 1u) {
           refund_esc_tokens(10, 2u);
         }
@@ -4312,7 +4311,7 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
               ((q[6] < 0) ? 0x40u : 0u) | ((q[7] < 0) ? 0x80u : 0u));
         }
       } else {
-        encode_bobcat_packed_bits28(prof, win_raw38, slot.tx_bits);
+        encode_bobcat_packed_bits28(receiver->plans, prof, win_raw38, slot.tx_bits);
       }
       if (slot.obs_count >= 2u) ++mrc_combines;
     }
@@ -4977,14 +4976,14 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
       UnitSlotI8 &sl = get_s2_ring_slot(ps.s2_ring, uidx, qf);
       if (!sl.decoded) {
         sl.decoded = 1u;
-        airgap::inner::encode_bobcat_packed_bits28(prof, raw38, sl.tx_bits);
+        airgap::inner::encode_bobcat_packed_bits28(receiver->plans, prof, raw38, sl.tx_bits);
         if (sl.obs_count >= 2u) ++mrc_combines;
       }
     } else if (rk == 4u) {
       UnitSlotI16 &sl = get_sm1_ring_slot_i16(ps.sm1_ring, uidx, qf);
       if (!sl.decoded) {
         sl.decoded = 1u;
-        airgap::inner::encode_bobcat_packed_bits28(prof, raw38, sl.tx_bits);
+        airgap::inner::encode_bobcat_packed_bits28(receiver->plans, prof, raw38, sl.tx_bits);
         if (sl.obs_count >= 2u) ++mrc_combines;
       }
     } else {
@@ -4992,7 +4991,7 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
       UnitSlotI16 &sl = get_ring_slot_i16(ring, uidx, qf);
       if (!sl.decoded) {
         sl.decoded = 1u;
-        airgap::inner::encode_bobcat_packed_bits28(prof, raw38, sl.tx_bits);
+        airgap::inner::encode_bobcat_packed_bits28(receiver->plans, prof, raw38, sl.tx_bits);
         if (sl.obs_count >= 2u) ++mrc_combines;
       }
     }

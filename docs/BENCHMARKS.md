@@ -81,7 +81,7 @@ Shape matters even at the same scale. A 1,664 × 144 strip also covers 15% of th
 | --- | ---: | --- | ---: | ---: |
 | `static` (22-stop spatial sweep, frame 0) | 21 / 22 locked | 1,618 cumulative blocks (16/16 bullseyes & 62/62 tiles on stop 0) | 3.273 ms/cap | 4.719 ms/cap |
 | `coverage` (22-stop spatial sweep) | 22 / 22 locked | 1,708 cumulative blocks | 3.415 ms/cap | 4.845 ms/cap |
-| `phase-outlier` (22-stop micro-bullseye perturbation) | 22 / 22 locked | 1,707 cumulative blocks | 4.112 ms/cap | 8.182 ms/cap |
+| `timing-outlier` (22-stop micro-bullseye perturbation) | 22 / 22 locked | 1,707 cumulative blocks | 4.112 ms/cap | 8.182 ms/cap |
 | `blurred` (`3 × 3` box blur sweep) | 12 / 12 locked | 187 cumulative blocks | 6.379 ms/cap | 26.633 ms/cap |
 | `held` (stationary keyhole live recovery) | **27** frames | 100% SHA-256 verified (`0` MAC rejects) | **1.201 ms/cap** | **1.686 ms/cap** |
 | `pan` (continuous panning live recovery) | **27** frames | 100% SHA-256 verified (`18` MAC rejects) | **1.419 ms/cap** | **2.559 ms/cap** |
@@ -353,7 +353,7 @@ On your phone, use **Copy Diagnostics** to compare `cam.grabMs` with `cam.locked
 
 ## 6. How much space does it take?
 
-For a receiver configured for **1080 × 768 and a 65,472-byte file limit**, the [workspace query](USAGE.md#run-a-c99-round-trip) returns **4,832,000 bytes** (4.61 MiB, including the `32,768 B` L1 inner-FEC scratch). The test budget is 4.80 MiB (`1664 × 960` sender at `128 KiB` uses **6,436,096 B** = 6.14 MiB; `1664 × 960` receiver at `256 KiB` uses **9.73 MiB**). Allocate on a 64-byte boundary and query again when changing the limits.
+For a receiver configured for **1080 × 768 and a 65,472-byte file limit**, the [workspace query](USAGE.md#run-a-c99-round-trip) returns **4,846,400 bytes** (4.62 MiB, including the `32,768 B` L1 inner-FEC scratch). The test budget is 4.80 MiB (`1664 × 960` sender at `128 KiB` uses **6,450,496 B** = 6.15 MiB; `1664 × 960` receiver at `256 KiB` uses **9.75 MiB**). Allocate on a 64-byte boundary and query again when changing the limits.
 
 This arena excludes the application's input pixels, output copy and runtime overhead. A single tightly packed RGBA frame at `1080 × 768` costs another `1080 × 768 × 4 = 3,317,760` bytes.
 
@@ -374,10 +374,10 @@ Both freestanding modules have **zero imports** and zero bytes of mutable `.bss`
 
 | Module | Raw size | Brotli quality 11 |
 | --- | ---: | ---: |
-| `purrfec_airgap_simd128.wasm` | 799,804 B (781.1 KiB) | 195,897 B (191.3 KiB) |
-| `purrfec_airgap_scalar.wasm` | 652,017 B (636.7 KiB) | 166,777 B (162.9 KiB) |
+| `purrfec_airgap_simd128.wasm` | 689,467 B (673.3 KiB) | 175,990 B (171.9 KiB) |
+| `purrfec_airgap_scalar.wasm` | 617,070 B (602.6 KiB) | 157,891 B (154.2 KiB) |
 
-These are reference WASI SDK 25 / Clang 19.1.5 artifacts. The compiler, optional `WASM_OPT` step and compressor can change the exact sizes. Download size says little about how much memory a running receiver needs.
+These are direct WASI SDK 25 / Clang 19.1.5 builds with Bobcat commit `7203e8f`. The compiler, optional `WASM_OPT` step and compressor can change the exact sizes. Download size says little about how much memory a running receiver needs.
 
 ## 7. How can I check my build?
 

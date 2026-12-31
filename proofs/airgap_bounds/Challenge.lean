@@ -174,7 +174,7 @@ def stmt_05_even_envelope_v00_klein_parity_closure : Prop :=
       let diff := (c0 + e * phi c0) - (c0 - e * phi c0)
       diff = 2 * e * phi c0 ∧ (0 < diff ↔ e = 1)))
 
-/-- Ledger `06`: Astra `[0, 4096]` Concave Child-Mean Split Rail Safety & Quadratic Energy Bound. -/
+/-- Ledger `06`: `[0, 4096]` Concave Child-Mean Split Rail Safety & Quadratic Energy Bound. -/
 def stmt_06_astra_concave_split_q12_bounds_and_variance : Prop :=
   ∀ (m g : Int),
     0 ≤ m → m ≤ 4096 → 0 ≤ g → g ≤ 1024 →
@@ -269,11 +269,11 @@ def stmt_11_lcd_ghosting_dfe_and_pwl5_monotonic_inversion : Prop :=
   (∀ (amp cP dc : Int),
     ((dc + cP * amp) - (dc - cP * amp)) = 2 * amp * cP) ∧
   (∀ (k : Pwl5Knots), validPwl5Knots k →
-    (pwl5InvQ12 k k.v0 = 0 ∧
-     pwl5InvQ12 k k.v1 = 1024 ∧
-     pwl5InvQ12 k k.v2 = 2048 ∧
-     pwl5InvQ12 k k.v3 = 3072 ∧
-     pwl5InvQ12 k k.v4 = 4096) ∧
+    (pwl5InvQ12 k k.knot0 = 0 ∧
+     pwl5InvQ12 k k.knot1 = 1024 ∧
+     pwl5InvQ12 k k.knot2 = 2048 ∧
+     pwl5InvQ12 k k.knot3 = 3072 ∧
+     pwl5InvQ12 k k.knot4 = 4096) ∧
     (∀ z : Int, 0 ≤ pwl5InvQ12 k z ∧ pwl5InvQ12 k z ≤ 4096) ∧
     (∀ z1 z2 : Int, z1 ≤ z2 → pwl5InvQ12 k z1 ≤ pwl5InvQ12 k z2))
 

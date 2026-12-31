@@ -1,5 +1,5 @@
 // Compile alongside the browser objects in a separate test module. This keeps
-// the complete Bobcat C99 decoder available as an oracle without shipping it.
+// the unplanned C99 path available as a differential oracle.
 #include "../src/airgap_inner_fec.hpp"
 
 namespace {
@@ -21,7 +21,8 @@ struct Transcript {
 
 extern "C" int check_inner() {
   static InnerFecWorkspace ws;
-  prepare_inner_plans(ws);
+  static InnerPlans plans;
+  if (!plans.init()) return __LINE__;
   uint32_t rng = 47;
   auto random_byte = [&]() {
     rng = rng * 1664525u + 1013904223u;
@@ -34,6 +35,9 @@ extern "C" int check_inner() {
     uint8_t msg[21], cw[28];
     for (auto &x : msg) x = random_byte();
     if (bobcat_encode(spec.N, spec.K_info, msg, cw) != BOBCAT_OK) return __LINE__;
+    uint8_t planned[28];
+    encode_bobcat_packed_bits28(plans, id, msg, planned);
+    if (std::memcmp(planned, cw, sizeof cw)) return __LINE__;
     for (unsigned j = 0; j < 224; ++j) {
       int v = ((cw[j / 8] >> (j % 8)) & 1) ? -128 : 127;
       if (frame >= 3 && frame < 6) v = 0;
@@ -57,7 +61,7 @@ extern "C" int check_inner() {
       const bool ok = bobcat_decode_soft(spec.N, spec.K_info, ws.llr_q4, &opts, ws.bobcat_scratch,
                                           sizeof(ws.bobcat_scratch), expected, &da) == BOBCAT_OK;
       opts.verify_ctx = &b;
-      if (decode_inner(ws, id, opts, actual, &db) != ok) return __LINE__;
+      if (decode_inner(plans, ws, id, opts, actual, &db) != ok) return __LINE__;
       if (a.calls != b.calls || std::memcmp(a.msg, b.msg, sizeof(a.msg))) return __LINE__;
       if (std::memcmp(expected, actual, sizeof(actual))) return __LINE__;
       if (std::memcmp(&da, &db, sizeof(da))) return __LINE__;

@@ -15,16 +15,16 @@ On the other device, scan the QR code or open [Camera Receiver](https://purrfec.
 | Sender control | Start with | When to change it |
 | --- | --- | --- |
 | Display | **Universal** | Try **Fast IPS / OLED** when the picture is sharp and the panel has little persistence |
-| Target rate | **30 FPS** | Try 20 for slower capture, or 60 or 120 if the display and camera keep up |
+| Target rate | **30 FPS** | Try 20 for slower capture or 60 in bright light. Reserve 120 for high-speed cameras. |
 | View | Most of the pattern in focus | Use **Fullscreen Canvas** to increase the number of camera pixels per tile |
 
 Keep the sender tab visible because the app pauses rendering in a hidden tab. **Raw Goodput** estimates the [sender's rendering rate](BENCHMARKS.md#2-how-many-bytes-fit-in-a-refresh) in decimal MB/s. It updates every eight rendered frames using the frames and elapsed time since the latest start or resume. Receiver progress depends on which blocks the camera can read.
 
-**Switching files or display profiles?** Click **Pause Fountain** and **Stop Camera** before switching. Check **Payload** and the display setting, then restart the camera with **Start Camera** before starting the fountain. This clears the old receiver state. For a brief obstruction during the same transfer, leave the camera running to keep its progress.
+**Switching files or display profiles?** Pause the fountain, make the change, tap **Reset Fountain** on the receiver and restart the sender. The camera can stay on. Each sender reload advances an eight-bit session epoch, including when the file size stays the same. A receiver ignores a different epoch until reset. If the final payload check fails, the app resets automatically and keeps scanning.
 
 Selecting a file over 32 MiB pauses the sender and shows an error. The previous file stays loaded if there was one. Choose a file within the limit and confirm its name and size before resuming.
 
-The receiver viewfinder draws a small 16:9 screen map showing which part of the sender display is currently in view, along with aim cues when zoomed in off-center. Hold steady while the block count climbs — you can recover the entire file from a partial crop without panning across every area. If the frame number stays unchanged for two seconds while locked, the viewfinder alerts you to check that the sender shows **LIVE** (a paused Universal first frame carries at most 1,708 of the sample photo's 7,438 blocks).
+The receiver viewfinder draws a small 16:9 screen map showing which part of the sender display is currently in view, along with aim cues when zoomed in off-center. Hold steady while the block count climbs — you can recover the entire file from a partial crop without panning across every area. If the frame number stays unchanged for two seconds while locked, the viewfinder alerts you to check that the sender shows **LIVE** (a paused Universal first frame carries at most 1,708 of the sample photo's 7,438 blocks). If the display advances but the receiver gains at most four blocks in three seconds of lock, center the pattern, refocus, improve the lighting and try 30 FPS.
 
 Progress stays below 100% until SHA-256 verification succeeds. At 100% the camera stops, recognized images open in an inline preview and **Download Verified File** appears right beneath the viewfinder. Stop the sender with **Pause Fountain**, or use a [return beacon](#how-can-the-sender-stop-automatically).
 
@@ -49,7 +49,7 @@ cmake --build build --parallel
 ctest --test-dir build --output-on-failure
 ```
 
-Use [Bobcat 1.0](https://github.com/catid/bobcat) commit `a7cca25` in `../bobcat` or supply its actual path. Upgrade both optical endpoints together. Matching ABI numbers alone cannot establish wire compatibility. The `airgap_inner` test checks all three 28-byte codewords against fixed vectors.
+Use [Bobcat 1.0](https://github.com/catid/bobcat) commit `7203e8f` in `../bobcat` or supply its actual path. Upgrade both optical endpoints together. Matching ABI numbers alone cannot establish wire compatibility. The `airgap_inner` test checks all three 28-byte codewords against fixed vectors.
 
 [CMake](../CMakeLists.txt) can fetch the pinned sources when the commits are available from their remotes. For an offline build also set `-DAIRGAP_WIREHAIR_DIR=/path/to/wirehair` to [Wirehair](https://github.com/catid/wirehair/tree/7ab139673286f90a646cd171a4025dcf769aa59d). Each directory must contain `CMakeLists.txt`.
 
@@ -242,7 +242,7 @@ The encoder copies the file and name on successful initialization. Both handles 
 
 Each camera frame must be at least 160 × 120 and fit both configured maxima. For a 1080 × 1920 portrait camera, set `max_camera_width = 1080` and `max_camera_height = 1920` before querying the receiver workspace.
 
-The receiver reserves space for the largest allowed camera image and transfer. For example, a 1080 × 768 receiver with a 65,472-byte file limit needs **4,832,000 bytes** in the measured native build. Your camera buffers are separate.
+The receiver reserves space for the largest allowed camera image and transfer. For example, a 1080 × 768 receiver with a 65,472-byte file limit needs **4,846,400 bytes** in the measured native build. Your camera buffers are separate.
 
 <details>
 <summary>How are sessions distinguished?</summary>
@@ -323,19 +323,20 @@ The [build script](../scripts/build_wasm.sh) needs Bash, Clang and Clang++ with 
 
 The script looks for Wirehair in `AIRGAP_WIREHAIR_DIR`, `../wirehair`, or `build/_deps/wirehair-src`, and looks for Bobcat in `AIRGAP_BOBCAT_DIR`, `../bobcat`, or `build/_deps/bobcat-src`. A CMake cache variable won't set the shell variables, while a normal FetchContent configure in `build` populates both `build/_deps/*-src` paths.
 
-The browser links only the Bobcat decoder kernels needed by AirGap. The [adapter](../src/airgap_bobcat_wasm.cpp) depends on the pinned source layout. Run the differential test below with the same compiler, sysroot and Bobcat checkout. To compare with the full C99 decoder, build in a separate directory with `AIRGAP_WASM_FULL_BOBCAT=1`. That configuration exceeds the browser size budgets.
+AirGap builds only the tail-biting regime of Bobcat for native and browser use. The differential test compares the C99 plan API with the general encoder and decoder for the same profiles. Use the same compiler, sysroot and Bobcat checkout for both scripts. The field tests use Node.js 22.15 or newer.
 
 ```bash
 export AIRGAP_BOBCAT_DIR=../bobcat
 bash scripts/build_wasm.sh build/wasm
 bash scripts/test_wasm_inner.sh build/wasm
 node bindings/wasm/test_node.mjs build/wasm
+node tests/web_field.mjs build/wasm
 python3 -m http.server 8000 --bind 127.0.0.1
 ```
 
 Open [the local app](http://localhost:8000/web/) on that computer. The Node suite includes machine-dependent [timing checks](BENCHMARKS.md). The server command serves the repository locally so that `web/`, `bindings/wasm/` and `build/wasm/` share an origin.
 
-For a second device, use an HTTPS address it can reach, or serve a local copy on each device. A phone opening `localhost` connects to itself. To host only the app, preserve the relative paths to the [web assets](../web/), [ES module](../bindings/wasm/airgap.mjs) and both generated modules under `build/wasm/`.
+For a second device, use an HTTPS address it can reach, or serve a local copy on each device. A phone opening `localhost` connects to itself. To host only the app, preserve the relative paths to the [web assets](../web/), [ES module](../bindings/wasm/airgap.mjs) and both generated modules under `build/wasm/`. Update the `?v=` values in `web/index.html` together when replacing assets. The app passes its query string to the worker, JS dependencies and WASM binaries.
 
 The [page policy](../web/index.html) allows same-origin scripts, workers and fetches and enables `'wasm-unsafe-eval'`. The app loads the modules and sample from the server. File selection, rendering, decoding and download happen locally.
 
@@ -382,7 +383,7 @@ Use `purrfec_airgap_scalar.wasm` on a runtime without SIMD128. The browser app [
 
 ## Why isn't the block count moving?
 
-Pass an `airgap_frame_stats_t` pointer as the last argument to `airgap_receiver_ingest_frame` for the current capture. Call `airgap_receiver_diagnostics` for the detailed snapshot. When lock is lost, the snapshot clears per-frame grid, phase, SNR and decoded fields while retaining cumulative counters.
+Pass an `airgap_frame_stats_t` pointer as the last argument to `airgap_receiver_ingest_frame` for the current capture. Call `airgap_receiver_diagnostics` for the detailed snapshot. When lock is lost, the snapshot clears per-frame grid, refresh timing, SNR and decoded fields while retaining cumulative counters.
 
 | Observation | What to check |
 | --- | --- |

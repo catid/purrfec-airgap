@@ -175,6 +175,7 @@ airgap_status_t airgap_sender_init(
   auto *base = static_cast<uint8_t *>(workspace);
   auto *s = reinterpret_cast<airgap_sender_t *>(base + L.off_hdr);
   std::memset(s, 0, sizeof(*s));
+  if (!s->plans.init()) return AIRGAP_ERR_ABI_MISMATCH;
   s->ws_bytes = L.total_ws;
   s->cfg = cfg_snap;
   s->active_backend = active;

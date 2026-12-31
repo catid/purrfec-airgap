@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' blob:; connect-src 'self'; worker-src 'self'; media-src 'self' blob:; object-src 'none'; base-uri 'none'" />
   <title>purrfec-airgap — Offline Display-to-Camera Fountain Bridge</title>
-  <link rel="stylesheet" href="./styles.css" />
+  <link rel="stylesheet" href="./styles.css?v=20261231-7203e8f" />
 </head>
 <body>
   <header>
@@ -36,7 +36,7 @@
           <option value="20">20 FPS</option>
           <option value="30" selected>30 FPS (Phone Default)</option>
           <option value="60">60 FPS</option>
-          <option value="120">120 FPS</option>
+          <option value="120">120 FPS (High-Speed Camera Only)</option>
         </select>
         <button id="txToggleBtn" class="primary" type="button" disabled>Start Optical Fountain</button>
         <button id="txBeaconCamBtn" type="button" disabled>Enable 2-Laptop Beacon Cam</button>
@@ -168,6 +168,6 @@
     </section>
   </main>
 
-  <script type="module" src="./app.mjs"></script>
+  <script type="module" src="./app.mjs?v=20261231-7203e8f"></script>
 </body>
 </html>

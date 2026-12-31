@@ -11,7 +11,7 @@
     - Reflection-even linear 2D PSF operators & concrete radial/even spatial kernels
       (`IsLinearOp2D`, `CommutesWithReflections`, `applyKernel2D`, `radialPsfKernel`),
     - Unknown quadratic display/ISP gamma (`quadGamma`, `applyQuadGamma`), and
-    - Three-phase `t mod 3` cyclic subspace schedule (`cyclicGrade3`).
+    - Three-slot `t mod 3` cyclic subspace schedule (`cyclicGrade3`).
 -/
 
 namespace AirgapBounds
@@ -276,11 +276,11 @@ def IsEvenHeadroomQ12 (phi : Int → Int) : Prop :=
   (∀ u : Int, phi (-u) = phi u) ∧
   (∀ u : Int, (u.natAbs : Int) ≤ 4096 → 0 ≤ phi u ∧ phi u ≤ 4096 - (u.natAbs : Int))
 
-/-- Carbon maximal piecewise-linear `V_{0,0}` headroom envelope `Phi_lin(u) = max(0, 4096 - |u|)`. -/
+/-- maximal piecewise-linear `V_{0,0}` headroom envelope `Phi_lin(u) = max(0, 4096 - |u|)`. -/
 def phiLinearQ12 (u : Int) : Int :=
   if (u.natAbs : Int) ≤ 4096 then 4096 - (u.natAbs : Int) else 0
 
-/-- Astra smooth concave quadratic `V_{0,0}` envelope `Phi_quad(g, u) = tdiv(2 * g * (4096^2 - u^2), 4096^2)`. -/
+/-- smooth concave quadratic `V_{0,0}` envelope `Phi_quad(g, u) = tdiv(2 * g * (4096^2 - u^2), 4096^2)`. -/
 def phiConcaveQ12 (g u : Int) : Int :=
   if (u.natAbs : Int) ≤ 4096 then
     Int.tdiv (2 * g * (4096 * 4096 - u * u)) (4096 * 4096)
@@ -303,7 +303,7 @@ def blockSum64 (x0 y0 w h : Nat) (f : Cell64) : Int :=
         if hy : y0 + dy < 64 then f ⟨x0 + dx, hx⟩ ⟨y0 + dy, hy⟩ else 0
       else 0))
 
-/-- Astra `[0, 4096]` (`[0, 1]`) concave child-mean split step `tdiv(4 * g * m * (4096 - m), 4096^2)`. -/
+/-- `[0, 4096]` (`[0, 1]`) concave child-mean split step `tdiv(4 * g * m * (4096 - m), 4096^2)`. -/
 def concaveSplitDeltaQ12 (g m : Int) : Int :=
   Int.tdiv (4 * g * m * (4096 - m)) (4096 * 4096)
 
@@ -419,26 +419,26 @@ def lcdGhostPairObs64 (cA : Int) (aCurr : Cell64) (cB : Int) (bCurr : Cell64)
 def lcdGhostDfeDemod64 (v yObs bPrev : Cell64) (cP : Int) : Int :=
   inner64 v yObs - cP * inner64 v bPrev
 
-/-- Strictly increasing 5-patch radiometric stair knot vector `(v0 < v1 < v2 < v3 < v4)`. -/
+/-- Strictly increasing 5-patch radiometric stair knot vector `(knot0 < knot1 < knot2 < knot3 < knot4)`. -/
 structure Pwl5Knots where
-  v0 : Int
-  v1 : Int
-  v2 : Int
-  v3 : Int
-  v4 : Int
+  knot0 : Int
+  knot1 : Int
+  knot2 : Int
+  knot3 : Int
+  knot4 : Int
 
-/-- Strict monotonicity predicate `v0 < v1 < v2 < v3 < v4` for measured static calibration patches. -/
+/-- Strict monotonicity predicate `knot0 < knot1 < knot2 < knot3 < knot4` for measured static calibration patches. -/
 def validPwl5Knots (k : Pwl5Knots) : Prop :=
-  k.v0 < k.v1 ∧ k.v1 < k.v2 ∧ k.v2 < k.v3 ∧ k.v3 < k.v4
+  k.knot0 < k.knot1 ∧ k.knot1 < k.knot2 ∧ k.knot2 < k.knot3 ∧ k.knot3 < k.knot4
 
 /-- Zero-parameter 5-knot piecewise-linear inverse LUT mapping measured sensor intensity `z`
-    into `[0, 4096]` (`Q12` `{0, 1024, 2048, 3072, 4096}` at `{v0, v1, v2, v3, v4}`). -/
+    into `[0, 4096]` (`Q12` `{0, 1024, 2048, 3072, 4096}` at `{knot0, knot1, knot2, knot3, knot4}`). -/
 def pwl5InvQ12 (k : Pwl5Knots) (z : Int) : Int :=
-  if z ≤ k.v0 then 0
-  else if z ≤ k.v1 then (1024 * (z - k.v0)) / (k.v1 - k.v0)
-  else if z ≤ k.v2 then 1024 + (1024 * (z - k.v1)) / (k.v2 - k.v1)
-  else if z ≤ k.v3 then 2048 + (1024 * (z - k.v2)) / (k.v3 - k.v2)
-  else if z ≤ k.v4 then 3072 + (1024 * (z - k.v3)) / (k.v4 - k.v3)
+  if z ≤ k.knot0 then 0
+  else if z ≤ k.knot1 then (1024 * (z - k.knot0)) / (k.knot1 - k.knot0)
+  else if z ≤ k.knot2 then 1024 + (1024 * (z - k.knot1)) / (k.knot2 - k.knot1)
+  else if z ≤ k.knot3 then 2048 + (1024 * (z - k.knot2)) / (k.knot3 - k.knot2)
+  else if z ≤ k.knot4 then 3072 + (1024 * (z - k.knot3)) / (k.knot4 - k.knot3)
   else 4096
 
 end AirgapBounds

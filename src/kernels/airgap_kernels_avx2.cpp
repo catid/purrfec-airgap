@@ -13,22 +13,22 @@ namespace airgap::kernels {
 namespace {
 
 [[maybe_unused]] static inline void deinterleave16_avx2(
-    __m256i v0, __m256i v1, __m256i &ev, __m256i &od) noexcept {
+    __m256i row0, __m256i row1, __m256i &ev, __m256i &od) noexcept {
   const __m256i shuf = _mm256_setr_epi8(
       0, 1, 4, 5, 8, 9, 12, 13, 2, 3, 6, 7, 10, 11, 14, 15,
       0, 1, 4, 5, 8, 9, 12, 13, 2, 3, 6, 7, 10, 11, 14, 15);
-  const __m256i p0 = _mm256_shuffle_epi8(v0, shuf);
-  const __m256i p1 = _mm256_shuffle_epi8(v1, shuf);
+  const __m256i p0 = _mm256_shuffle_epi8(row0, shuf);
+  const __m256i p1 = _mm256_shuffle_epi8(row1, shuf);
   ev = _mm256_permute4x64_epi64(_mm256_unpacklo_epi64(p0, p1), 0xD8);
   od = _mm256_permute4x64_epi64(_mm256_unpackhi_epi64(p0, p1), 0xD8);
 }
 
 [[maybe_unused]] static inline void deinterleave8_sse(
-    __m128i v0, __m128i v1, __m128i &ev, __m128i &od) noexcept {
+    __m128i row0, __m128i row1, __m128i &ev, __m128i &od) noexcept {
   const __m128i shuf = _mm_setr_epi8(
       0, 1, 4, 5, 8, 9, 12, 13, 2, 3, 6, 7, 10, 11, 14, 15);
-  const __m128i p0 = _mm_shuffle_epi8(v0, shuf);
-  const __m128i p1 = _mm_shuffle_epi8(v1, shuf);
+  const __m128i p0 = _mm_shuffle_epi8(row0, shuf);
+  const __m128i p1 = _mm_shuffle_epi8(row1, shuf);
   ev = _mm_unpacklo_epi64(p0, p1);
   od = _mm_unpackhi_epi64(p0, p1);
 }

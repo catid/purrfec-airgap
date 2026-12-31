@@ -7,14 +7,11 @@
  * transferable ImageData buffers (zero COOP/COEP or SharedArrayBuffer headers required).
  */
 
-import {
-  AIRGAP_DEFAULT_WIDTH,
-  AIRGAP_DEFAULT_HEIGHT,
-  AirgapBackend,
-  AirgapPixelFormat,
-  AirgapStatus,
-  loadAirgapWasm,
-} from "../bindings/wasm/airgap.mjs";
+const bindingUrl = new URL("../bindings/wasm/airgap.mjs", import.meta.url);
+bindingUrl.search = new URL(import.meta.url).search;
+// Register the message handler synchronously. The first init can arrive
+// while the versioned binding is still loading.
+let binding;
 
 const DEFAULT_MAX_AXIS = 1920;
 const DEFAULT_MAX_TRANSFER_BYTES = 33554432;
@@ -29,8 +26,8 @@ function ensureReceiver(maxW = DEFAULT_MAX_AXIS, maxH = DEFAULT_MAX_AXIS) {
   if (!airgapMod) {
     throw new Error("WASM module not initialized in rx_worker");
   }
-  const capW = Math.max(DEFAULT_MAX_AXIS, maxW >>> 0, AIRGAP_DEFAULT_WIDTH);
-  const capH = Math.max(DEFAULT_MAX_AXIS, maxH >>> 0, AIRGAP_DEFAULT_HEIGHT);
+  const capW = Math.max(DEFAULT_MAX_AXIS, maxW >>> 0, binding.AIRGAP_DEFAULT_WIDTH);
+  const capH = Math.max(DEFAULT_MAX_AXIS, maxH >>> 0, binding.AIRGAP_DEFAULT_HEIGHT);
   if (receiver && capW <= rxCapW && capH <= rxCapH) {
     return;
   }
@@ -41,7 +38,7 @@ function ensureReceiver(maxW = DEFAULT_MAX_AXIS, maxH = DEFAULT_MAX_AXIS) {
     rxCapH = 0;
   }
   receiver = airgapMod.createReceiver({
-    backend: AirgapBackend.AUTO,
+    backend: binding.AirgapBackend.AUTO,
     maxCameraWidth: capW,
     maxCameraHeight: capH,
     maxTransferBytes,
@@ -59,9 +56,10 @@ self.addEventListener("message", async (ev) => {
       if (typeof msg.maxTransferBytes === "number" && msg.maxTransferBytes > 0) {
         maxTransferBytes = msg.maxTransferBytes >>> 0;
       }
-      airgapMod = await loadAirgapWasm(new URL(msg.wasmUrl, self.location.href));
+      binding = await import(bindingUrl);
+      airgapMod = await binding.loadAirgapWasm(new URL(msg.wasmUrl, self.location.href));
       ensureReceiver(msg.maxW || DEFAULT_MAX_AXIS, msg.maxH || DEFAULT_MAX_AXIS);
-      const backendId = airgapMod.activeBackend(AirgapBackend.AUTO);
+      const backendId = airgapMod.activeBackend(binding.AirgapBackend.AUTO);
       self.postMessage({
         type: "ready",
         version: airgapMod.versionString(),
@@ -129,7 +127,15 @@ self.addEventListener("message", async (ev) => {
       ensureReceiver(w, h);
       const u8 = new Uint8Array(buf, 0, needed);
       const t0 = performance.now();
-      const st = receiver.ingestFrame(u8, w, h, AirgapPixelFormat.RGBA8);
+      let st;
+      try {
+        st = receiver.ingestFrame(u8, w, h, binding.AirgapPixelFormat.RGBA8);
+      } catch (err) {
+        if (err?.status !== binding.AirgapStatus.ERR_CORRUPT_PAYLOAD) throw err;
+        receiver.reset();
+        self.postMessage({ type: "sessionReset", gen: msg.gen, feedback: receiver.feedback() });
+        return;
+      }
       const wasmMs = performance.now() - t0;
       const diag = receiver.diagnostics();
       const feedback = receiver.feedback();
@@ -137,7 +143,7 @@ self.addEventListener("message", async (ev) => {
       let manifest = null;
       let payloadBuf = null;
       const transfers = [];
-      if (st.status === AirgapStatus.COMPLETE) {
+      if (st.status === binding.AirgapStatus.COMPLETE) {
         manifest = receiver.manifest();
         const copy = receiver.copyPayload();
         payloadBuf = copy.buffer.byteLength === copy.byteLength && copy.byteOffset === 0

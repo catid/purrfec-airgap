@@ -190,7 +190,7 @@ typedef struct airgap_receiver_diagnostics_s {
   uint32_t resample_dpw_us;          /* Native linearize + tile resample + Haar transform time (us) */
   uint32_t fec_decode_us;            /* Native Bobcat + SipHash-2-4 + Wirehair V3 decode time (us) */
   uint32_t frames_ingested;          /* Total camera frames passed to airgap_receiver_ingest_frame */
-  uint32_t frames_locked;            /* Total camera frames achieving geometric + phase lock */
+  uint32_t frames_locked;            /* Total camera frames achieving geometric and timing lock */
   uint32_t reserved0;                /* Explicit 8-byte struct tail alignment -> exact 256 B */
 } airgap_receiver_diagnostics_t;
 

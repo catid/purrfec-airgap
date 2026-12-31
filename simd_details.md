@@ -5,11 +5,11 @@
 AirGap 1.0 compiles every architecture-specific translation unit in strict per-TU isolation ([`CMakeLists.txt#L138-L197`](CMakeLists.txt#L138-L197), `-fno-exceptions -fno-rtti -fno-lto`, `0 B` `.bss`, `0` baseline SIMD leaks, bounded stack frames in the AirGap objects) across three vector layers:
 
 1. **4-Slot Optical DSP `KernelTable` ([`src/kernels/airgap_kernels.hpp#L16-L32`](src/kernels/airgap_kernels.hpp#L16-L32)) across 5 targets (`Scalar`, `AVX2`, `AVX-512BW`, baseline `ARMv8.0-A` NEON, freestanding `WASM SIMD128` `-mno-relaxed-simd`):**
-   - **`pyr_downsample_2x_q12`:** Vectorized `2×2` `Q12` linear-light box-filter pyramid `(a + b + c + d + 2) >> 2` in 16-bit unsigned lanes (`max sum = 16,386 < 65,535`), feeding a rolling 32-row integral-image bullseye detector and a rotating 3-phase cold-search budget so unlocked `1080 × 1920` background clutter rejects in a few milliseconds.
+   - **`pyr_downsample_2x_q12`:** Vectorized `2×2` `Q12` linear-light box-filter pyramid `(a + b + c + d + 2) >> 2` in 16-bit unsigned lanes (`max sum = 16,386 < 65,535`), feeding a rolling 32-row integral-image bullseye detector and a rotating 3-slot cold-search budget so unlocked `1080 × 1920` background clutter rejects in a few milliseconds.
    - **`resample_tile56_q12`:** Scale-gated subpixel (`Q8`, `1/256 px`) bilinear tile resampler over each tile's `56` non-collar cells (`224` quadrant centers below `42.5 px/tile`, or `896` patch centers + `64×64` Haar input buffer at `≥ 42.5 px/tile`) with fused `Q12` specular-glare blanking (`raw_q12 ≥ glare_q12`). On WebAssembly SIMD128, a dedicated 4-lane `i32x4`/`i16x8` resampler ([`airgap_kernels_wasm_simd128.cpp#L127-L237`](src/kernels/airgap_kernels_wasm_simd128.cpp#L127-L237)) evaluates all four quadrants of a cell simultaneously for mobile phone views.
    - **`dpw_tree64_q12` & `dpw_tree64_batch_q12`:** Six-level `64×64 → 1×1` `int16_t` 2D Haar wavelet reduction (`4,095` zero-mean detail modes + root mean; inputs clamped to `±2,044` so two `>> 1` fine levels stay within `±32,704`). Vector backends compute levels `64→32`, `32→16`, and `16→8` in register via 16-bit lane permutes/unzips and share the `8→1` scalar tail ([`airgap_kernels.hpp#L60-L68`](src/kernels/airgap_kernels.hpp#L60-L68)).
 2. **Bobcat 1.0 tail-biting inner code**
-   - Native receivers use the C99 decoder. Browser builds select the matching scalar or SIMD128 kernel, preparing three local plans per capture. The receiver uses the same 32 KiB of scratch for every unit.
+   - Native and browser builds use the Bobcat C99 plan API. Each handle prepares three immutable plans once. The receiver uses the same 32 KiB of scratch for every unit.
 3. **Outer [`Wirehair`](https://github.com/catid/wirehair) (`WHV3K002`) Fountain Kernels & Zero-Import WASM Web Worker Pipeline:**
    - Preallocated strip-major `GF(2)`/`GF(2⁶⁴)` fountain solver + freestanding zero-import `purrfec_airgap_simd128.wasm` and `purrfec_airgap_scalar.wasm` modules executed off-thread in [`web/rx_worker.mjs`](web/rx_worker.mjs) with `Transferable` `ImageData` buffer handoff, single-in-flight frame pacing, and adaptive `640..1920` ROI cropping ([`web/app.mjs#L968`](web/app.mjs#L968)).
 
@@ -205,7 +205,7 @@ The receiver groups up to four tiles per call. The batch kernels iterate over ti
 
 ## 5. How does the inner trellis fit in L1 cache?
 
-The 64-byte-aligned [inner workspace](src/airgap_inner_fec.hpp) takes 33,344 bytes on native builds. Of those, 32,768 bytes are Bobcat scratch. The browser adds three 4,800-byte plans for a total of 47,744 bytes. Each plan contains mutable branch costs, so it belongs to a single receiver. The [browser adapter](src/airgap_bobcat_wasm.cpp) rebuilds the plans when the receiver switches from image search to tile decoding.
+The 64-byte-aligned [inner workspace](src/airgap_inner_fec.hpp) takes 33,344 bytes, including 32,768 bytes of Bobcat scratch. Each native or browser sender and receiver also reserves three 4,800-byte plans outside the image buffers. Initialization checks each size and wire fingerprint before calling `bobcat_fec_plan_init`. The plans remain immutable across frames and receiver resets.
 
 ### How does the decoder avoid dividing by the mean 224 times?
 
@@ -226,7 +226,7 @@ The strict check rejects erasures. If the signs describe a valid codeword and th
 
 ### How much decoder storage is required?
 
-All three [profiles](math.md#5-how-does-tail-biting-inner-coding-work) select the 32 KiB decoder with `BOBCAT_FLAG_LOW_RAM_32K`. Removing the flag from the soft retry would raise the scratch requirement to 512 KiB. Receiver initialization checks both paths before using the caller’s arena. Scratch excludes the stack and the browser plans.
+All three [profiles](math.md#5-how-does-tail-biting-inner-coding-work) select the 32 KiB decoder with `BOBCAT_FLAG_LOW_RAM_32K`. Removing the flag from the soft retry would raise the scratch requirement to 512 KiB. Receiver initialization checks both paths before using the caller’s arena. Scratch excludes the stack and the per-handle plans.
 
 <details>
 <summary>What keeps a noisy frame from triggering Stage-2 list search everywhere?</summary>
@@ -247,7 +247,7 @@ When `S2` is inactive (`< 42.5 px/tile`), up to `4,800` unspent tokens from the 
 
 The C caller supplies a 64-byte-aligned arena for each handle. The size query accounts for the configured maximum camera dimensions and file size. The renderer and receiver reuse these arenas without allocating on the heap during the native hot path.
 
-The receiver needs the image pyramid and peak lists during search, then the tile Haar buffers and `InnerFecWorkspace` after finding the lattice. These two uses share an area sized to the **larger** requirement, keeping the total `1080 × 768` (`65,472 B` max file) receiver arena at **4,832,000 bytes** (`4.61 MiB`). The linear image and persistent tracking and fountain state live separately.
+The receiver needs the image pyramid and peak lists during search, then the tile Haar buffers and `InnerFecWorkspace` after finding the lattice. These two uses share an area sized to the **larger** requirement, keeping the total `1080 × 768` (`65,472 B` max file) receiver arena at **4,846,400 bytes** (`4.62 MiB`). The linear image and persistent tracking and fountain state live separately.
 
 <details>
 <summary>How much memory does combining several captures cost?</summary>

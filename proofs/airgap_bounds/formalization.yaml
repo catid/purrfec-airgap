@@ -7,7 +7,7 @@ project:
     Complete zero-Mathlib (Init-only) Lean 4 formalization of purrfec-airgap
     (AIRGAP_1.0 DPW-Tree): reflection-parity 8x8 2D Walsh modulation,
     symmetric optical defocus-PSF subspace invariance, F_2^2-graded unknown-quadratic-gamma
-    cross-talk immunity, 3-phase cyclic exposure-blend + LCD-ghost separation,
+    cross-talk immunity, 3-slot cyclic exposure-blend + LCD-ghost separation,
     V_{0,0} even-envelope headroom & Klein-parity closure, concave split rail/energy bounds,
     gamma_c-tube fine-headroom floor, 4,095-DoF 60 Hz DPW-Tree completeness & rolling-tear
     orthogonality, Klein-parity header pair-straddle invariance, minimax LP weak duality,
@@ -50,7 +50,7 @@ formalizations:
         lean: "AirgapBounds.quadratic_gamma_zero_crosstalk_oe_eo"
         module: "AirgapBounds.QuadraticGamma"
         status: "proved"
-      - source: "Ledger 04: Three-Phase t mod 3 Cyclic Subspace Schedule Orthogonal Separation of Consecutive Frame Triples Under Arbitrary LCD-Ghost + Exposure-Blend Weights"
+      - source: "Ledger 04: Three-slot t mod 3 Cyclic Subspace Schedule Orthogonal Separation of Consecutive Frame Triples Under Arbitrary LCD-Ghost + Exposure-Blend Weights"
         lean: "AirgapBounds.three_phase_cyclic_exposure_ghost_separation"
         module: "AirgapBounds.CyclicGhost"
         status: "proved"
@@ -58,7 +58,7 @@ formalizations:
         lean: "AirgapBounds.even_envelope_v00_klein_parity_closure"
         module: "AirgapBounds.EvenEnvelope"
         status: "proved"
-      - source: "Ledger 06: Astra Concave Child-Mean Split [0, 4096] Rail Safety, Parent-Mean Conservation, Midpoint Attainment, and Bernoulli-Bounded Quadratic Detail Energy"
+      - source: "Ledger 06: Concave Child-Mean Split [0, 4096] Rail Safety, Parent-Mean Conservation, Midpoint Attainment, and Bernoulli-Bounded Quadratic Detail Energy"
         lean: "AirgapBounds.astra_concave_split_q12_bounds_and_variance"
         module: "AirgapBounds.ConcaveTube"
         status: "proved"

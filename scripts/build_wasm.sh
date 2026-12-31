@@ -141,6 +141,7 @@ COMMON_FLAGS=(
   "--sysroot=${WASI_SYSROOT}"
   ${RES_ARGS[@]+"${RES_ARGS[@]}"}
   -Oz
+  -fstack-usage
   -DNDEBUG
   -fno-exceptions
   -fno-lto
@@ -156,6 +157,7 @@ HOT_FLAGS=(
   "--sysroot=${WASI_SYSROOT}"
   ${RES_ARGS[@]+"${RES_ARGS[@]}"}
   -O3
+  -fstack-usage
   -DNDEBUG
   -fno-exceptions
   -fno-lto
@@ -185,7 +187,9 @@ build_variant() {
   local airgap_defs=(-DAIRGAP_STATIC)
   local airgap_inc=(-I"${REPO_ROOT}/include" -I"${REPO_ROOT}/src" -I"${WIREHAIR_DIR}/include" -I"${BOBCAT_DIR}/include")
   local bobcat_defs=(-DBOBCAT_BUILDING -DBOBCAT_STATIC -DBOBCAT_HAS_WASM32=1 -DBOBCAT_HAS_TU_TARGET_FLAGS=1
-                     -UNDEBUG -fstack-usage -fno-strict-aliasing -fno-vectorize -fno-slp-vectorize)
+                     -DBOBCAT_ENABLE_REGIME_SHORT=0 -DBOBCAT_ENABLE_REGIME_TBCC=1
+                     -DBOBCAT_ENABLE_REGIME_PLOTKIN=0 -DBOBCAT_ENABLE_REGIME_LDPC=0
+                     -fno-strict-aliasing -fno-vectorize -fno-slp-vectorize)
   local bc_kernel="${BOBCAT_DIR}/src/fec/bobcat_fec_scalar.cpp"
   local bc_api_defs=()
   if [[ "${mode}" == "simd128" ]]; then
@@ -195,11 +199,6 @@ build_variant() {
     bobcat_defs+=(-DBOBCAT_HAS_FEC_WASM_SIMD128=1 -mbulk-memory)
     bc_kernel="${BOBCAT_DIR}/src/fec/bobcat_fec_wasm_simd128.inl"
     bc_api_defs+=(-DBOBCAT_WASM_ONLY -ffreestanding -nostdlibinc -nostdinc++)
-  fi
-  if [[ "${AIRGAP_WASM_FULL_BOBCAT:-0}" != 1 ]]; then
-    bc_kernel="${REPO_ROOT}/src/airgap_bobcat_wasm.cpp"
-    airgap_defs+=(-DAIRGAP_WASM_TBCC=1)
-    bobcat_defs+=(-DAIRGAP_WASM_TBCC=1)
   fi
 
   local pids=()
@@ -228,7 +227,7 @@ build_variant() {
       -c "${WIREHAIR_DIR}/codec/v3/kernels/wh3_kernels_wasm_simd128.cpp" -o "${objdir}/wh3_simd128.o"
   fi
 
-  # 3. Bobcat 1.0 tail-biting inner FEC. Keep Bobcat runtime checks enabled.
+  # 3. Bobcat 1.0 tail-biting inner FEC.
   run_bg "${CLANGXX_BIN}" "${HOT_FLAGS[@]}" -std=c++20 -fno-rtti -mno-simd128 \
     "${bobcat_defs[@]}" -I"${BOBCAT_DIR}/include" -I"${BOBCAT_DIR}/src/fec" \
     "${bc_api_defs[@]}" -c "${BOBCAT_DIR}/src/fec/api.cpp" -o "${objdir}/bc_api.o"

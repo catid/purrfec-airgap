@@ -90,15 +90,15 @@ export function fallbackViewportFromRegionMask(cornerMask, hdrTopOk, hdrMidOk, h
     [0.15, 0.38, 0.46, 0.62], // 8: QL (u=2..5, v=3)
     [0.54, 0.38, 0.85, 0.62], // 9: QR (u=7..10, v=3)
   ];
-  let u0 = 1.0, v0 = 1.0, u1 = 0.0, v1 = 0.0;
+  let u0 = 1.0, row0 = 1.0, u1 = 0.0, row1 = 0.0;
   let hit = false;
   for (let i = 0; i < 10; i++) {
     if (cornerMask & (1 << i)) {
       const [bx0, by0, bx1, by1] = REG_BOXES[i];
       if (bx0 < u0) u0 = bx0;
-      if (by0 < v0) v0 = by0;
+      if (by0 < row0) row0 = by0;
       if (bx1 > u1) u1 = bx1;
-      if (by1 > v1) v1 = by1;
+      if (by1 > row1) row1 = by1;
       hit = true;
     }
   }
@@ -106,26 +106,26 @@ export function fallbackViewportFromRegionMask(cornerMask, hdrTopOk, hdrMidOk, h
     if (!hdrTopOk && !hdrMidOk && !hdrBotOk) return null;
     u0 = 0.25;
     u1 = 0.75;
-    v0 = hdrTopOk ? 0.0 : (hdrMidOk ? 0.28 : 0.65);
-    v1 = hdrBotOk ? 1.0 : (hdrMidOk ? 0.72 : 0.35);
+    row0 = hdrTopOk ? 0.0 : (hdrMidOk ? 0.28 : 0.65);
+    row1 = hdrBotOk ? 1.0 : (hdrMidOk ? 0.72 : 0.35);
   } else {
-    if (hdrTopOk) v0 = Math.min(v0, 0.04);
-    if (hdrBotOk) v1 = Math.max(v1, 0.96);
+    if (hdrTopOk) row0 = Math.min(row0, 0.04);
+    if (hdrBotOk) row1 = Math.max(row1, 0.96);
   }
   const cu = 0.5 * (u0 + u1);
-  const cv = 0.5 * (v0 + v1);
+  const cv = 0.5 * (row0 + row1);
   return {
     quadUv: [
-      { u: u0, v: v0 },
-      { u: u1, v: v0 },
-      { u: u1, v: v1 },
-      { u: u0, v: v1 },
+      { u: u0, v: row0 },
+      { u: u1, v: row0 },
+      { u: u1, v: row1 },
+      { u: u0, v: row1 },
     ],
     centerUv: { u: cu, v: cv },
     uMin: u0,
     uMax: u1,
-    vMin: v0,
-    vMax: v1,
+    vMin: row0,
+    vMax: row1,
   };
 }
 
@@ -183,46 +183,57 @@ export class StuckSenderTracker {
   }
 
   reset() {
+    this.seenCornerMask = 0;
+    this.resetTimers();
+  }
+
+  resetTimers() {
     this.latchedFseq = -1;
     this.sinceMs = 0;
     this.lockedFrames = 0;
-    this.seenCornerMask = 0;
+    this.blocks = -1;
+    this.recentBlocks = [];
   }
 
   update(st, diag, nowMs) {
-    if (!st || !diag || st.transferComplete) {
-      this.latchedFseq = -1;
-      this.sinceMs = 0;
-      this.lockedFrames = 0;
-      return { isStuck: false, stuckFseq: -1, stuckDurationMs: 0, seenCornerMask: this.seenCornerMask };
-    }
-    if ((st.anchorsDetected >>> 0) < 3) {
-      return { isStuck: false, stuckFseq: -1, stuckDurationMs: 0, seenCornerMask: this.seenCornerMask };
+    if (!st || !diag || st.transferComplete || (st.anchorsDetected >>> 0) < 3) {
+      this.resetTimers();
+      return { isStuck: false, progressStalled: false, stuckFseq: -1, stuckDurationMs: 0,
+        seenCornerMask: this.seenCornerMask };
     }
 
-    this.seenCornerMask |= (diag.cornerMask >>> 0);
-    const pv = diag.hdrPhasesValid >>> 0;
-    const obsFseq = (pv & 1)
-      ? (diag.hdrPhase0Fseq >>> 0)
-      : ((pv & 2) ? (diag.hdrPhase1Fseq >>> 0) : -1);
-
-    if (obsFseq < 0) {
-      return { isStuck: false, stuckFseq: -1, stuckDurationMs: 0, seenCornerMask: this.seenCornerMask };
+    // A three-second window gained at most four blocks if its fifth most
+    // recent arrival has aged out. Seed the window at lock acquisition.
+    const blocks = st.uniqueBlocksCollected >>> 0;
+    if (blocks < this.blocks) this.reset();
+    if (this.blocks < 0 || blocks - this.blocks >= 5) {
+      this.recentBlocks = Array(5).fill(nowMs);
+    } else {
+      for (let n = this.blocks; n < blocks; ++n) {
+        this.recentBlocks.shift();
+        this.recentBlocks.push(nowMs);
+      }
     }
+    this.blocks = blocks;
+    this.seenCornerMask |= diag.cornerMask >>> 0;
 
-    if (this.latchedFseq !== obsFseq || (diag.fseqDelta | 0) !== 0) {
-      this.latchedFseq = obsFseq;
+    const pv = diag.hdrPhasesValid & 3;
+    let seq = (pv & 1) ? diag.hdrPhase0Fseq >>> 0 : (pv & 2) ? diag.hdrPhase1Fseq >>> 0 : -1;
+    const moving = (diag.fseqDelta | 0) !== 0;
+    // One blurred hub can report both refreshes and overwrite either label.
+    // The delta follows the dominant refresh across the entire grid.
+    if (pv === 3 && !moving && this.latchedFseq >= 0) seq = this.latchedFseq;
+    if (seq < 0 || moving || seq !== this.latchedFseq) {
+      this.latchedFseq = seq;
       this.sinceMs = nowMs;
-      this.lockedFrames = 1;
-      return { isStuck: false, stuckFseq: obsFseq, stuckDurationMs: 0, seenCornerMask: this.seenCornerMask };
+      this.lockedFrames = 0;
     }
-
     this.lockedFrames += 1;
     const elapsedMs = Math.max(0, nowMs - this.sinceMs);
-    const isStuck = elapsedMs >= this.thresholdMs && this.lockedFrames >= this.minLockedFrames;
     return {
-      isStuck,
-      stuckFseq: obsFseq,
+      isStuck: seq >= 0 && elapsedMs >= this.thresholdMs && this.lockedFrames >= this.minLockedFrames,
+      progressStalled: nowMs - this.recentBlocks[0] >= 3000,
+      stuckFseq: seq,
       stuckDurationMs: elapsedMs,
       seenCornerMask: this.seenCornerMask,
     };
@@ -241,50 +252,36 @@ export class VideoFramePacer {
   }
 
   reset() {
-    this.rvfcSeq = 0;
-    this.hasRvfc = false;
+    this.callbackPending = false;
+    this.lastCallbackMs = -Infinity;
     this.lastQualityFrames = -1;
     this.lastCurrentTime = -1;
-    this.lastSyntheticTickMs = -Infinity;
+    this.lastTickMs = -Infinity;
     this.currentCameraSeq = 0;
     this.lastDispatchedSeq = 0;
     this.pendingBusySeq = 0;
   }
 
   notifyRvfcFrame() {
-    this.hasRvfc = true;
-    this.rvfcSeq += 1;
+    this.callbackPending = true;
+    this.currentCameraSeq += 1;
   }
 
   poll(video, nowMs, workerBusy) {
-    if (this.hasRvfc) {
-      this.currentCameraSeq = this.rvfcSeq;
-    } else {
-      let advanced = false;
-      if (video && typeof video.getVideoPlaybackQuality === "function") {
-        const q = video.getVideoPlaybackQuality();
-        if (q && typeof q.totalVideoFrames === "number" && q.totalVideoFrames > 0) {
-          if (q.totalVideoFrames !== this.lastQualityFrames) {
-            this.lastQualityFrames = q.totalVideoFrames;
-            advanced = true;
-          }
-        }
-      }
-      if (!advanced && video && typeof video.currentTime === "number") {
-        if (this.lastCurrentTime < 0 || Math.abs(video.currentTime - this.lastCurrentTime) > 1e-5) {
-          if (video.currentTime > 0 || this.lastCurrentTime < 0) {
-            this.lastCurrentTime = video.currentTime;
-            advanced = true;
-          }
-        }
-      }
-      if (!advanced && video && video.currentTime === 0 && (nowMs - this.lastSyntheticTickMs) >= this.fallbackIntervalMs) {
-        this.lastSyntheticTickMs = nowMs;
-        advanced = true;
-      } else if (advanced) {
-        this.lastSyntheticTickMs = nowMs;
-      }
-      if (advanced) {
+    if (this.callbackPending) {
+      this.callbackPending = false;
+      this.lastTickMs = this.lastCallbackMs = nowMs;
+    } else if (nowMs - this.lastCallbackMs >= 3 * this.fallbackIntervalMs) {
+      // Resume polling if callbacks disappear, even when the media clock
+      // and presentation counters freeze at nonzero values.
+      const count = video?.getVideoPlaybackQuality?.()?.totalVideoFrames || 0;
+      const time = video?.currentTime || 0;
+      const advanced = count > 0 ? count !== this.lastQualityFrames
+        : Math.abs(time - this.lastCurrentTime) > 1e-5;
+      this.lastQualityFrames = count;
+      this.lastCurrentTime = time;
+      if (advanced || (!workerBusy && nowMs - this.lastTickMs >= this.fallbackIntervalMs)) {
+        this.lastTickMs = nowMs;
         this.currentCameraSeq += 1;
       }
     }
@@ -361,12 +358,21 @@ export function computeReceiverGuidance(st, diag, stuckInfo = null, zeroLockStre
   if (stuckInfo?.isStuck) {
     return {
       level: "alert",
-      pillText: `⚠ Sender paused on frame #${stuckInfo.stuckFseq} — click "Start Optical Fountain" on sender!`,
-      subText: `Static frame #${stuckInfo.stuckFseq} only carries ~1,708 blocks — start sender streaming to reach 100%`,
+      pillText: `⚠ Sender looks paused on frame #${stuckInfo.stuckFseq} — click "Start Optical Fountain" on sender!`,
+      subText: `A static frame repeats the same blocks. Check that Frames Emitted is increasing.`,
       arrows,
       progressLabel,
       autoSaveHint,
       visPct,
+    };
+  }
+
+  if (stuckInfo?.progressStalled) {
+    return {
+      level: "alert",
+      pillText: "⚠ Blocks stalled — center the screen, steady the camera and refocus",
+      subText: "Try 30 FPS and brighter light to reduce blur. Changed file or profile? Tap Reset Fountain.",
+      arrows, progressLabel, autoSaveHint, visPct,
     };
   }
 

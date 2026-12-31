@@ -4,7 +4,13 @@
  * SPDX-License-Identifier: BSD-3-Clause
  */
 
-import {
+function assetUrl(path) {
+  const url = new URL(path, import.meta.url);
+  url.search = new URL(import.meta.url).search;
+  return url;
+}
+
+const {
   AIRGAP_DEFAULT_WIDTH,
   AIRGAP_DEFAULT_HEIGHT,
   AirgapDisplayProfile,
@@ -13,14 +19,14 @@ import {
   AirgapPixelFormat,
   AirgapStatus,
   loadAirgapWasm,
-} from "../bindings/wasm/airgap.mjs";
-import { createQrSvgElement } from "./qr.mjs";
-import {
+} = await import(assetUrl("../bindings/wasm/airgap.mjs"));
+const { createQrSvgElement } = await import(assetUrl("./qr.mjs"));
+const {
   projectViewportOntoDisplay,
   StuckSenderTracker,
   VideoFramePacer,
   computeReceiverGuidance,
-} from "./guidance.mjs";
+} = await import(assetUrl("./guidance.mjs"));
 
 const SECRET_PHOTO_REL = "./secret-photo.jpg";
 const DISPLAY_PROFILE_NAMES = {
@@ -67,6 +73,8 @@ let rxWorkerDroppedFrames = 0;
 let lastBeaconState = null;
 
 let txRunning = false;
+let txSessionEpoch = -1;
+let rxResetNoticeUntil = 0;
 let txAnimId = null;
 let txFrameSeq = 0;
 let txStartSeq = 0;
@@ -289,6 +297,10 @@ function initRxWorker(wasmUrl) {
     const finish = (ok) => {
       if (!settled) {
         settled = true;
+        if (!ok) {
+          rxWorker?.terminate();
+          rxWorker = null;
+        }
         resolve(ok);
       }
     };
@@ -301,9 +313,10 @@ function initRxWorker(wasmUrl) {
     }, 1500);
 
     try {
-      const w = new Worker(new URL("./rx_worker.mjs", import.meta.url), { type: "module" });
+      const w = new Worker(assetUrl("./rx_worker.mjs"), { type: "module" });
       rxWorker = w;
       w.addEventListener("message", (ev) => {
+        if (rxWorker !== w) return;
         const msg = ev.data;
         if (!msg || typeof msg !== "object") return;
         if (msg.type === "ready") {
@@ -318,6 +331,11 @@ function initRxWorker(wasmUrl) {
         if (msg.type === "resetDone") {
           if (msg.feedback) lastBeaconState = msg.feedback;
           refreshRxBeaconCanvas();
+          return;
+        }
+        if (msg.type === "sessionReset") {
+          if (!rxRunning || msg.gen !== rxCamGen) return;
+          showSessionReset(msg.feedback);
           return;
         }
         if (msg.type === "frameResult") {
@@ -346,6 +364,7 @@ function initRxWorker(wasmUrl) {
         }
       });
       w.addEventListener("error", (ev) => {
+        if (rxWorker !== w) return;
         clearTimeout(timer);
         rxWorkerBusy = false;
         rxWorkerReady = false;
@@ -374,6 +393,7 @@ async function initWasm() {
   const badge = el("wasmBadge");
   const hasSimd = typeof WebAssembly.validate === "function" && WebAssembly.validate(WASM_SIMD128_PROBE);
   const candidates = [
+    ["./wasm/purrfec_airgap_simd128.wasm", "./wasm/purrfec_airgap_scalar.wasm"],
     ["../build/wasm/purrfec_airgap_simd128.wasm", "../build/wasm/purrfec_airgap_scalar.wasm"],
     ["../build_wasm/purrfec_airgap_simd128.wasm", "../build_wasm/purrfec_airgap_scalar.wasm"],
     ["./purrfec_airgap_simd128.wasm", "./purrfec_airgap_scalar.wasm"],
@@ -382,7 +402,7 @@ async function initWasm() {
     const order = hasSimd ? [simdRel, scalRel] : [scalRel];
     for (const rel of order) {
       try {
-        const candidateUrl = new URL(rel, import.meta.url);
+        const candidateUrl = assetUrl(rel);
         airgapMod = await loadAirgapWasm(candidateUrl);
         resolvedWasmUrl = candidateUrl;
         break;
@@ -497,7 +517,9 @@ function loadPayloadBytes(bytes, filename) {
   txActiveProfile = displayProfile;
 
   try {
+    txSessionEpoch = (txSessionEpoch + 1) & 0xff;
     sender = airgapMod.createSender(bytes, {
+      sessionEpoch: txSessionEpoch,
       displayProfile,
       flags,
       backend: AirgapBackend.AUTO,
@@ -628,6 +650,29 @@ function refreshRxBeaconCanvas() {
     : (bstate.rxLocked
         ? `RX Locked · ${(bstate.measuredPxPerTile ?? 0).toFixed(1)} px/tile`
         : "Waiting for sender lock…");
+}
+
+function showGuidance(guidance) {
+  const gBanner = el("rxGuidanceBanner");
+  const gPill = el("rxGuidancePill");
+  const gSub = el("rxGuidanceSub");
+  if (gBanner && gPill && gSub) {
+    gBanner.classList.remove("hidden", "info", "ok", "warn", "alert");
+    gBanner.classList.add(guidance.level || "info");
+    gPill.textContent = guidance.pillText;
+    gSub.textContent = guidance.subText;
+  }
+}
+
+function showSessionReset(feedback) {
+  lastBeaconState = feedback;
+  resetReceiverUi();
+  rxResetNoticeUntil = performance.now() + 3000;
+  showGuidance({
+    level: "warn",
+    pillText: "Payload check failed — fountain reset automatically",
+    subText: "The sender may have changed files or profiles. Keep scanning the new stream.",
+  });
 }
 
 function updateReceiverHud(st, frameW, frameH, diagOverride = null, bstateOverride = null, manifestOverride = null, payloadOverride = null) {
@@ -779,15 +824,7 @@ function updateReceiverHud(st, frameW, frameH, diagOverride = null, bstateOverri
     : null;
   const guidance = computeReceiverGuidance(st, diag, stuckInfo, rxZeroLockStreak, viewportProj);
 
-  const gBanner = el("rxGuidanceBanner");
-  const gPill = el("rxGuidancePill");
-  const gSub = el("rxGuidanceSub");
-  if (gBanner && gPill && gSub) {
-    gBanner.classList.remove("hidden", "info", "ok", "warn", "alert");
-    gBanner.classList.add(guidance.level || "info");
-    gPill.textContent = guidance.pillText;
-    gSub.textContent = guidance.subText;
-  }
+  if (nowMs >= rxResetNoticeUntil || st.transferComplete) showGuidance(guidance);
   const vfFooter = el("rxViewfinderFooter");
   const vfProg = el("rxVfProgress");
   const vfAim = el("rxVfAim");
@@ -860,7 +897,7 @@ function updateReceiverHud(st, frameW, frameH, diagOverride = null, bstateOverri
       el("camStartBtn").disabled = !airgapMod;
       el("camStopBtn").disabled = true;
     }
-    gBanner?.classList.add("hidden");
+    el("rxGuidanceBanner")?.classList.add("hidden");
     vfFooter?.classList.add("hidden");
     if (imgMime) {
       const pimg = el("rxPreviewImg");
@@ -915,8 +952,8 @@ function updateReceiverMiniMap(st, diag, stuckInfo, viewportProj, guidance) {
   mctx.fillStyle = "rgba(34, 197, 94, 0.24)";
   for (let i = 0; i < 10; i++) {
     if (seenMask & (1 << i)) {
-      const [u0, v0, u1, v1] = REG_BOXES[i];
-      mctx.fillRect(u0 * mapW, v0 * mapH, (u1 - u0) * mapW, (v1 - v0) * mapH);
+      const [u0, row0, u1, row1] = REG_BOXES[i];
+      mctx.fillRect(u0 * mapW, row0 * mapH, (u1 - u0) * mapW, (row1 - row0) * mapH);
     }
   }
 
@@ -1038,9 +1075,17 @@ function armVideoFrameCallback(video, gen) {
   const onVideoFrame = () => {
     if (!rxRunning || gen !== rxCamGen) return;
     rxFramePacer.notifyRvfcFrame();
-    video.requestVideoFrameCallback(onVideoFrame);
+    arm();
   };
-  video.requestVideoFrameCallback(onVideoFrame);
+  const arm = () => {
+    try {
+      video.requestVideoFrameCallback(onVideoFrame);
+    } catch {
+      // Some mobile tracks expose the method but reject registration.
+      // Keep the animation loop polling the media clock.
+    }
+  };
+  arm();
 }
 
 function rxCameraLoop() {
@@ -1118,7 +1163,12 @@ function rxCameraLoop() {
       setCamHud(`Waiting for video (state ${video.readyState})…`);
     }
   } catch (err) {
-    setCamHud(`Error: ${err?.message || String(err)}`);
+    if (err?.status === AirgapStatus.ERR_CORRUPT_PAYLOAD && receiver) {
+      receiver.reset();
+      showSessionReset(receiver.feedback());
+    } else {
+      setCamHud(`Error: ${err?.message || String(err)}`);
+    }
   }
   if (rxRunning) requestAnimationFrame(rxCameraLoop);
 }
@@ -1172,7 +1222,7 @@ async function loadSecretPhoto({ auto = false } = {}) {
   }
   const myGen = ++fileLoadGen;
   try {
-    const resp = await fetch(new URL(SECRET_PHOTO_REL, import.meta.url));
+    const resp = await fetch(assetUrl(SECRET_PHOTO_REL));
     if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
     const buf = new Uint8Array(await resp.arrayBuffer());
     if (myGen !== fileLoadGen) return;
@@ -1316,7 +1366,7 @@ el("txPausedOverlay")?.addEventListener("keydown", (ev) => {
 });
 
 el("txCanvas").addEventListener("click", () => {
-  if (!sender) return;
+  if (!sender || (txRunning && performance.now() - txStartMs < 350)) return;
   if (txRunning) {
     pauseTxFountain();
   } else {
@@ -1396,6 +1446,7 @@ el("camStartBtn").addEventListener("click", async () => {
     rxEmaWasmMs = 0;
     rxEmaLockedWasmMs = 0;
     rxEmaUnlockedWasmMs = 0;
+    rxResetNoticeUntil = 0;
     rxRunning = true;
     armVideoFrameCallback(video, myGen);
     requestAnimationFrame(rxCameraLoop);
@@ -1428,12 +1479,18 @@ el("rxBeaconToggleBtn").addEventListener("click", () => {
 el("rxResetBtn").addEventListener("click", () => {
   clearRxImagePreview();
   if (rxRunning) ++rxCamGen;
-  rxWorkerBusy = false;
-  lastDiagSnapshot = null;
   receiver?.reset();
   if (rxWorker && rxWorkerReady) {
     rxWorker.postMessage({ type: "reset" });
   }
+  resetReceiverUi();
+  if (rxRunning) armVideoFrameCallback(el("camVideo"), rxCamGen);
+});
+
+function resetReceiverUi() {
+  rxResetNoticeUntil = 0;
+  rxWorkerBusy = false;
+  lastDiagSnapshot = null;
   rxZeroLockStreak = 0;
   rxUseFullAxis = false;
   rxAxisIdx = 0;
@@ -1450,11 +1507,13 @@ el("rxResetBtn").addEventListener("click", () => {
   el("rxGuidanceBanner")?.classList.add("hidden");
   el("rxViewfinderFooter")?.classList.add("hidden");
   el("rxProgress").value = 0;
+  el("rxBlocks").textContent = "0 blocks";
   refreshRxBeaconCanvas();
-});
+}
 
 document.addEventListener("visibilitychange", () => {
   rxStuckTracker.reset();
+  rxFramePacer.reset();
 });
 
 el("copyDiagBtn").addEventListener("click", async (ev) => {

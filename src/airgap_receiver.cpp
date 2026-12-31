@@ -344,6 +344,7 @@ airgap_status_t airgap_receiver_init(
   auto *base = static_cast<uint8_t *>(workspace);
   auto *r = reinterpret_cast<airgap_receiver_t *>(base + L.off_hdr);
   std::memset(r, 0, sizeof(*r));
+  if (!r->plans.init()) return AIRGAP_ERR_ABI_MISMATCH;
   r->ws_bytes = L.total_bytes;
   r->cfg = cfg_snap;
   r->active_backend = kt->backend;

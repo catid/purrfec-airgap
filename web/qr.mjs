@@ -70,8 +70,8 @@ const ALIGN_CENTERS = [
 
 // ISO/IEC 18004 Table 9 [parityBytes, totalBlocks] for EC Level M (Versions 1..10)
 const TABLE9_EC_M = [
-  [10, 1], // V1
-  [16, 1], // V2
+  [10, 1], // QR size 1
+  [16, 1], // QR size 2
   [26, 1], // V3
   [18, 2], // V4
   [24, 2], // V5

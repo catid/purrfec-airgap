@@ -63,6 +63,10 @@ void profile(unsigned id, uint8_t *arena) {
   uint8_t cw[28];
   CHECK(bobcat_encode(spec.N, spec.K_info, v.info.data(), cw) == BOBCAT_OK);
   CHECK(!std::memcmp(cw, wire[id], sizeof(cw)));
+  static InnerPlans plans;
+  CHECK(plans.init());
+  CHECK(bobcat_encode_with_plan(plans.data[id], v.info.data(), cw) == BOBCAT_OK);
+  CHECK(!std::memcmp(cw, wire[id], sizeof(cw)));
   Soft q{};
   for (unsigned i = 0; i < spec.N; ++i) q[i] = (cw[i / 8] >> (i % 8)) & 1 ? -128 : 127;
 
@@ -75,7 +79,7 @@ void profile(unsigned id, uint8_t *arena) {
     v.calls = 0;
     out = sentinel;
     bobcat_diag_t diag{};
-    auto rc = bobcat_decode_soft(spec.N, spec.K_info, q.data(), &opts, arena + offset, bytes, out.data(), &diag);
+    auto rc = bobcat_decode_soft_with_plan(plans.data[id], q.data(), &opts, arena + offset, bytes, out.data(), &diag);
     if (rc != BOBCAT_OK) CHECK(out == sentinel);
     else CHECK(!v.reject && !std::memcmp(out.data(), v.info.data(), spec.info_bytes));
     CHECK(v.calls <= opts.max_verify_calls);

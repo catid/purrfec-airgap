@@ -69,7 +69,7 @@ Both crops hid every corner but left enough of AirGap's 91 interior bullseyes to
 
 ## Quick Start
 
-From the repository root, use CMake 3.22 or newer, a C99 compiler and a C++20 compiler. Point `AIRGAP_BOBCAT_DIR` at [Bobcat 1.0](https://github.com/catid/bobcat) commit `a7cca25`. Use the same revision on both ends of the optical link. CMake fetches [Wirehair](https://github.com/catid/wirehair) unless you [provide a local checkout](docs/USAGE.md#build-and-link-the-library).
+From the repository root, use CMake 3.22 or newer, a C99 compiler and a C++20 compiler. Point `AIRGAP_BOBCAT_DIR` at [Bobcat 1.0](https://github.com/catid/bobcat) commit `7203e8f`. Use the same revision on both ends of the optical link. CMake fetches [Wirehair](https://github.com/catid/wirehair) unless you [provide a local checkout](docs/USAGE.md#build-and-link-the-library).
 
 ```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DAIRGAP_BOBCAT_DIR=../bobcat

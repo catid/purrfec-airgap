@@ -209,7 +209,7 @@ static void test_abi_and_hostile_contracts() {
           AIRGAP_ERR_INVALID_ARG);
   }
 
-  // Workspace alignment, size, and [R6-AIR-06] pre-check out_sender/out_receiver non-clobber & full runtime overlap!
+  // Workspace alignment, size, and pre-check out_sender/out_receiver non-clobber & full runtime overlap!
   airgap_config_t scfg = cfg;
   scfg.flags = AIRGAP_FLAG_ENABLE_BEACON_RX;
   scfg.max_camera_width = 640u;
@@ -236,7 +236,7 @@ static void test_abi_and_hostile_contracts() {
   CHECK(airgap_receiver_init(&rcfg, rws.ptr + 8, rws_n, &rx) == AIRGAP_ERR_UNALIGNED_WORKSPACE);
   CHECK(airgap_receiver_init(&rcfg, rws.ptr, rws_n - 1u, &rx) == AIRGAP_ERR_BUFFER_TOO_SMALL);
 
-  // [R6-AIR-06] Aliasing out_sender / out_receiver inside workspace MUST NOT zero the workspace bytes!
+  // Aliasing out_sender / out_receiver inside workspace MUST NOT zero the workspace bytes!
   auto *aliased_tx = reinterpret_cast<airgap_sender_t **>(sws.ptr + 64u);
   *aliased_tx = reinterpret_cast<airgap_sender_t *>(uintptr_t{0x12345678u});
   CHECK(airgap_sender_init(&scfg, pay16, 16u, "ok.bin", sws.ptr, sws_n, aliased_tx) == AIRGAP_ERR_INVALID_ARG);
@@ -296,10 +296,10 @@ static void test_abi_and_hostile_contracts() {
           AIRGAP_ERR_INVALID_ARG);
     CHECK(airgap_receiver_copy_payload(rx, dummy_img.data(), dummy_img.size(), &out_b) == AIRGAP_NEED_MORE);
   }
-  std::printf("  [PASS] ABI v1 Layout, Hostile Configs, NaN/Inf & R6 Overlap/Non-Clobber Contracts\n");
+  std::printf("  [PASS] ABI 1 Layout, Hostile Configs, NaN/Inf & Overlap/Non-Clobber Contracts\n");
 }
 
-// 2. [R6-AIR-01] Filename Sanitization Across Path Traversal, Drive Prefixes, ANSI CSI/OSC & Control Bytes
+// 2. Filename Sanitization Across Path Traversal, Drive Prefixes, ANSI CSI/OSC & Control Bytes
 static void test_r6_filename_sanitization() {
   struct Case {
     const char *raw;
@@ -336,7 +336,7 @@ static void test_r6_filename_sanitization() {
     CHECK(man.filename[AIRGAP_MAX_FILENAME_BYTES - 1u] == '\0');
     CHECK(std::strcmp(man.filename, c.expected) == 0);
   }
-  std::printf("  [PASS] R6 Filename Sanitization (Path Traversal, Drive Letters, ANSI CSI/OSC, Metachars)\n");
+  std::printf("  [PASS] Filename Sanitization (Path Traversal, Drive Letters, ANSI CSI/OSC, Metachars)\n");
 }
 
 // 3. Cross-ISA Kernel Parity & End-to-End Display Profile Auto-Detection (Universal + Fast IPS/OLED, 0-Byte & 1.1 MiB)
@@ -1237,7 +1237,7 @@ static void test_r6_100k_hostile_frames_and_1m_siphash_gate() {
     CHECK(rx_false_completes.load() == 0u);
     CHECK(bcn_false_detects.load() == 0u);
   }
-  std::printf("  [PASS] R6 104,000 Hostile/Singular-Homography Frames & 1,000,000 SipHash-2-4 Trials (0 Crashes, 0 UB, 0 FPs)\n");
+  std::printf("  [PASS] 104,000 Hostile/Singular-Homography Frames & 1,000,000 SipHash-2-4 Trials (0 Crashes, 0 UB, 0 FPs)\n");
 }
 
 } // namespace
