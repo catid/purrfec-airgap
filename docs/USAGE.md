@@ -10,7 +10,7 @@ Suppose the receiver reports 520 blocks for a 4 KiB file. Is it safe to save the
 
 Open the [sender page](https://purrfec.com/airgap/) and select **Choose File…**, drop a file on the canvas or try **Load Secret Photo**. The app loads the sample automatically and shows a **PAUSED** cover until you start sending. Check the filename and size under **Payload** before clicking **Start Optical Fountain** (or tapping the cover directly). If the sample photo fails to load, the app substitutes a 64 KiB test file named `selftest.bin`.
 
-On the other device, scan the QR code or open [Camera Receiver](https://purrfec.com/airgap/?mode=rx). Press **Start Camera**, grant access and point the camera at the pattern. The QR code contains only the receiver URL, so you can start either device first.
+On the other device, scan the QR code or open [Camera Receiver](https://purrfec.com/airgap/?mode=rx). Press **Start Camera**, grant access and point the camera at the pattern. The [QR generator](../web/app.mjs#L1912-L1917) keeps the page origin and path, drops the fragment and sets the entire query to `?mode=rx`. Sender query parameters stay on the sender.
 
 On a phone such as a Samsung Galaxy S25, start with the rear camera. The [WebRTC camera code](../web/guidance.mjs) requests 1920 × 1080 at 30 FPS on mobile and 60 FPS on desktop as preferences. The browser chooses the actual resolution and rate.
 
@@ -19,16 +19,16 @@ When a selected lens cannot deliver the requested format, the app can retry with
 | Sender control | Start with | When to change it |
 | --- | --- | --- |
 | Display | **Universal** | Try **Fast IPS / OLED** when the picture is sharp and the panel has little persistence |
-| Target rate | **30 FPS** | Try 20 for slower capture or 60 in bright light. Reserve 120 for high-speed cameras. |
+| Target rate | **30 FPS** | Try 10 for blur, 20 for slower capture or 60 in bright light. Reserve 120 for high-speed cameras. |
 | View | Most of the pattern in focus | Use **Fullscreen Canvas** to increase the number of camera pixels per tile |
 
 Keep the sender tab visible because the app pauses rendering in a hidden tab. **Raw Goodput** estimates the [sender's rendering rate](BENCHMARKS.md#2-how-many-bytes-fit-in-a-refresh) in decimal MB/s. It updates every eight rendered frames using the frames and elapsed time since the latest start or resume. Receiver progress depends on which blocks the camera can read.
 
 **Switching files or display profiles?** Pause the fountain, make the change, tap **Reset Fountain** on the receiver and restart the sender. The camera can stay on. Each sender reload advances an eight-bit session epoch, including when the file size stays the same. A receiver ignores a different epoch until reset. If the final payload check fails, the app resets automatically and keeps scanning.
 
-Selecting a file over 32 MiB pauses the sender and shows an error. The previous file stays loaded if there was one. Choose a file within the limit and confirm its name and size before resuming.
+Selecting a file over 32 MiB pauses the sender and shows an error. Any file already loaded stays selected. Choose a file within the limit and confirm its name and size before resuming.
 
-The receiver viewfinder draws a small 16:9 screen map showing which part of the sender display is currently in view, along with aim cues when zoomed in off-center. Hold steady while the block count climbs — you can recover the entire file from a partial crop without panning across every area. If the frame number stays unchanged for two seconds while locked, the viewfinder alerts you to check that the sender shows **LIVE** (a paused Universal first frame carries at most 1,708 of the sample photo's 7,438 blocks). If the display advances but the receiver gains at most four blocks in three seconds of lock, center the pattern, refocus, improve the lighting and try 30 FPS.
+The receiver viewfinder draws a 26:15 screen map showing which part of the sender display is currently in view, along with aim cues when zoomed in off-center. Hold steady while the block count climbs — you can recover the entire file from a partial crop without panning across every area. If the frame number stays unchanged for two seconds while locked, the viewfinder alerts you to check that the sender shows **LIVE** (a paused Universal first frame carries at most 1,708 of the sample photo's 7,438 blocks). If the display advances but the receiver gains at most four blocks in three seconds of lock, center the pattern, refocus, improve the lighting and try 30 FPS.
 
 Progress stays below 100% until SHA-256 verification succeeds. At 100% the camera stops, recognized images open in an inline preview and **Download Verified File** appears right beneath the viewfinder. Stop the sender with **Pause Fountain**, or use a [return beacon](#how-can-the-sender-stop-automatically).
 
@@ -78,7 +78,7 @@ Use a fresh directory for each transfer. `recv` sorts paths with the lowercase e
 
 On completion, `recv` writes to the supplied output path, replacing an existing file.
 
-The manifest allows 15 name bytes. For the sample, the CLI reports `secret-photo.jp` and writes the requested `build/photo.jpg`. The [browser](../web/app.mjs#L139) shortens the sample name to `secretphoto.jpg` to keep the extension.
+The manifest allows 15 name bytes. For the sample, the CLI reports `secret-photo.jp` and writes the requested `build/photo.jpg`. The [browser](../web/app.mjs#L182) shortens the sample name to `secretphoto.jpg` to keep the extension.
 
 AirGap strips directory prefixes, control codes, non-ASCII bytes and selected punctuation, and clears all-dot names. Treat the result as a suggested basename that can be empty.
 
@@ -363,13 +363,13 @@ python3 -m http.server 8000 --bind 127.0.0.1
 
 These commands use the dependencies fetched by the native build. For local checkouts, set the two directory variables to their absolute paths instead. The script builds `purrfec_airgap_scalar.wasm` and `purrfec_airgap_simd128.wasm` by default. The flag above adds `purrfec_airgap_relaxed_simd128.wasm`. All three have zero host imports.
 
-Open [the local app](http://localhost:8000/web/) on that computer. The Node suite includes machine-dependent [timing checks](BENCHMARKS.md). The server command serves the repository locally so that `web/`, `bindings/wasm/` and `build/wasm/` share an origin.
+Open `http://127.0.0.1:8000/web/` on that computer. The Node suite includes machine-dependent [timing checks](BENCHMARKS.md). The server command serves the repository locally so that `web/`, `bindings/wasm/` and `build/wasm/` share an origin.
 
-For a second device, use an HTTPS address it can reach, or serve a local copy on each device. A phone opening `localhost` connects to itself. To host only the app, preserve the relative paths to the [web assets](../web/), [ES module](../bindings/wasm/airgap.mjs) and the generated modules under `build/wasm/`. Update the `?v=` values in `web/index.html` together when replacing assets. The app passes its query string to the worker, JS dependencies and WASM binaries.
+For a second device, use an HTTPS address it can reach, or serve a local copy on each device. A phone opening `localhost` connects to itself. To host only the app, preserve the relative paths to the [web assets](../web/), [ES module](../bindings/wasm/airgap.mjs) and the generated modules under `build/wasm/`. Update the `?v=` values in `web/index.html` together when replacing assets. The app passes the module script’s cache query to the worker, JS dependencies and WASM binaries.
 
 The [page policy](../web/index.html) allows same-origin scripts, workers and fetches and enables `'wasm-unsafe-eval'`. The app loads the modules and sample from the server. File selection, rendering, decoding and download happen locally.
 
-The badge shows `WASM_SIMD128` or `SCALAR`, with a `WORKER` suffix if the background decoder started. During capture the camera readout shows `W` for a worker or `M` for the main thread. [Copy Diagnostics](#why-isnt-the-block-count-moving) reports the current path and any worker error.
+The badge identifies the selected decoder, with a `WORKER` suffix if the background decoder started. During capture the camera readout shows `W` for a worker or `M` for the main thread. [Copy Diagnostics](#why-isnt-the-block-count-moving) reports the current path and any worker error.
 
 ### Can I use the JavaScript module directly?
 
@@ -431,7 +431,7 @@ Pass an `airgap_frame_stats_t` pointer as the last argument to `airgap_receiver_
 - `frames_ingested` counts accepted camera calls. `frames_locked` counts captures with both geometry and timing. `corner_mask` marks ten screen regions and `reproj_rms_px` describes the registration fit.
 - `hdr_phases_valid` uses bit 0 for even refreshes and bit 1 for odd. Read only the corresponding `hdr_phase0_fseq` and `hdr_phase1_fseq`. `fseq_delta` subtracts successive dominant 12-bit indices, so it can jump at wraparound.
 - `level_decoded_frame`, `level_decoded_total` and `level_snr_db` use indices 0–4 for `S-1`, `Sfar`, `S0`, `S1` and `S2`. The sixth entry is unused.
-- `level_snr_db` reports an exponential moving average in dB for each shell. The first sample sets the estimate. Later updates use 35% of the new estimate and 65% of the previous one. An active shell with no new samples keeps its previous value. An inactive shell resets to zero. A single refresh uses either `Sfar` or `S0`, while a camera exposure straddling refreshes can include both. All four `band_snr_db` entries report the same collar estimate.
+- `level_snr_db` reports an exponential moving average in dB for each shell. The first sample sets the estimate. Later updates use 35% of the new estimate and 65% of the stored estimate. An active shell with no new samples keeps its value. An inactive shell resets to zero. A single refresh uses either `Sfar` or `S0`, while a camera exposure straddling refreshes can include both. All four `band_snr_db` entries report the same collar estimate.
 - `level_rejected_total[0]` accumulates rejections across **all shells**, including units with an unconfirmed epoch or incompatible timing. Entries `1..5` give the corresponding per-shell totals for `S-1`, `Sfar`, `S0`, `S1` and `S2`. Several candidate tag checks can lead to one rejection. `units_mac_rejected` gives the corresponding count for the current frame.
 - `units_decoded_this_frame` counts inner units, including bootstrap information. `unique_blocks_collected` counts fountain packets that pass the [duplicate filter](../codec_details.md#when-is-the-transfer-complete). One unit can carry two slices, and a large packet needs several slices.
 - Native stage times use microseconds and the WASM build leaves them zero. In the app, **Copy Diagnostics** includes `cam.grabMs`, `cam.wasmMs`, `cam.lockedWasmMs`, `cam.unlockedWasmMs`, `cam.roi`, `worker.active` and `worker.droppedBusyFrames`. The separate moving averages split at four detected anchors. The busy count records newly arrived camera frames skipped while the worker was decoding, and resets when starting the camera or resetting the fountain.
@@ -451,9 +451,9 @@ To add a return signal to the default one-way transfer, face two laptops toward 
 
 The card needs an output buffer of at least 180 × 96 pixels. The camera input to the beacon decoder must be at least 160 × 96 and fit the configured maxima. The [64-bit card](../codec_details.md#when-is-the-transfer-complete) carries a 32-bit status word and a 32-bit `SipHash-2-4` check.
 
-Only interpret `sha256_tag` as the first two digest bytes when `ack_done` is set. Before then, [receiver feedback](../src/airgap_receiver.cpp#L498) reports zero until the fountain starts and the low 16 seed bits afterward.
+Only interpret `sha256_tag` as the first two digest bytes when `ack_done` is set. Before then, [receiver feedback](../src/airgap_receiver.cpp#L537-L553) reports zero until the fountain starts and the low 16 seed bits afterward.
 
-**Stop on `AIRGAP_COMPLETE` or `transferComplete`.** A valid card can report `DONE` while the sender keeps going. The [sender](../src/airgap_sender.cpp#L328) checks the first two digest bytes, requires at least one rendered frame and waits for its [nominal emitted byte count](BENCHMARKS.md#2-how-many-bytes-fit-in-a-refresh) to reach the file length.
+**Stop on `AIRGAP_COMPLETE` or `transferComplete`.** A valid card can report `DONE` while the sender keeps going. The [sender](../src/airgap_sender.cpp#L313-L317) checks the first two digest bytes, requires at least one rendered frame and waits for its [nominal emitted byte count](BENCHMARKS.md#2-how-many-bytes-fit-in-a-refresh) to reach the file length.
 
 While waiting, a missing card returns `AIRGAP_NEED_MORE` and a valid card that doesn't finish the transfer returns `AIRGAP_OK`. Once complete, the sender keeps reporting completion on subsequent valid calls.
 

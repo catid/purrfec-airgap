@@ -19,7 +19,7 @@ A tile spans 64 × 64 pixels on the display, and **px/tile** measures its width 
 
 ![Goodput peaks around 65 camera pixels per tile in the distance sweep (316.71 KB/s). A centered 15% view transfers the photo in 1.77 seconds on Universal.](charts/airgap_graceful_fade.png)
 
-Read the two leftmost points with care. At **12 px/tile** the graph shows the rate of **partial** block progress (with zero false accepts), while at **16 px/tile** both profiles **completed the entire 59,437-byte JPEG** and passed SHA-256 (`14.98 KB/s` in 148 captures on Universal, `16.07 KB/s` in 138 captures on Fast IPS / OLED). Only a completed file can pass the final hash check.
+The distance curve includes only complete, SHA-256 verified files. At **16 px/tile**, Universal took 148 captures (14.98 KB/s) and Fast IPS / OLED took 138 (16.07 KB/s). At **12 px/tile** both made [partial progress](#what-if-the-transfer-hasnt-finished) without finishing. The [plot script](../scripts/plot_goodput.py) reads the tables below and checks the rates against the capture counts.
 
 Both profiles completed **35 of the 38** simulated conditions with zero false accepts. Each recovered the sample photo in all **13 of 13** crops with no outer corners visible, including five 15% views. Initial registration still needs enough sharp landmarks spread across rows and columns.
 
@@ -68,24 +68,26 @@ The [CLI crop experiment](USAGE.md#can-i-recover-the-photo-from-a-crop) discards
 | 832 × 480 | 25% | 28 | 378 | 21 |
 | 624 × 384 | 15% | 15 | 176 | 44 |
 
-The native Scalar, AVX2, AVX-512BW and ARMv8.0-A NEON receivers and the scalar and SIMD128 WebAssembly modules agreed on every count shown and recovered identical bytes. Feeding PPM pixels directly to the decoder isolates the effect of cropping. A real camera also changes the focus, exposure and sampling grid.
+The x86-64 AVX-512BW receiver recovered identical bytes in all three runs. Feeding PPM pixels directly to the decoder isolates the effect of cropping. A real camera also changes the focus, exposure and sampling grid.
 
 Shape matters even at the same scale. A 1,664 × 144 strip also covers 15% of the display. At `y = 376…519` it contains only a single row of bullseyes. Neither profile locked on that strip in 52 unscaled captures (frames 4 through 55).
 
 <details>
 <summary>Close-up partial-crop regression suite (768 × 768, 15.9% view at 83.5 px/tile)</summary>
 
-[`tests/airgap_partial_crop.cpp`](../tests/airgap_partial_crop.cpp) tests a `768 × 768` close-up keyhole (`15.9%` visible area, `83.5 px/tile`, `16 / 91` visible bullseyes, `62 / 390` visible tiles) on the 59,437-byte sample JPEG (`7,438` blocks) across stationary, panning, multi-region jump, blurred and bullseye-perturbation sweeps:
+[`airgap_partial_crop.cpp`](../tests/airgap_partial_crop.cpp) uses a 768 × 768 view at 83.5 px/tile. Its first capture sees 16 of 91 bullseyes and 62 of 390 tiles. The table reports GCC 13.3 Release results on x86-64 AVX-512BW. A rejected unit contributes no verified data.
 
-| Sub-test | Captures / Locks | Blocks / Result | x86-64 Zen 5 AVX-512BW | ARMv8.0-A NEON |
-| --- | ---: | --- | ---: | ---: |
-| `static` (22-stop spatial sweep, frame 0) | 21 / 22 locked | 1,618 cumulative blocks (16/16 bullseyes & 62/62 tiles on stop 0) | 3.273 ms/cap | 4.719 ms/cap |
-| `coverage` (22-stop spatial sweep) | 22 / 22 locked | 1,708 cumulative blocks | 3.415 ms/cap | 4.845 ms/cap |
-| `timing-outlier` (22-stop micro-bullseye perturbation) | 22 / 22 locked | 1,707 cumulative blocks | 4.112 ms/cap | 8.182 ms/cap |
-| `blurred` (`3 × 3` box blur sweep) | 12 / 12 locked | 187 cumulative blocks | 6.379 ms/cap | 26.633 ms/cap |
-| `held` (stationary keyhole live recovery) | **27** frames | 100% SHA-256 verified (`0` MAC rejects) | **1.201 ms/cap** | **1.686 ms/cap** |
-| `pan` (continuous panning live recovery) | **27** frames | 100% SHA-256 verified (`18` MAC rejects) | **1.419 ms/cap** | **2.559 ms/cap** |
-| `rapid` (rapid multi-region jump recovery) | **27** frames | 100% SHA-256 verified (`6` MAC rejects) | **3.550 ms/cap** | **4.355 ms/cap** |
+| Test | Locked / captures | Verified blocks | Rejected units |
+| --- | ---: | ---: | ---: |
+| `static`, 22 positions on frame 0 | 22 / 22 | 1,683 | 0 |
+| `coverage`, second sweep | 22 / 22 | 1,707 | 0 |
+| `timing-outlier`, offset sweep | 22 / 22 | 1,707 | 0 |
+| `blurred`, repeated box-blurred view | 12 / 12 | 265 | 36 |
+| `held`, stationary camera | 27 / 27 | 7,438 | 0 |
+| `pan`, continuous movement | 27 / 27 | 7,438 | 13 |
+| `rapid`, large jumps | 27 / 27 | 7,438 | 0 |
+
+All three moving-pattern tests recovered the exact JPEG. The four fixed-pattern tests show why a locked camera still needs the sender to advance.
 
 In Node.js V8 ([`bindings/wasm/test_node.mjs`](../bindings/wasm/test_node.mjs)), the `768 × 768` close-up partial-crop transfer completes all `7,438` blocks in **26 frames** with `SIMD128 == Scalar` bit-exact parity.
 
@@ -182,7 +184,7 @@ The [renderer](../src/airgap_continuous.cpp) uses `q = frame_seq mod 4096`. Mult
 
 At 60 rendered frames per second the [browser](../web/app.mjs) estimates `14,274 × 60 = 856,440 B/s` for Universal and displays **0.86 MB/s**. Every eight rendered frames it divides the estimated bytes rendered since the last start or resume by the elapsed time over that interval. Only the receiver can measure how much gets through.
 
-Between trials, pause the sender and stop the camera before changing files or display profiles. Check the filename and size under **Payload**, then restart the camera before starting the fountain. A failed sample load substitutes a 64 KiB `selftest.bin`. Selecting a file over 32 MiB pauses the sender and leaves any previous payload loaded.
+Between trials, pause the sender, select the file and profile, tap **Reset Fountain** on the receiver and restart the sender. Check the filename before each run. A failed sample load substitutes a 64 KiB `selftest.bin` and an oversized selection leaves the loaded payload unchanged.
 
 <details>
 <summary>Count the fresh eight-byte slices instead</summary>
@@ -212,7 +214,7 @@ See the [bootstrap layout](../codec_details.md#7-how-can-you-start-in-the-middle
 
 [`airgap_channel_sim.cpp`](../tests/airgap_channel_sim.cpp) draws real sender frames, models the light reaching a camera and gives the resulting pixels to the receiver. It can mix three refreshes, change the exposure down the image, distort the geometry and add blur, glare or noise.
 
-Release runs with GCC 13.3.0 on both **x86-64 Zen 5 AVX-512BW** and **ARMv8.0-A NEON** passed **all 12 scenarios** with identical capture counts. The following counts describe those runs. The assertions in the test define success.
+A GCC 13.3.0 Release build on x86-64 AVX-512BW passed **all 12 scenarios**. The counts below describe this run. The assertions in the test define success.
 
 <details>
 <summary>Scenarios 1–9. Which exposures made it through?</summary>
@@ -221,19 +223,19 @@ The first eight use 1920 × 1080 RGB captures. Only case 8 uses Fast IPS / OLED.
 
 | Case | File | Main impairment | Captures | Decoded units | SIC-credited units |
 | --- | ---: | --- | ---: | ---: | ---: |
-| 1 | 48 KiB | Two refreshes mixed equally, starting at frame 1 | 26 | 4,664 | 1,620 |
-| 2 | 4 KiB | Three refreshes mixed equally | 44 | 591 | 77 |
-| 3 | 48 KiB | Rolling transition over rows 28% to 72%, 24 px shear | 4 | 4,071 | 482 |
-| 4 | 48 KiB | 16% previous image, 0.65 refresh per capture | 6 | 3,868 | 1,278 |
-| 5 | 24 KiB | Gaussian blur σ = 0.78 camera px, 5% previous image | 4 | 1,958 | 182 |
-| 6 | 48 KiB | Display gamma 2.4, camera gamma 1.9, equal blend | 6 | 4,153 | 516 |
-| 7 | 32 KiB | 45° tilt, barrel coefficient −0.26, moving glare | 18 | 2,516 | 371 |
-| 8 | 96 KiB | Glare and 90 intervening noise images | 97 | 7,283 | — |
-| 9 | 12 KiB | 1280 × 720, `distance_scale = 1.85`, 35% next image | 4 | 943 | — |
+| 1 | 48 KiB | Two refreshes mixed equally, starting at frame 1 | 11 | 4,782 | 1,671 |
+| 2 | 4 KiB | Three refreshes mixed equally | 35 | 601 | 165 |
+| 3 | 48 KiB | Rolling transition over rows 28% to 72%, 24 px shear | 4 | 4,120 | 393 |
+| 4 | 48 KiB | 16% preceding image, 0.65 refresh per capture | 5 | 3,750 | 1,068 |
+| 5 | 24 KiB | Gaussian blur σ = 0.78 camera px, 5% preceding image | 4 | 2,378 | 182 |
+| 6 | 48 KiB | Display gamma 2.4, camera gamma 1.9, equal blend | 4 | 3,904 | 818 |
+| 7 | 32 KiB | 45° tilt, barrel coefficient −0.26, moving glare | 18 | 2,490 | 329 |
+| 8 | 96 KiB | Glare and 90 intervening noise images | 97 | 7,294 | 39 |
+| 9 | 12 KiB | 1280 × 720, `distance_scale = 1.85`, 35% next image | 4 | 981 | — |
 
 Case 8 begins with two views of the display. The next 45 images contain dark noise and 45 contain full-range noise. All 90 returned `AIRGAP_NEED_MORE` with zero decoded units, then five more views of the display finished the file.
 
-A decoded unit is one checked inner codeword, which in these tests can supply one or two data blocks. Descriptor units and repeated blocks also affect the count. In case 1 the receiver credited 1,620 of the 4,664 units to [interference cancellation](../codec_details.md#which-interference-can-we-subtract).
+A decoded unit is one checked inner codeword, which in these tests can supply one or two data blocks. Descriptor units and repeated blocks also affect the count. In case 1 the receiver credited 1,671 of the 4,782 units to [interference cancellation](../codec_details.md#which-interference-can-we-subtract).
 
 </details>
 
@@ -242,9 +244,9 @@ A decoded unit is one checked inner codeword, which in these tests can supply on
 
 | Case | Experiment | Result |
 | --- | --- | --- |
-| 10 | 48 KiB with a return camera, 640 × 360 return image, 55% scale and σ = 1.15 px blur | 14 forward frames and 14 return images on Universal; 15 forward frames and 15 return images on Fast IPS / OLED. Both senders stopped |
-| 11A | 48 KiB, 60 Hz VA LCD with exponential 4 ms rise and 18 ms fall, both starting parities | 14 captures (`straddle = 0`, 4,061 units, 1,269 SIC) and 15 captures (`straddle = 1`, 3,970 units x86-64 / 3,969 ARMv8.0-A, 1,604 SIC), within the limit of 30 |
-| 11B | 64 KiB, six distant views, 30 noise images, four medium views, then close views | 290 blocks after the distant views, 539 after the medium views (`0` added during the 30 noise frames). Complete at capture 45 |
+| 10 | 48 KiB with a return camera, 640 × 360 return image, 55% scale and σ = 1.15 px blur | 10 forward frames and 10 return images on Universal, 9 of each on Fast IPS / OLED. Both senders stopped |
+| 11A | 48 KiB, 60 Hz VA LCD with exponential 4 ms rise and 18 ms fall, both starting parities | 12 captures (`straddle = 0`, 3,929 units, 1,231 SIC) and 14 captures (`straddle = 1`, 3,945 units, 1,532 SIC), within the limit of 30 |
+| 11B | 64 KiB, six distant views, 30 noise images, four medium views, then close views | 440 blocks after the distant views, 940 after the medium views (`0` added during the 30 noise frames). Complete at capture 44 |
 | 11C | 1,500 grayscale images at 320 × 240, equally split among noise, checkerboards and noisy patterns | All returned `AIRGAP_NEED_MORE`. Zero units accepted (`0 / 1,500`) |
 
 Case 11C measures whether data got through. The test makes no assertion about how many potential landmarks the detector found.
@@ -253,14 +255,14 @@ Case 11C measures whether data got through. The test makes no assertion about ho
 
 ### Can the receiver follow an unknown scale?
 
-Each run of case 12 starts a fresh Universal receiver. It knows the camera dimensions and sees pairs of equally weighted refreshes, but has to infer the display scale. All **64 of 64** files matched byte for byte across **733 total captures** on both x86-64 and ARMv8.0-A.
+Each run of case 12 starts a fresh Universal receiver. It knows the camera dimensions and sees pairs of equally weighted refreshes, but has to infer the display scale. All **64 of 64** files matched byte for byte.
 
 | Camera model | Completed | Simulated MB/s |
 | --- | ---: | ---: |
-| 4° tilt, σ = 0.35 px, 4% ambient light | 16/16 | 0.0026–0.369 |
-| Gamma 2.6 and 1.8, 12% ambient light | 16/16 | 0.0017–0.369 |
+| 4° tilt, σ = 0.35 px, 4% ambient light | 16/16 | 0.0026–0.492 |
+| Gamma 2.6 and 1.8, 12% ambient light | 16/16 | 0.0013–0.492 |
 | Blur σ = 1.15 px, 25% ambient light | 16/16 | 0.0003–0.184 |
-| 45° tilt, 4% ambient light | 16/16 | 0.0010–0.246 |
+| 45° tilt, 4% ambient light | 16/16 | 0.0013–0.328 |
 
 #### What are the 16 scales, and how is the rate computed?
 
@@ -290,26 +292,19 @@ On a `+202` jump to an `S0` refresh, the centered receiver reported `3, 0, 91, 1
 <details>
 <summary>Repeat the offset portrait test and read the acceptance criteria</summary>
 
-The [native test](../tests/airgap_tests.cpp#L692) projects a 28 KiB transfer with 3° yaw, a 118 px horizontal offset and a 98.9% / 1.1% exposure blend. It starts the counter at 4,201 and adds 5, 5, 5 and 202. The fourth capture therefore uses frame 4,418, whose low 12 bits give `q = 322`.
+The [native test](../tests/airgap_tests.cpp#L689) projects a 28 KiB transfer with 3° yaw, a 118 px horizontal offset and a 98.9% / 1.1% exposure blend. It starts the counter at 4,201 and adds 5, 5, 5 and 202. The fourth capture therefore uses frame 4,418, whose low 12 bits give `q = 322`.
 
-Here are the diagnostics from the GCC 13.3.0 runs of that test on x86-64 Zen 5 and ARMv8.0-A. These counts depend on the crop.
-
-| Pitch | Captures with ≥70 anchors | RMS error | Total rejected units | `S0` units at jump | `S1` units at jump | Jump FEC (Zen 5 / ARMv8.0-A) |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 25° | 9/9 | 0.101 px | 0 | 84 | 180 | 1.17 ms / 1.50 ms |
-| 35° | 9/9 | 0.091 px | 0 | 82 | 176 | 1.14 ms / 1.48 ms |
-| 45° | 9/9 | 0.102 px | 0 | 79 | 171 | 1.15 ms / 1.50 ms |
-| 50° | 10/10 | 0.125–0.126 px | 1 | 78 | 169 | 1.34 ms / 1.81 ms |
+The x86-64 Release run locked on every capture at 25°, 35°, 45° and 50°. The exact counts depend on the crop.
 
 The test requires at least 95% lock, at most 0.60 px RMS error per capture and evidence of at least one cropped tile during the run. At the jump it requires `fseq_delta == 202`, at least 40 `S0` units and at least 80 `S1` units. It allows at most 35 cumulative rejections and 16 captures to recover the exact bytes.
 
-At 45° it also compares status, anchor count and decoded unit count with the scalar receiver. The [JavaScript test](../bindings/wasm/test_node.mjs#L740) exercises the two WebAssembly modules at 42°.
+At 45° it also compares status, anchor count and decoded unit count with the scalar receiver. The [JavaScript test](../bindings/wasm/test_node.mjs#L704) exercises the two WebAssembly modules at 42°.
 
 </details>
 
 ## 5. What does one frame cost?
 
-[`test_node.mjs`](../bindings/wasm/test_node.mjs#L437) times `pushFrame` on precomputed RGBA images. The interval includes copying into WebAssembly and reading frame statistics. It excludes the camera, canvas readback, worker messaging and rendering the source image.
+[`test_node.mjs`](../bindings/wasm/test_node.mjs#L452) times `pushFrame` on precomputed RGBA images. The interval includes copying into WebAssembly and reading frame statistics. It excludes the camera, canvas readback, worker messaging and rendering the source image.
 
 These are **reference means** on x86-64 Zen 5, Node.js 24.8.0 with V8 and WASM SIMD128, pinned to one quiet physical core. Machine load, CPU placement and the JavaScript engine affect the result.
 
@@ -353,7 +348,7 @@ On your phone, use **Copy Diagnostics** to compare `cam.grabMs` with `cam.locked
 
 ## 6. How much space does it take?
 
-For a receiver configured for **1080 × 768 and a 65,472-byte file limit**, the [workspace query](USAGE.md#run-a-c99-round-trip) returns **4,846,400 bytes** (4.62 MiB, including the `32,768 B` L1 inner-FEC scratch). The test budget is 4.80 MiB (`1664 × 960` sender at `128 KiB` uses **6,450,496 B** = 6.15 MiB; `1664 × 960` receiver at `256 KiB` uses **9.75 MiB**). Allocate on a 64-byte boundary and query again when changing the limits.
+For a receiver configured for **1080 × 768 and a 65,472-byte file limit**, the [workspace query](USAGE.md#run-a-c99-round-trip) returns **4,841,728 bytes** (4.62 MiB, including the `32,768 B` L1 inner-FEC scratch). The test budget is 4.80 MiB (`1664 × 960` sender at `128 KiB` uses **6,450,496 B** = 6.15 MiB; `1664 × 960` receiver at `256 KiB` uses **10,215,616 B** = 9.74 MiB). Allocate on a 64-byte boundary and query again when changing the limits.
 
 This arena excludes the application's input pixels, output copy and runtime overhead. A single tightly packed RGBA frame at `1080 × 768` costs another `1080 × 768 × 4 = 3,317,760` bytes.
 
@@ -378,7 +373,7 @@ All three freestanding modules have **zero imports**. Each exports 25 functions 
 | `purrfec_airgap_scalar.wasm` | 658,631 B (643.2 KiB) | 182,376 B (178.1 KiB) |
 | `purrfec_airgap_relaxed_simd128.wasm` | 776,046 B (757.9 KiB) | 210,883 B (205.9 KiB) |
 
-These are direct WASI SDK 25 / Clang 19.1.5 builds with the [pinned Bobcat dependency](../CMakeLists.txt). The compiler, optional `WASM_OPT` step and compressor can change the exact sizes. Download size says little about how much memory a running receiver needs.
+These are the [browser demo](https://purrfec.com/airgap/) modules built with WASI SDK 25 / Clang 19.1.5 and the [pinned Bobcat dependency](../CMakeLists.txt). For byte-identical SIMD builds, link `airgap_kernels_airgap_kernels_scalar.o` before `airgap_k_wasm_simd128.o`. Shell locale affects wildcard ordering. The compiler, optional `WASM_OPT` step and compressor can change the exact sizes. Download size says little about how much memory a running receiver needs.
 
 ## 7. How can I check my build?
 

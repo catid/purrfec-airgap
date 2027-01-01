@@ -16,7 +16,9 @@ Alternatively, point `PKG_CONFIG_PATH` at the installed `pkgconfig` directory an
 
 Initialize an [`airgap_image_t`](../include/airgap/airgap.h) with zeroed reserved fields and byte strides. Use one plane for `GRAY8`, `RGB24`, `BGR24`, `RGBA32` or `BGRA32`, two for `NV12` or `NV21`, and three for `I420`.
 
-Call `airgap_receiver_push_frame(receiver, &image, meta, &stats)` while the planes are readable. Use `NULL` for continuous capture or pass a pointer to [frame metadata](USAGE.md#what-lives-in-each-buffer). A discontinuity clears optical evidence and lock while preserving verified fountain progress.
+Call `airgap_receiver_push_frame(receiver, &image, meta, &stats)` while the planes are readable. For uninterrupted video, `meta` can be `NULL`. To supply [frame metadata](USAGE.md#what-lives-in-each-buffer), zero-initialize an `airgap_frame_meta_t` and set `timestamp_us` if available. On the first frame after an interruption, set `flags = AIRGAP_FRAME_DISCONTINUITY`. This clears optical evidence and lock while preserving verified fountain progress.
+
+The C++20 wrapper takes the two optional pointers in the opposite order, `rx.push_frame(image, &stats, &meta)`. Keep the receiver alive until `AIRGAP_COMPLETE` and reset it for the next file.
 
 ## OpenCV and ROS 2
 

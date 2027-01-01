@@ -14,7 +14,7 @@ This is the idea behind the row-weighted part of theorem 08. The `airgap_bounds`
 
 ## How do I check the proofs?
 
-Use the toolchain pinned in [lean-toolchain](lean-toolchain), `leanprover/lean4:v4.35.0-rc2`. The package uses Lean's own libraries. The [Lake manifest](lake-manifest.json) lists no external packages.
+Use the toolchain pinned in [lean-toolchain](lean-toolchain), `leanprover/lean4:v4.35.0-rc2`. The package uses Lean's own libraries. The Lake manifest `lake-manifest.json` lists no external packages.
 
 Run from the repository root with Lean and Lake available.
 
@@ -38,7 +38,7 @@ lake env leanchecker Solution
 lake env leanchecker AxiomAudit
 ```
 
-The [comparator configuration](comparator.json) lists the module names, fully qualified theorems and permitted axioms. The declaration list in [formalization.yaml](formalization.yaml) maps them to modules. For the precise proposition being checked, follow [Challenge.lean](Challenge.lean).
+The comparator configuration in `comparator.json` lists the module names, fully qualified theorems and permitted axioms. The declaration list in `formalization.yaml` maps them to modules. For the precise proposition being checked, follow [Challenge.lean](Challenge.lean).
 
 </details>
 
@@ -74,7 +74,7 @@ A **parity class** specifies whether each center reflection, horizontal or verti
 | 08 | `dpw_tree_4095_dof_completeness_and_row_ramp_orthogonality` | The six levels give 4095 orthogonal, nonzero, zero-mean modes. Opposite horizontal parities remain orthogonal under row weights. |
 | 09 | `klein_parity_header_pair_straddle_invariance` | The 80 × 64 model cell recovers both signs across either pair boundary for positive amplitude and two strictly positive weights. |
 | 10 | `minimax_lp_weak_duality_q24` | Feasible finite integer row and column bounds with equal positive total weight imply `v ≤ u`. |
-| 11 | `lcd_ghosting_dfe_and_pwl5_monotonic_inversion` | A known previous contribution cancels in the model. Differential pilots isolate its coefficient times a known factor. The five-knot inverse is bounded, monotone and exact at the knots. |
+| 11 | `lcd_ghosting_dfe_and_pwl5_monotonic_inversion` | A known delayed contribution cancels in the model. Differential pilots isolate its coefficient times a known factor. The five-knot inverse is bounded, monotone and exact at the knots. |
 
 ## Where is the proof of each result?
 
@@ -146,7 +146,7 @@ Those 4095 zero-mean patterns plus one constant account for 4096 dimensions. The
 
 Theorems 04 and 09 isolate specific ways of separating blended patterns. In 09 the two margins are proportional to $`5120\alpha A`$ and $`5120(S-\alpha)A`$. The sign claim needs $`A\gt0`$ and $`0\lt\alpha\lt S`$ because a contribution with zero exposure has zero margin.
 
-The running receiver uses eight dynamic collar cells per hub to find timing and estimates the interference it subtracts. Theorem 11 assumes the previous term and coefficient are available exactly, and its five-knot inverse assumes strictly increasing input knots. AirGap's pixel conversion uses a power-law table.
+The running receiver uses eight dynamic collar cells per hub to find timing and estimates the interference it subtracts. Theorem 11 assumes the preceding term and coefficient are available exactly, and its five-knot inverse assumes strictly increasing input knots. AirGap's pixel conversion uses a power-law table.
 
 Theorem 10 certifies a bound when both feasible weight vectors are supplied. The proofs leave implementation correctness, camera lock, throughput and file recovery to separate analysis and [tests](../../docs/BENCHMARKS.md).
 

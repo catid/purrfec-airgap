@@ -2,7 +2,9 @@
 
 ## Architecture and core innovations
 
-AirGap 1.0 is a zero-allocation, zero-`.bss`, `-fno-exceptions -fno-rtti -fno-lto` one-way optical camera-display modem (`AIRGAP_1.0`, `23` C99 exports in [`include/airgap/airgap.h`](include/airgap/airgap.h), `0` heap allocations on the frame path, bounded stack frames in the native AirGap objects, bit-exact inner/outer FEC across x86-64, `ARMv8.0-A` NEON, and freestanding zero-import WebAssembly). It maps an arbitrary file (`0 B .. 32 MiB`) onto a continuous `1664 × 960` linear-radiance 2D Haar wavelet stream synchronized solely from interior landmarks, pairs two-stage **[`Bobcat 1.0`](https://github.com/catid/bobcat)** ([Zenodo DOI 10.5281/zenodo.25764168](https://doi.org/10.5281/zenodo.25764168)) tail-biting inner decoding (`32 KiB` scratch) with 40-bit keyed `SipHash-2-4` verify-then-commit gating, and reconstructs the `SHA-256`-verified payload through **[`Wirehair`](https://github.com/catid/wirehair)** (`WHV3K002`) rateless fountain coding from arbitrary partial crops, inter-refresh camera blends, VA-LCD persistence, and optical defocus.
+AirGap sends files of up to 32 MiB over a changing grayscale pattern. Interior landmarks let a camera join mid-transfer if its view contains enough sharp, well-spaced rings. The [23 C99 functions](include/airgap/airgap.h) use caller-owned workspaces, so the frame path needs no heap allocation.
+
+[Bobcat](https://github.com/catid/bobcat) corrects errors within a tile or group of tiles. AirGap checks each candidate with a 40-bit tag, combines accepted packets with [Wirehair](https://github.com/catid/wirehair) and verifies the whole file with SHA-256.
 
 ```mermaid
 flowchart LR
@@ -11,21 +13,18 @@ flowchart LR
     H8 --> Haar["Adaptive Q12 Tile Resample + 64x64 5-Shell Haar Split"]
     Haar --> MRC["3-Tap Wiener LLR + Temporal MRC + Turbo-SIC"]
     MRC --> BC1["Bobcat 1.0 Stage 1: O(N) Strict Clean Greedy (B=1, 0 Tokens)"]
-    BC1 -->|"Residual Errors"| BC2["Winsorized-L1 Q4 + Bobcat 1.0 Stage 2: 32 KiB soft decoding (B=8)"]
+    BC1 -->|"Residual Errors"| BC2["Calibrated Q4 + Bobcat 1.0 Stage 2: 32 KiB soft decoding (B=8)"]
     BC1 -->|"40-bit SipHash-2-4 OK"| WH["Mod-46 Slice LUT -> Wirehair Fountain + SHA-256"]
     BC2 -->|"40-bit SipHash-2-4 OK"| WH
 ```
 
 | Subsystem | Mathematical / Algorithmic Mechanism | Memory & Complexity | Primary Source Anchors |
 | :--- | :--- | :--- | :--- |
-| **1. `26×15` Tile Lattice, `91` `H8` Hubs & Outlier-Pruned Homography** | `1664×960` canvas (`390` `64×64` tiles); `13×7 = 91` interior `32×32` bullseyes (`56` usable `8×8` data cells/tile) with `8` static reference cells + `8` dynamic `H8` Walsh-Hadamard collar cells (`q = 8e + r mod 4096`); multi-scale `Q12` integral-box scan + BFS patch growth (`0/4` outer corners needed); `728`-chip static-collar correlation matcher (`≤ 600×360` heavy defocus); median-relative DLT outlier pruner (`thr = max(2.6, 2.8·med + 0.75)` px) before `13×7` bilinear residual diffusion; Heckbert projective-adjugate partial-crop viewfinder map | Pyramid + peak arena overlaid with steady-state tile/FEC buffers (`4.62 MiB` total RX arena at `1080×768 @ 64 KiB`) | [`build_lattice_tables`](src/airgap_continuous.cpp#L140-L235), [`find_bullseye_candidates`](src/airgap_continuous.cpp#L962-L1290), [`prune_homography_outliers`](src/airgap_continuous.cpp#L1350-L1425), [`assemble_and_index_lattice`](src/airgap_continuous.cpp#L1732-L2215), [`heavy_defocus`](src/airgap_continuous.cpp#L3116-L3430), [`guidance.mjs`](web/guidance.mjs#L13-L90) |
-| **2. Local Rolling-Shutter `H8` Timing & 5-Shell Haar Radiance** | Per-hub `3×3` smoothed `H8` correlation estimates 3-tap exposure weights `(w_{-1}, w_0, w_{+1})` and local noise `ν_h` from the 5 non-adjacent Hadamard rows; superposes 5 zero-mean-nested `Q12` linear-light shells (`S-1` 4-frame DC bands, `Sfar`/`S0` `q mod 3` coarse cells, `S1` `≥ 21 px/tile` quadrant diagonals, `S2` `≥ 42.5 px/tile` `2×2` patch modes `D_{q mod 2}` + checkerboard `C`); `UNIVERSAL` alternates `H16`/`B8` on `S2 Sub1` (`28 B/tile`) against `18 ms` VA-LCD tails, `FAST_IPS_OLED` runs dual-`H16` (`32 B/tile`) | `O(91)` collar correlation (`14`-group tracked window or `512`-group cold search with Cauchy–Schwarz coherence `z`); `6`-level `64×64` integer Haar tree (`4,095` zero-mean modes) | [`local_timing`](src/airgap_continuous.cpp#L2423-L2480), [`render_continuous_frame`](src/airgap_continuous.cpp#L2940-L3114), [`airgap_kernels.hpp`](src/kernels/airgap_kernels.hpp#L16-L68) |
-| **3. Wiener MRC, Cross-Shell / Temporal Turbo-SIC & Winsorized-L1 `Q4`** | Weights each sample by `2 A w_self / max(10⁻⁴, σ² + (A w_interf)²)` and accumulates across captures (`int16_t` `±30,000` on `S-1..S1`, `int8_t` `±127` on `S2`); subtracts re-encoded 28-byte BPSK signs (`slot.tx_bits`) across overlapping exposures (`Sfar ↔ S0`, `S1` neighbor refreshes, `S2 Sub1` forward & ghost checkerboards); two-pass Winsorized-L1 (`3 × mean_0` cap, `Q20`/`Q15` reciprocal, `⌊5 L'/8⌋` clamp to `[-127, +127]`) prevents glare spikes from compressing `Q4` dynamic range | `999,952 B` persistent multi-frame MRC/SIC ring (`307 × 4 × 484 B` coarse + `780 × 2 × 260 B` `S2`); `O(224)` integer calibration (`0` per-bit divisions) | [`wiener_llr_weight_exact`](src/airgap_continuous.cpp#L2573-L2579), [`prep_bobcat_llr_q4_i16`](src/airgap_inner_fec.hpp#L183-L250), [`turbo_sic`](src/airgap_continuous.cpp#L4565-L4845) |
-| **4. Two-stage Bobcat 1.0 inner FEC** | Each `B8`, `Boot142` or `H16` unit has 224 coded signs. An exact hard decision gets one tag check. A soft retry gets up to eight. | The [workspace](src/airgap_inner_fec.hpp) shares 32 KiB of Bobcat scratch across all shells. | [Receiver](src/airgap_continuous.cpp) |
-| **5. Gap-Free `mod-46` Fountain Schedule, `Wirehair` & Return ACK** | `consteval` `CompactSliceLut` (`mod-2 / mod-23 / mod-46` CRT counting `s2_crt_a46`) maps surviving data units gap-free to 8-byte slice IDs `(fseq21 << 11) + off`, packed into `B ∈ {8..1024}`-byte `Wirehair` (`WHV3K002`) fountain blocks (`K ≤ 32,776`) over `[64 B "AGP1" manifest + payload]` with `262,144`-bit + `4,096`-ring dedup and whole-file `SHA-256` gate; optional dual-bullseye `8×8` differential Manchester return card (`32b` status + `32b` `"AG1BCNRETURNMAC!"` `SipHash-2-4`, 16-way 4-weakest-bit soft Chase) stops TX automatically | `O(1)` slice lookup (`static_assert`-verified across all 32 schedule states); `< 256 B` stack on `airgap_beacon_render` | [`CompactSliceLut`](src/airgap_inner_fec.hpp#L606-L792), [`airgap_sender.cpp`](src/airgap_sender.cpp#L189-L235), [`airgap_receiver.cpp`](src/airgap_receiver.cpp#L187-L260), [`airgap_common.cpp`](src/airgap_common.cpp#L59-L619) |
-
-> [!TIP]
-> The sections below walk through the same mechanics step by step with small numerical examples; skip them if the summary above is already clear.
+| **1. Find the grid** | Locate 91 interior bullseyes on a 26 × 15 grid of 64 × 64 tiles. Fit a projective map and reject outliers. | A 1080 × 768 receiver with a 65,472-byte file limit uses 4.62 MiB in the [reference build](docs/BENCHMARKS.md#6-how-much-space-does-it-take). | [Detection](src/airgap_continuous.cpp#L969), [fit](src/airgap_continuous.cpp#L1491), [indexing](src/airgap_continuous.cpp#L1873), [defocus](src/airgap_continuous.cpp#L3269) |
+| **2. Estimate timing** | Correlate eight collar cells per hub, then estimate how much of each of three refreshes reached the camera. | 15 groups in the tracking window, 512 in a full search | [Timing](src/airgap_continuous.cpp#L2436-L2568), [renderer](src/airgap_continuous.cpp#L2940) |
+| **3. Combine captures** | Weight each observation by signal strength and noise. Subtract known signs from overlapping exposures. | 1,011,104 bytes of [score and sign history](simd_details.md) | [Weights](src/airgap_continuous.cpp#L2716), [video history](src/airgap_video.inl) |
+| **4. Decode inner words** | Check one hard decision, then try up to eight candidates on a soft retry. | 32 KiB of shared scratch for `B8`, `Boot142` and `H16` | [Bobcat integration](src/airgap_inner_fec.hpp), [receiver](src/airgap_continuous.cpp#L4302-L4538) |
+| **5. Assemble the file** | Combine eight-byte slices into fountain packets, discard duplicates and check the file digest. A return card can signal completion. | At most 32,776 source blocks | [Slice addresses](src/airgap_inner_fec.hpp#L820), [packet filter](src/airgap_receiver.cpp#L221-L279), [beacon](src/airgap_common.cpp#L545) |
 
 ---
 
@@ -70,20 +69,20 @@ Suppose error correction elsewhere in frame 0 recovers its checker sign as `+1`.
 <details>
 <summary>Where are those four numbers in the Quick Start images?</summary>
 
-With Universal and the supplied JPEG, start at pixel `(124, 20)`, counting from zero at the top left. Read one color channel at that point, two pixels to the right, two down and two along both axes. Each patch is a solid gray.
+With Universal and the supplied JPEG, start at pixel `(72, 4)`, counting from zero at the top left. Read one color channel at that point, two pixels to the right, two down and two along both axes. Each patch is a solid gray.
 
 | PPM | a | b | c | d |
 | --- | ---: | ---: | ---: | ---: |
 | `frame_00000.ppm` | 149 | 132 | 111 | 132 |
-| `frame_00001.ppm` | 111 | 149 | 132 | 132 |
+| `frame_00001.ppm` | 107 | 146 | 128 | 128 |
 
-Convert each value `g` to `round(4096 × (g / 255)^2.2)`. The levels 111, 132 and 149 become 657, 963 and 1257. Average the two rows in that space to get `(957, 1110, 810, 963)`.
+Convert each value `g` to `round(4096 × (g / 255)^2.2)`. For example, 149 becomes 1256 and 107 becomes 606. Average the two rows in that space to get `(931, 1081.5, 778, 930.5)`.
 
-Divide the three differences by `2 × 1946 × 0.155`, including the default display swing and the fine-layer amplitude. You get roughly `+0.487`, `−0.507` and `0`. Averaging the original bytes would model the wrong part of the camera pipeline.
+Divide the three differences by `2 × 1946 × 0.155`, including the default display swing and the fine-layer amplitude. You get roughly `+0.504`, `−0.502` and `+0.003`. Averaging the original bytes would model the wrong part of the camera pipeline.
 
-Tile 1 starts at `(64, 0)`. Within it, `(60, 20)` is in cell column 7, row 2. The [cell order](#how-do-the-layers-fit-in-one-brightness-value) puts that cell at index 29.
+Tile 1 starts at `(64, 0)`. Within it, `(8, 4)` is in cell column 1, row 0. The [cell order](#how-do-the-layers-fit-in-one-brightness-value) puts that cell at index 1.
 
-Our square is its lower-right quadrant, number 3. That gives position `4 × 29 + 3 = 119` in both of the tile's finest codewords. We'll [follow those bytes](#which-blocks-lit-the-four-patches) back to the JPEG.
+Our square is its lower-left quadrant, number 2. That gives position `4 × 1 + 2 = 6` in both of the tile's finest codewords. We'll [follow those bytes](#which-blocks-lit-the-four-patches) back to the JPEG.
 
 </details>
 
@@ -164,7 +163,7 @@ For each tile, the receiver takes timing from a nearby reliable hub and estimate
 <details>
 <summary>Why might a 75% / 25% exposure read as 76% / 24%?</summary>
 
-The [local timing estimator](src/airgap_continuous.cpp#L2424) gives the hub itself twice the weight of each of its eight immediate neighbors. Imagine all nine see the same noiseless blend. The signed scores in receiver units are `0.96 × 0.75 = 0.72` and `0.96 × 0.25 = 0.24`.
+The [local timing estimator](src/airgap_continuous.cpp#L2568) gives the hub itself twice the weight of each of its eight immediate neighbors. Imagine all nine see the same noiseless blend. The signed scores in receiver units are `0.96 × 0.75 = 0.72` and `0.96 × 0.25 = 0.24`.
 
 The receiver estimates noise from the five rows outside the main frame and its two neighbors. It uses a minimum noise estimate of 0.035 and subtracts 45% of that estimate from each neighboring frame's score, stopping at zero. This discourages a small fluctuation from looking like a second exposure.
 
@@ -182,9 +181,9 @@ The reported `estimated_blend_alpha` averages the stronger neighbor's fraction o
 <details>
 <summary>How does tracking recover after a long pause?</summary>
 
-With confirmed timing and at least 16 usable collars, the receiver first tries groups from two behind to twelve ahead. A peak must stand out from unused rows **and** have support across the visible hubs. A few bright outliers can give a large sum with poor agreement.
+With confirmed timing and at least four usable collars, the receiver first tries groups from two behind to twelve ahead. A peak must stand out from unused rows **and** have support across the visible hubs. A few bright outliers can give a large sum with poor agreement.
 
-If the short search fails, the receiver scores all 512 groups. It unwraps the winning 12-bit value against a recent reference and can accept a forward jump of up to 1500 images, or 25 seconds at 60 Hz. A repeated transfer descriptor supplies the full counter.
+With 4–15 collars, the receiver also checks all 512 groups and favors a passing local peak unless the global peak is over 22% stronger. With at least 16 collars it can accept the local result directly. A failed short search triggers a full search. It unwraps the winning 12-bit value against a recent reference and can accept a forward jump of up to 1500 images, or 25 seconds at 60 Hz. A repeated transfer descriptor supplies the full counter.
 
 A jump of 202 images is about 25 groups, outside the short search but comfortably inside the counter check. See the [tracking measurements](docs/BENCHMARKS.md) and [coherence test](math.md).
 
@@ -208,7 +207,7 @@ Two shells take turns in the coarse cells. If `q` is divisible by three the send
 
 For `S-1` the receiver waits for at least 168 nonzero observations out of 224 before attempting a decode. For `Sfar` the cutoff is 140. Missing signs contribute zero evidence.
 
-Closer in, `S0` needs all four tiles around a hub and `S1` needs both tiles of a pair. The receiver starts trying `S1` at an estimated 21 camera pixels per tile and `S2` at 42.5. These thresholds limit work, while focus, motion and reflections determine how many units pass.
+A crop must include all four tiles around a hub for `S0` and both tiles of a pair for `S1`. Within that area, the receiver can combine partial evidence across glare or a scan transition. The receiver starts trying `S1` at an estimated 21 camera pixels per tile and `S2` at 42.5. These thresholds limit work, while focus, motion and reflections determine how many units pass.
 
 A close crop can lose an entire band of `S-1` yet keep many independent `S2` words. Step back and the opposite can happen. Either way, each accepted data word contributes to the same file.
 
@@ -292,7 +291,7 @@ After quantizing these scores, AirGap adds weighted readings for the **same** po
 
 ### Which interference can we subtract?
 
-The receiver re-encodes accepted units to recover the signs the sender drew. It can then subtract an estimated contribution where the units overlap in the image or in time.
+The receiver keeps the signs of an exact hard decision and re-encodes successful soft decisions. It can then subtract an estimated contribution where the units overlap in the image or in time.
 
 - A decoded `Sfar` word can help recover `S0` when the shutter spans the change of schedule. The receiver also keeps coarse samples from an earlier view for a second attempt.
 - When `S1` keeps the same horizontal pairing for large blocks, a decoded main word can help recover the alternate exposure.
@@ -304,7 +303,7 @@ Unknown terms stay in the noise model where possible. The three-weight model is 
 
 Suppose eight nonzero accumulated scores are `−4, 4, 4, 4, 4, 4, 4, 100`. Dividing everything by the largest magnitude would give a single outlier most of the available range.
 
-AirGap estimates a typical magnitude with a **Winsorized L1 mean**. Winsorizing means limiting extreme values while computing the mean.
+For the coarse shells and single observations of `S2`, AirGap estimates a typical magnitude with a **Winsorized L1 mean**. Combined `S2` observations use a [fixed scale](simd_details.md#how-does-the-decoder-avoid-dividing-by-the-mean-224-times). Winsorizing means limiting extreme values while computing the mean.
 
 1. Average the absolute values, ignoring zeros. Here `128 / 8 = 16`.
 2. Cap each magnitude at three times that mean and average again, rounding down. Here `floor((28 + 48) / 8) = 9`.
@@ -340,7 +339,7 @@ If each wrong candidate's tag is uniform over 40 bits relative to the expected t
 
 </details>
 
-[Inner framing and slice tables](src/airgap_inner_fec.hpp) · [Two-stage decoding and SIC](src/airgap_continuous.cpp#L4075-L4318)
+[Inner framing and slice tables](src/airgap_inner_fec.hpp) · [Two-stage decoding and SIC](src/airgap_continuous.cpp#L4302-L4538)
 
 ## 7. How can you start in the middle?
 
@@ -424,13 +423,13 @@ Wirehair builds intermediate blocks and combines them into repairs. The seed, me
 
 ### Which blocks lit the four patches?
 
-Each frame `t` reserves **2,048 addresses for eight-byte slices**, starting at `2048 × (t mod 2²¹)`. The [address calculation](src/airgap_inner_fec.hpp#L781-L792) uses 21 bits of the frame number and 11 bits for the offset. The address range repeats after `2^21` frame numbers (2,097,152 frames).
+Each frame `t` reserves **2,048 addresses for eight-byte slices**, starting at `2048 × (t mod 2²¹)`. The [address calculation](src/airgap_inner_fec.hpp#L820-L831) uses 21 bits of the frame number and 11 bits for the offset. The address range repeats after `2^21` frame numbers (2,097,152 frames).
 
 The sender fills a consecutive prefix of the range and leaves the rest unused. `S-1` deliberately reuses the first frame's slice addresses throughout each group of four frames. For example, frames 0 through 3 share the same `S-1` addresses even as the other shells advance.
 
 In Universal frame 0, two slices go to `S-1` and sixteen go to `Sfar`. Of the 195 pairs in `S1`, eleven carry descriptors and the other 184 take two slices each. That puts the first `S2` data word at `2 + 16 + 184 × 2 = 386`.
 
-Tile 0 has a descriptor in `Sub0`, so tile 1 gets that first data word. Here are the actual slices for the [four patches](#1-read-two-signs-by-hand). Each row produces a whole codeword, and the example reads sign 119 of each.
+Tile 0 has a descriptor in `Sub0`, so tile 1 gets that first data word. Here are the actual slices for the [four patches](#1-read-two-signs-by-hand). Each row produces a whole codeword, and the example reads sign 6 of each.
 
 | Frame | Tile 1 word | Slice numbers | First eight bytes, hex |
 | --- | --- | --- | --- |
@@ -465,9 +464,9 @@ The receiver can stage 32 partial large packets, indexed by the low five packet-
 
 ### When is the transfer complete?
 
-The [receiver](src/airgap_receiver.cpp#L187) filters duplicates and hands complete packets to Wirehair. It remembers every packet number below 262,144.
+The [receiver](src/airgap_receiver.cpp#L221-L279) filters duplicates and hands complete packets to Wirehair. It remembers every packet number below 262,144.
 
-For numbers 262,144 and up, it remembers the last 4,096 that passed the filter. A very late repeat can therefore appear fresh to the counter.
+For higher packet numbers the receiver keeps an exact set in the space reserved for the output. Its `2 × (K + 64)` slots allow linear probing when two numbers hash to the same position. A repeat adds nothing to the count.
 
 Reaching `K` packets is necessary, but the repairs may still leave an unknown block undetermined. Keep sending new images until the decoder solves the system.
 
@@ -476,7 +475,7 @@ AirGap checks the reconstructed manifest, length, profile and session epoch, the
 <details>
 <summary>What does the sender see when the photo arrives?</summary>
 
-The receiver can draw a [return card](src/airgap_common.cpp#L532-L619) with two bullseyes and an 8 × 8 array of bits between them. Each bit is a pair of patches. A brighter left patch means one, a brighter right patch means zero.
+The receiver can draw a [return card](src/airgap_common.cpp#L545) with two bullseyes and an 8 × 8 array of bits between them. Each bit is a pair of patches. A brighter left patch means one, a brighter right patch means zero.
 
 Start at the top left and read across each row, least significant bit first. The first four rows form a status word. For the sample JPEG with Universal and the default seed, the word changes from `0x5252a511` while locked and receiving to `0x2daaa531` on completion.
 

@@ -61,7 +61,7 @@ z=\frac{C_{e_*r_*}}{\sqrt{10^{-6}+\sum_h P_{hr_*}^2}}
 
 With 16 equal, aligned responses, $`z`$ approaches 4. With one nonzero response it is at most 1, even if that response is enormous.
 
-With confirmed previous timing and $`n\ge16`$, the short search covers groups $`e_{\rm last}-2`$ through $`e_{\rm last}+12`$ modulo 512. It requires $`z\ge\min(4.35,0.72\sqrt n)`$. Failure, or lack of a valid starting point, triggers a search over all 512 groups.
+With confirmed timing and $`n\ge4`$, the [tracker](src/airgap_continuous.cpp#L2436-L2548) searches 15 groups from $`e_{\rm last}-2`$ to $`e_{\rm last}+12`$ modulo 512. It requires $`z\ge\min(4.35,0.70\sqrt n)`$. For 4–11 collars it favors a positive peak at offsets −1 through +2 unless another peak in the window exceeds it by more than 12%.
 
 #### What other tests does the winner have to pass?
 
@@ -71,7 +71,9 @@ Exclude the peak row and its two circular neighbors. Let $`J`$ contain the five 
 N^2=\frac{10^{-6}+\sum_{r\in J}(C_{e_*r}^2+C_{e'r}^2)}{10}.
 ```
 
-Both searches require $`C_{e_*r_*}\gt0.03`$. The short search also requires a peak of at least $`5.2N`$, while the full search uses $`2.85N`$ and omits the test on $`z`$. These are empirical thresholds.
+Both searches require $`C_{e_*r_*}\gt0.03`$. The window also requires a peak of at least $`4.2N`$ with 4–11 collars or $`5.2N`$ with 12 or more. With at least 16 collars it can pass directly. For 4–15 collars a passing peak wins unless the best of all 512 groups exceeds it by more than 22%.
+
+Without a passing window or a confirmed reference, the receiver searches all 512 groups. The global peak must reach $`2.85N`$ and needs no test on $`z`$.
 
 Unwrap with $`\Delta=((q-q_0+2048)\bmod4096)-2048`$. The confirmed tracker accepts $`-16\le\Delta\le1500`$ relative to the last index. It advances an available full-counter reference for differences in $`[-32,1500]`$ relative to that reference.
 
@@ -79,7 +81,7 @@ The diagnostic `fseq_delta` reports a direct subtraction of indices, so it can j
 
 ### How do three scores become exposure weights?
 
-For each possible local frame $`q`$, [the receiver](src/airgap_continuous.cpp#L2424) averages $`E_{eh}P_{hr}`$ over the usable hubs in a 3 × 3 neighborhood, with double weight at the center. Call this average $`c(q)`$. Pick the best local frame $`q_m`$ among the global winner and its two neighbors.
+For each possible local frame $`q`$, [the receiver](src/airgap_continuous.cpp#L2568) averages $`E_{eh}P_{hr}`$ over the usable hubs in a 3 × 3 neighborhood, with double weight at the center. Call this average $`c(q)`$. Pick the best local frame $`q_m`$ among the global winner and its two neighbors.
 
 Let $`J_h`$ be the five rows outside the local triplet. Use the hub's own row scores to estimate noise and the smoothed scores for the weights.
 
@@ -142,7 +144,7 @@ AirGap approximates $`V`$ by $`\max(10^{-4},\sigma^2+(Ai)^2)`$, where $`w`$ is t
 <details>
 <summary>Which amplitudes and noise scales enter the Wiener weight?</summary>
 
-Let $`\nu`$ be the interpolated tile noise above. The [decoder](src/airgap_continuous.cpp#L4411) uses the following values for the main observation. The noise multipliers are empirical.
+Let $`\nu`$ be the tile noise after [adjusting for saturation](src/airgap_continuous.cpp#L2842-L2847). For 1–400 saturated samples the receiver multiplies the interpolated estimate by $`(1+s/180)[0.35/h]_{1}^{2}`$, where $`s`$ counts individual saturated fine samples or four per flagged coarse quadrant and $`h`$ is half the local reference contrast floored at 0.02. More than 400 removes the tile. The [decoder](src/airgap_continuous.cpp#L4644) uses these empirical scales for the main observation.
 
 | Shell | $`A`$ | $`\sigma`$ |
 | --- | ---: | ---: |
@@ -166,7 +168,7 @@ m_0=\max\left(1,\left\lfloor\frac{\sum_j a_j}{n}\right\rfloor\right),
 m=\max\left(1,\left\lfloor\frac{\sum_j\min(a_j,3m_0)}{n}\right\rfloor\right).
 ```
 
-The second mean limits an outlier's influence. With $`b=15`$ for `S2` and $`b=20`$ otherwise, the integer calibration is
+The second mean limits an outlier's influence. With $`b=15`$ for one `S2` observation and $`b=20`$ for the coarser shells, the integer calibration is
 
 ```math
 R=\left\lfloor\frac{128\cdot2^b}{m}\right\rfloor,\qquad
@@ -175,7 +177,9 @@ L'_j=\mathrm{sgn}(L_j)
 q_j=\left[\left\lfloor\frac{5L'_j}{8}\right\rfloor\right]_{-127}^{127}.
 ```
 
-The numerator uses the original magnitude. Truncating before restoring the sign keeps $`L'_j`$ odd, and the arithmetic shift $`\lfloor 5L'_j/8\rfloor`$ maps the calibrated scores into signed 8-bit `Q4` inputs for [`Bobcat 1.0`](src/airgap_inner_fec.hpp#L183-L250).
+The numerator uses the original magnitude. Truncating before restoring the sign makes the scaling sign-symmetric, and the arithmetic shift $`\lfloor 5L'_j/8\rfloor`$ maps the calibrated scores into signed 8-bit `Q4` inputs for [`Bobcat 1.0`](src/airgap_inner_fec.hpp#L224-L291).
+
+For combined `S2` observations the [video path](src/airgap_video.inl#L16-L32) instead scales each score by $`5/4`$, truncates toward zero and compresses magnitudes above 96 toward 127.
 
 ## 5. How does tail-biting inner coding work?
 
@@ -208,7 +212,7 @@ Suppose each wrong candidate tested has a uniformly random tag relative to the e
 \le L\,2^{-40}.
 ```
 
-For **one Stage-2 list of at most eight checks**, the uniform 40-bit tag assumption gives $`8 \cdot 2^{-40} = 2^{-37}`$ as an upper bound. To bound a longer run, count every wrong candidate checked across Stage-1 greedy probes, Stage-2 list escalations, additional timing hypotheses and later captures in $`L`$. The [decoder](src/airgap_continuous.cpp#L4091) instantiates a fresh `ValidationBudget` (capped at 64 checks) per decode attempt, so 64 bounds a single instance rather than an entire session.
+For **one Stage-2 list of at most eight checks**, the uniform 40-bit tag assumption gives $`8 \cdot 2^{-40} = 2^{-37}`$ as an upper bound. To bound a longer run, count every wrong candidate checked across Stage-1 greedy probes, Stage-2 list escalations, additional timing hypotheses and later captures in $`L`$. The [decoder](src/airgap_continuous.cpp#L4317) instantiates a fresh `ValidationBudget` (capped at 64 checks) per decode attempt, so 64 bounds a single instance rather than an entire session.
 
 The keys ship with the codec and the file's SHA-256 digest travels with the file. These checks address random errors and do not establish the sender's identity.
 
@@ -242,7 +246,7 @@ The [Lean 4 package](proofs/airgap_bounds/README.md) checks integer models. In t
 | 08 | `dpw_tree_4095_dof_completeness_and_row_ramp_orthogonality` | The six levels give 4095 orthogonal, nonzero, zero-mean modes. Opposite horizontal parities remain orthogonal under row weights. |
 | 09 | `klein_parity_header_pair_straddle_invariance` | The 80 × 64 model cell recovers both signs across either pair boundary for positive amplitude and two strictly positive weights. |
 | 10 | `minimax_lp_weak_duality_q24` | Feasible finite integer row and column bounds with equal positive total weight imply `v ≤ u`. |
-| 11 | `lcd_ghosting_dfe_and_pwl5_monotonic_inversion` | A known previous contribution cancels in the model. Differential pilots isolate its coefficient times a known factor. The five-knot inverse is bounded, monotone and exact at the knots. |
+| 11 | `lcd_ghosting_dfe_and_pwl5_monotonic_inversion` | A known delayed contribution cancels in the model. Differential pilots isolate its coefficient times a known factor. The five-knot inverse is bounded, monotone and exact at the knots. |
 
 In particular, the three-class model in 04 and the header in 09 are useful examples of separation by symmetry. The running codec uses the shell schedule and collars above. Camera lock, error rates, throughput, Bobcat trellis decoding and Wirehair fountain recovery lie outside these eleven proofs.
 
