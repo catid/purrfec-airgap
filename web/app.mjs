@@ -1912,8 +1912,7 @@ function detectInitialReceiveMode() {
 function buildReceiveModeUrl() {
   const u = new URL(window.location.href);
   u.hash = "";
-  u.searchParams.delete("rx");
-  u.searchParams.set("mode", "rx");
+  u.search = "?mode=rx";
   return u.toString();
 }
 
