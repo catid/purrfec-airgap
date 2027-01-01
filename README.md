@@ -41,7 +41,7 @@ Both profiles recovered the sample photo in **all 13 simulated crops**, includin
 
 With a 37.3 FPS camera and a 30 Hz display, Universal delivered **105.6 KB/s** in the simulated phone test and **116.7 KB/s** in a sharp, centered half-screen view.
 
-The two leftmost points show different outcomes. At 12 pixels per tile the receiver made **partial progress** with zero false accepts, while at 16 pixels per tile both profiles **completed the entire 59.4 KB photo** and passed SHA-256 (15.0 KB/s on Universal, 16.1 KB/s on Fast IPS / OLED). See [the full results](docs/BENCHMARKS.md#1-what-does-the-camera-see).
+The two leftmost points show different outcomes. At 12 pixels per tile the receiver made **partial progress on a 4 KiB transfer** with zero false accepts, while at 16 pixels per tile both profiles **completed the entire 59.4 KB photo** and passed SHA-256 (15.0 KB/s on Universal, 16.1 KB/s on Fast IPS / OLED). See [the full results](docs/BENCHMARKS.md#1-what-does-the-camera-see).
 
 ## How AirGap Compares
 
@@ -69,10 +69,10 @@ Both crops hid every corner but left enough of AirGap's 91 interior bullseyes to
 
 ## Quick Start
 
-From the repository root, use CMake 3.22 or newer, a C99 compiler and a C++20 compiler. Point `AIRGAP_BOBCAT_DIR` at [Bobcat 1.0](https://github.com/catid/bobcat) commit `d2327a9`. Use the same revision on both ends of the optical link. CMake fetches [Wirehair](https://github.com/catid/wirehair) unless you [provide a local checkout](docs/USAGE.md#build-and-link-the-library).
+Use CMake 3.22 or newer, a C99 compiler and a C++20 compiler. Run these commands from the repository root. [CMake](CMakeLists.txt) fetches the pinned Bobcat and Wirehair sources unless you supply [local copies](docs/USAGE.md#build-and-link-the-library).
 
 ```bash
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DAIRGAP_BOBCAT_DIR=../bobcat
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build --parallel
 ./build/airgap_cli info
 ./build/airgap_cli send web/secret-photo.jpg build/frames --display universal --extra-frames 2
@@ -100,11 +100,15 @@ The receiver learns the setting from the pattern. Both profiles use the same 166
 
 ## Where should I start in the code?
 
-The native library exposes 23 C99 functions and a header-only C++20 wrapper. You supply a 64-byte-aligned workspace for each sender or receiver so the codec can reuse the same storage on every frame.
+For live video, pass each capture to `airgap_receiver_push_frame` with optional frame metadata. The [camera descriptor](docs/INTEGRATION.md) supports eight formats in up to three planes. You can use the camera’s luma plane directly as `GRAY8`.
+
+The native library exposes [23 C99 functions](src/airgap.map) under `AIRGAP_1.0` and a header-only C++20 wrapper. You supply a 64-byte-aligned workspace for each sender or receiver so the codec can reuse the same storage on every frame.
 
 | I want to… | Read |
 | --- | --- |
 | Integrate the C99 API, C++20 views or JavaScript module | [Usage and examples](docs/USAGE.md) · [C header](include/airgap/airgap.h) |
+| Connect a camera or a Python application | [OpenCV, ROS 2, Android, CMake and pkg-config](docs/INTEGRATION.md) · [Python module](bindings/python/airgap.py) |
+| Choose a zero-import WebAssembly module | [Scalar, SIMD128 and optional Relaxed SIMD](docs/USAGE.md#build-the-browser-app) |
 | Recover two blended signals by hand and follow a file through the codec | [Codec details](codec_details.md) |
 | See which operations run in parallel and what the browser copies | [SIMD and hardware acceleration](simd_details.md) |
 | Compare camera conditions, timing and memory use | [Measurements and reproduction](docs/BENCHMARKS.md) |

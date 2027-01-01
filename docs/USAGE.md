@@ -12,6 +12,10 @@ Open the [sender page](https://purrfec.com/airgap/) and select **Choose File…*
 
 On the other device, scan the QR code or open [Camera Receiver](https://purrfec.com/airgap/?mode=rx). Press **Start Camera**, grant access and point the camera at the pattern. The QR code contains only the receiver URL, so you can start either device first.
 
+On a phone such as a Samsung Galaxy S25, start with the rear camera. The [WebRTC camera code](../web/guidance.mjs) requests 1920 × 1080 at 30 FPS on mobile and 60 FPS on desktop as preferences. The browser chooses the actual resolution and rate.
+
+When a selected lens cannot deliver the requested format, the app can retry with just the device preference, then a rear camera, then any available camera. If you denied permission, allow camera access before retrying. Continuous focus and exposure are requested independently when supported. The [capture path](../web/capture.mjs) fits portrait or landscape frames within 1,920 pixels per axis.
+
 | Sender control | Start with | When to change it |
 | --- | --- | --- |
 | Display | **Universal** | Try **Fast IPS / OLED** when the picture is sharp and the panel has little persistence |
@@ -42,16 +46,16 @@ The test runs on the main thread. It checks the app and codec without measuring 
 Use CMake 3.22 or newer with C99 and C++20 compilers. These commands run from the repository root. The top-level build enables the CLI and tests by default.
 
 ```bash
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON -DAIRGAP_BOBCAT_DIR=../bobcat
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON
 cmake --build build --parallel
 ./build/airgap_cli info
 ./build/airgap_cli bench
 ctest --test-dir build --output-on-failure
 ```
 
-Use [Bobcat 1.0](https://github.com/catid/bobcat) commit `d2327a9` in `../bobcat` or supply its actual path. Upgrade both optical endpoints together. Matching ABI numbers alone cannot establish wire compatibility. The `airgap_inner` test checks all three 28-byte codewords against fixed vectors.
+Both optical endpoints need compatible codewords. [CMake](../CMakeLists.txt) pins [Bobcat](https://github.com/catid/bobcat) and [Wirehair](https://github.com/catid/wirehair) with `AIRGAP_BOBCAT_TAG` and `AIRGAP_WIREHAIR_TAG`. The `airgap_inner` test checks the three 28-byte inner codewords against fixed vectors.
 
-[CMake](../CMakeLists.txt) fetches the pinned sources when no local directories are supplied. For an offline build also set `-DAIRGAP_WIREHAIR_DIR=/path/to/wirehair` to [Wirehair](https://github.com/catid/wirehair/tree/be044d7aea66d21d0a54ae19eb76bfecd6aa483d). Each directory must contain `CMakeLists.txt`.
+For an offline build, add `-DAIRGAP_BOBCAT_DIR=/path/to/bobcat -DAIRGAP_WIREHAIR_DIR=/path/to/wirehair` to the configure command. Each directory must contain the corresponding pinned source tree. See [camera integration](INTEGRATION.md) for Python, CMake and pkg-config consumers.
 
 ### What does the CLI read and write?
 
@@ -348,17 +352,20 @@ The script looks for Wirehair in `AIRGAP_WIREHAIR_DIR`, `../wirehair`, or `build
 All three AirGap profiles use tail-biting convolutional coding. Standalone shared and browser builds omit LDPC. Native static libraries and CMake subprojects also enable LDPC so a linked Caracal reader can decode 64-byte tags. The differential test compares the C99 plan API with the general encoder and decoder for the same profiles. Use the same compiler, sysroot and Bobcat checkout for both scripts. The field tests use Node.js 22.15 or newer.
 
 ```bash
-export AIRGAP_BOBCAT_DIR=../bobcat
-bash scripts/build_wasm.sh build/wasm
+export AIRGAP_BOBCAT_DIR=build/_deps/bobcat-src
+export AIRGAP_WIREHAIR_DIR=build/_deps/wirehair-src
+WASM_RELAXED_SIMD=ON bash scripts/build_wasm.sh build/wasm
 bash scripts/test_wasm_inner.sh build/wasm
 node bindings/wasm/test_node.mjs build/wasm
 node tests/web_field.mjs build/wasm
 python3 -m http.server 8000 --bind 127.0.0.1
 ```
 
+These commands use the dependencies fetched by the native build. For local checkouts, set the two directory variables to their absolute paths instead. The script builds `purrfec_airgap_scalar.wasm` and `purrfec_airgap_simd128.wasm` by default. The flag above adds `purrfec_airgap_relaxed_simd128.wasm`. All three have zero host imports.
+
 Open [the local app](http://localhost:8000/web/) on that computer. The Node suite includes machine-dependent [timing checks](BENCHMARKS.md). The server command serves the repository locally so that `web/`, `bindings/wasm/` and `build/wasm/` share an origin.
 
-For a second device, use an HTTPS address it can reach, or serve a local copy on each device. A phone opening `localhost` connects to itself. To host only the app, preserve the relative paths to the [web assets](../web/), [ES module](../bindings/wasm/airgap.mjs) and both generated modules under `build/wasm/`. Update the `?v=` values in `web/index.html` together when replacing assets. The app passes its query string to the worker, JS dependencies and WASM binaries.
+For a second device, use an HTTPS address it can reach, or serve a local copy on each device. A phone opening `localhost` connects to itself. To host only the app, preserve the relative paths to the [web assets](../web/), [ES module](../bindings/wasm/airgap.mjs) and the generated modules under `build/wasm/`. Update the `?v=` values in `web/index.html` together when replacing assets. The app passes its query string to the worker, JS dependencies and WASM binaries.
 
 The [page policy](../web/index.html) allows same-origin scripts, workers and fetches and enables `'wasm-unsafe-eval'`. The app loads the modules and sample from the server. File selection, rendering, decoding and download happen locally.
 
@@ -401,7 +408,9 @@ The [TypeScript declarations](../bindings/wasm/airgap.d.ts) describe the options
 
 The JavaScript sender defaults to at least 1 MiB of transfer capacity and expands to fit the input up to 32 MiB. The JavaScript receiver defaults to **32 MiB**. Lower `maxTransferBytes` when the upper bound is known.
 
-Use `purrfec_airgap_scalar.wasm` on a runtime without SIMD128. The browser app [selects a module and starts a worker](../simd_details.md) for you.
+The JavaScript receiver takes a discontinuity flag as the last argument of `pushFrame`. In Python, pass `discontinuity=True` to `Receiver.push`. The C function `airgap_receiver_push_frame` takes an optional metadata pointer directly.
+
+For automatic selection, call `loadAirgapWasmAuto(readBytes)`. The callback returns bytes for a requested filename or `null` for a missing file. Selection tries `relaxed_simd128`, `simd128` and `scalar` in that order. The browser app [selects a module and starts a worker](../simd_details.md) for you.
 
 ## Why isn't the block count moving?
 

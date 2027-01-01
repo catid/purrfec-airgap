@@ -69,7 +69,7 @@ A **parity class** specifies whether each center reflection, horizontal or verti
 | 03 | `quadratic_gamma_zero_crosstalk_oe_eo` | Products combine classes by XOR. For the two specified inputs, constant and quadratic terms vanish from their two projections after a symmetric linear blur. |
 | 04 | `three_phase_cyclic_exposure_ghost_separation` | Three consecutive signals in distinct cyclic classes separate after symmetric linear blur and the addition of reflection-even glare. Each retains its weight. |
 | 05 | `even_envelope_v00_klein_parity_closure` | A bounded even envelope preserves range and common parity. The scaled update preserves block means for zero-sum detail. Positive headroom preserves the split sign. |
-| 06 | `astra_concave_split_q12_bounds_and_variance` | The two children stay in [0, 4096], average to their parent and satisfy `m² + d² ≤ 4096m`. |
+| 06 | [Q12 split bounds and variance](AirgapBounds/ConcaveTube.lean#L15) | The two children stay in [0, 4096], average to their parent and satisfy `m² + d² ≤ 4096m`. |
 | 07 | `gamma_tube_minimum_fine_headroom_floor` | Any finite sequence of admissible splits stays within radius `γ` and leaves at least `4096 − γ` of linear headroom. |
 | 08 | `dpw_tree_4095_dof_completeness_and_row_ramp_orthogonality` | The six levels give 4095 orthogonal, nonzero, zero-mean modes. Opposite horizontal parities remain orthogonal under row weights. |
 | 09 | `klein_parity_header_pair_straddle_invariance` | The 80 × 64 model cell recovers both signs across either pair boundary for positive amplitude and two strictly positive weights. |
@@ -78,7 +78,7 @@ A **parity class** specifies whether each center reflection, horizontal or verti
 
 ## Where is the proof of each result?
 
-For 06, start at [`Challenge.stmt_06_astra_concave_split_q12_bounds_and_variance`](Challenge.lean#L178). Follow [`Solution.sol_06_astra_concave_split_q12_bounds_and_variance`](Solution.lean#L33) to [the theorem in `ConcaveTube`](AirgapBounds/ConcaveTube.lean#L15). The names follow the same pattern for all eleven entries.
+For 06, start at [the challenge statement](Challenge.lean#L178). Follow [the solution](Solution.lean#L33) to [the theorem in `ConcaveTube`](AirgapBounds/ConcaveTube.lean#L15). The names follow the same pattern for all eleven entries.
 
 | ID | Proof module | What to inspect |
 | --- | --- | --- |

@@ -68,7 +68,7 @@ The [CLI crop experiment](USAGE.md#can-i-recover-the-photo-from-a-crop) discards
 | 832 × 480 | 25% | 28 | 378 | 21 |
 | 624 × 384 | 15% | 15 | 176 | 44 |
 
-The native Scalar, AVX2, AVX-512BW and ARMv8.0-A NEON receivers and both WebAssembly modules agreed on every count shown and recovered identical bytes. Feeding PPM pixels directly to the decoder isolates the effect of cropping. A real camera also changes the focus, exposure and sampling grid.
+The native Scalar, AVX2, AVX-512BW and ARMv8.0-A NEON receivers and the scalar and SIMD128 WebAssembly modules agreed on every count shown and recovered identical bytes. Feeding PPM pixels directly to the decoder isolates the effect of cropping. A real camera also changes the focus, exposure and sampling grid.
 
 Shape matters even at the same scale. A 1,664 × 144 strip also covers 15% of the display. At `y = 376…519` it contains only a single row of bullseyes. Neither profile locked on that strip in 52 unscaled captures (frames 4 through 55).
 
@@ -378,7 +378,7 @@ All three freestanding modules have **zero imports**. Each exports 25 functions 
 | `purrfec_airgap_scalar.wasm` | 658,735 B (643.3 KiB) | 182,558 B (178.3 KiB) |
 | `purrfec_airgap_relaxed_simd128.wasm` | 773,438 B (755.3 KiB) | 209,881 B (205.0 KiB) |
 
-These are direct WASI SDK 25 / Clang 19.1.5 builds with Bobcat commit `d2327a9`. The compiler, optional `WASM_OPT` step and compressor can change the exact sizes. Download size says little about how much memory a running receiver needs.
+These are direct WASI SDK 25 / Clang 19.1.5 builds with the [pinned Bobcat dependency](../CMakeLists.txt). The compiler, optional `WASM_OPT` step and compressor can change the exact sizes. Download size says little about how much memory a running receiver needs.
 
 ## 7. How can I check my build?
 
@@ -408,12 +408,12 @@ ctest --test-dir build-static --output-on-failure -R '^airgap_tests'
 These counts describe the tested inputs. See the [mathematical model](../math.md) for the assumptions behind a 40-bit tag and the effect of testing several candidates.
 
 <details>
-<summary>Build and audit both WebAssembly modules</summary>
+<summary>Build all three WebAssembly variants and audit the two standard modules</summary>
 
 Set up the [WASI toolchain, Bobcat 1.0 and Wirehair checkouts](USAGE.md#build-the-browser-app). The binary checks need LLVM tools capable of disassembling WebAssembly. The last two commands use Node.js and the TypeScript compiler.
 
 ```bash
-bash scripts/build_wasm.sh build/wasm
+WASM_RELAXED_SIMD=ON bash scripts/build_wasm.sh build/wasm
 python3 -B tests/audit_airgap.py \
   --wasm-module build/wasm/purrfec_airgap_simd128.wasm \
   --wasm-obj-dir build/wasm/_obj_simd128 --expect-simd128
@@ -438,19 +438,19 @@ All 10 configurations recovered the [same photo](../web/secret-photo.jpg) straig
 
 Browser support describes what you can run on a phone without installing an app. We timed the AirGap browser module in Node.js/V8 and the omd Python receiver on the same Zen 5 core as the native C++ receivers.
 
-| Project and source commit | Code license | Maximum payload | Zero-install browser receiver |
+| Project | Code license | Maximum payload | Zero-install browser receiver |
 | --- | --- | --- | --- |
 | [AirGap 1.0](https://github.com/catid/purrfec-airgap) | BSD-3-Clause | 32 MiB (33,554,432 B) | Yes, [WASM SIMD128](../bindings/wasm/airgap.mjs) with zero imports |
-| [sz3/libcimbar](https://github.com/sz3/libcimbar/tree/0eee8920) `0eee8920` | MPL-2.0 | 33 MB after zstd compression | No. The web app only encodes. Use Android [cfc](https://github.com/sz3/cfc) or the desktop CLI to receive |
-| [Muggy86/omd](https://github.com/Muggy86/omd/tree/d9029cd3) `d9029cd3` | Apache-2.0 | 1 MiB stream (1,048,576 B) | Yes. The project reports ~2 KB/s in standalone TypeScript. Another mode sends frames to a PC over WebSocket |
-| [divan/txqr](https://github.com/divan/txqr/tree/d92929c2) `d92929c2` | MIT | Memory-bound, typically under 1 MB in practice | No. The [reference reader](https://github.com/divan/txqr-reader) is a native iOS app |
+| [sz3/libcimbar](https://github.com/sz3/libcimbar) | MPL-2.0 | 33 MB after zstd compression | No. The web app only encodes. Use Android [cfc](https://github.com/sz3/cfc) or the desktop CLI to receive |
+| [Muggy86/omd](https://github.com/Muggy86/omd) | Apache-2.0 | 1 MiB stream (1,048,576 B) | Yes. The project reports ~2 KB/s in standalone TypeScript. Another mode sends frames to a PC over WebSocket |
+| [divan/txqr](https://github.com/divan/txqr) | MIT | Memory-bound, typically under 1 MB in practice | No. The [reference reader](https://github.com/divan/txqr-reader) is a native iOS app |
 | Animated QR Fountain | BSD-3-Clause (`qrcode`), Apache-2.0 (`zxing-cpp` and OpenCV) | ~16 MiB with 256 B blocks and Wirehair's 64,000-block limit | Possible with a JS/WASM QR reader. The tests used desktop readers |
 
 | Design | Pattern on the screen | Landmarks needed | Error correction and recovery |
 | --- | --- | --- | --- |
 | AirGap 1.0 | 1664×960 canvas with 64×64 Haar tiles | Local matches among 91 interior bullseyes with H8 timing collars. No outer corners needed | Two-stage soft-decision [Bobcat 1.0](https://github.com/catid/bobcat) tail-biting trellis (`B8`/`Boot142`/`H16`, `32 KiB` L1), 40-bit `SipHash-2-4` checks, two-exposure Turbo-SIC and [Wirehair](https://github.com/catid/wirehair) |
 | libcimbar | 1024×1024 matrix of 8×8 icons, 4 bits per icon and 2 per color | 3+1 outer corner anchors | Reed–Solomon `RS(155, 125)` leaves 7,500 B/frame. Wirehair and zstd recover the file |
-| omd | 2D-OFDM with a 256×256 FFT per tile, QPSK/BPSK and 3×3 pilot color equalization | Top ID strip and outer ArUco markers. The layout has 4 markers for a single tile or 6 for the wide pair. A subset can suffice for [alignment](https://github.com/Muggy86/omd/blob/d9029cd3/sounding/tile_common.py) | Reed–Solomon with 48 parity bytes per block and a Soliton LT fountain. The 1880×994 wide format carries 1,400–1,634 B/frame |
+| omd | 2D-OFDM with a 256×256 FFT per tile, QPSK/BPSK and 3×3 pilot color equalization | Top ID strip and outer ArUco markers. The layout has 4 markers for a single tile or 6 for the wide pair. A subset can suffice for alignment | Reed–Solomon with 48 parity bytes per block and a Soliton LT fountain. The 1880×994 wide format carries 1,400–1,634 B/frame |
 | txqr | Animated Level M QR with a `block/chunkLen/total` header and Base64 data | All 3 QR finder patterns | QR error correction and a Soliton LT fountain via `gofountain` |
 | Animated QR Fountain | `QR-v20-M` with 640 B of binary data or `QR-v14-M` with 256 B encoded as Base64 | All 3 QR finder patterns | QR error correction and a C++ Wirehair fountain |
 

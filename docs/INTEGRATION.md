@@ -12,6 +12,12 @@ Configure your CMake consumer with `-DCMAKE_PREFIX_PATH=/tmp/airgap` and use
 `find_package(airgap CONFIG REQUIRED)` followed by `target_link_libraries(app PRIVATE airgap::airgap)`.
 Alternatively, point `PKG_CONFIG_PATH` at the installed `pkgconfig` directory and query `pkg-config --cflags --libs airgap`.
 
+## Pass camera frames to the receiver
+
+Initialize an [`airgap_image_t`](../include/airgap/airgap.h) with zeroed reserved fields and byte strides. Use one plane for `GRAY8`, `RGB24`, `BGR24`, `RGBA32` or `BGRA32`, two for `NV12` or `NV21`, and three for `I420`.
+
+Call `airgap_receiver_push_frame(receiver, &image, meta, &stats)` while the planes are readable. Use `NULL` for continuous capture or pass a pointer to [frame metadata](USAGE.md#what-lives-in-each-buffer). A discontinuity clears optical evidence and lock while preserving verified fountain progress.
+
 ## OpenCV and ROS 2
 
 Put `bindings/python` on `PYTHONPATH` and set `AIRGAP_LIBRARY` to the installed shared library.
@@ -64,12 +70,19 @@ unit pixel stride. Expand limited-range input if needed.
 
 ```cpp
 #include <airgap/airgap.h>
-// y, u, v and uv point to the start of the cropped planes.
-// All pitch variables are byte counts of type size_t.
-airgap_image_t planar{AIRGAP_PIXFMT_I420, w, h, 0, y, yPitch,
-                      u, uPitch, v, vPitch};
-airgap_image_t paired{vu ? AIRGAP_PIXFMT_NV21 : AIRGAP_PIXFMT_NV12,
-                      w, h, 0, y, yPitch, uv, uvPitch, nullptr, 0};
+
+// Plane pointers include the crop offset. All strides are in bytes.
+airgap_image_t planar(int32_t w, int32_t h, const uint8_t *y, size_t yPitch,
+                      const uint8_t *u, size_t uPitch,
+                      const uint8_t *v, size_t vPitch) {
+    return {AIRGAP_PIXFMT_I420, w, h, 0, y, yPitch, u, uPitch, v, vPitch};
+}
+
+airgap_image_t paired(int32_t w, int32_t h, const uint8_t *y, size_t yPitch,
+                      const uint8_t *uv, size_t uvPitch, bool vu) {
+    return {vu ? AIRGAP_PIXFMT_NV21 : AIRGAP_PIXFMT_NV12,
+            w, h, 0, y, yPitch, uv, uvPitch, nullptr, 0};
+}
 ```
 
 Use `planar` for U and V with pixel stride one. Use `paired` only when a single
