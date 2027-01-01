@@ -24,6 +24,11 @@ static void dpw_reduce_scalar(
   int16_t *out_a1 = dst_modes + sq;
   int16_t *out_b  = dst_modes + 2u * sq;
 
+#if defined(__aarch64__) && defined(__GNUC__) && !defined(__clang__)
+  // Keep vectorization across columns without spilling Q registers when
+  // GCC expands several rows of the smaller reductions together.
+#pragma GCC unroll 1
+#endif
   for (size_t my = 0u; my < M; ++my) {
     const int16_t *r0 = src + (2u * my) * N;
     const int16_t *r1 = src + (2u * my + 1u) * N;

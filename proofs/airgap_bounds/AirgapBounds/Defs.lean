@@ -409,7 +409,7 @@ def demodHeaderOdd (f : HeaderCell) : Int :=
 
 
 /-- Slow-LCD pair-exposure observation `cA * aCurr + cB * bCurr + cP * bPrev + gDc` on `Cell64`,
-    modeling persistence `cP` of prior Odd refresh `bPrev in V_{0,1}` across `A_t -> B_t`. -/
+    modeling persistence `cP` of previous Odd refresh `bPrev in V_{0,1}` across `A_t -> B_t`. -/
 def lcdGhostPairObs64 (cA : Int) (aCurr : Cell64) (cB : Int) (bCurr : Cell64)
     (cP : Int) (bPrev : Cell64) (gDc : Cell64) : Cell64 :=
   fun x y => cA * aCurr x y + cB * bCurr x y + cP * bPrev x y + gDc x y

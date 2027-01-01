@@ -29,7 +29,7 @@ struct SenderArenaLayout {
 };
 
 static bool compute_sender_layout(
-    const airgap_config_t *cfg,
+    const airgap_sender_config_t *cfg,
     size_t payload_bytes,
     SenderArenaLayout *L) noexcept {
   std::memset(L, 0, sizeof(*L));
@@ -94,9 +94,10 @@ static bool compute_sender_layout(
 extern "C" {
 
 airgap_status_t airgap_sender_workspace_size(
-    const airgap_config_t *cfg, size_t payload_bytes, size_t *out_bytes) {
-  if (cfg == nullptr || out_bytes == nullptr) return AIRGAP_ERR_INVALID_ARG;
-  if (cfg->abi_version != AIRGAP_ABI_VERSION || cfg->struct_size != sizeof(airgap_config_t)) {
+    const airgap_sender_config_t *cfg, size_t payload_bytes, size_t *out_bytes) {
+  if (cfg == nullptr || out_bytes == nullptr ||
+      airgap::internal::spans_overlap(cfg, sizeof(*cfg), out_bytes, sizeof(*out_bytes))) return AIRGAP_ERR_INVALID_ARG;
+  if (cfg->abi_version != AIRGAP_ABI_VERSION || cfg->struct_size != sizeof(airgap_sender_config_t)) {
     return AIRGAP_ERR_ABI_MISMATCH;
   }
   if (!airgap::internal::validate_config(cfg)) return AIRGAP_ERR_INVALID_ARG;
@@ -112,7 +113,7 @@ airgap_status_t airgap_sender_workspace_size(
 }
 
 airgap_status_t airgap_sender_init(
-    const airgap_config_t *cfg,
+    const airgap_sender_config_t *cfg,
     const void *payload,
     size_t payload_bytes,
     const char *filename,
@@ -120,12 +121,13 @@ airgap_status_t airgap_sender_init(
     size_t workspace_bytes,
     airgap_sender_t **out_sender) {
   if (cfg == nullptr || workspace == nullptr || out_sender == nullptr ||
+      airgap::internal::spans_overlap(cfg, sizeof(*cfg), out_sender, sizeof(*out_sender)) ||
+      airgap::internal::spans_overlap(payload, payload_bytes, out_sender, sizeof(*out_sender)) ||
       (payload_bytes > 0u && payload == nullptr) ||
       airgap::internal::spans_overlap(workspace, workspace_bytes, out_sender, sizeof(*out_sender))) {
     return AIRGAP_ERR_INVALID_ARG;
   }
-  *out_sender = nullptr;
-  if (cfg->abi_version != AIRGAP_ABI_VERSION || cfg->struct_size != sizeof(airgap_config_t)) {
+  if (cfg->abi_version != AIRGAP_ABI_VERSION || cfg->struct_size != sizeof(airgap_sender_config_t)) {
     return AIRGAP_ERR_ABI_MISMATCH;
   }
   if (!airgap::internal::validate_config(cfg)) return AIRGAP_ERR_INVALID_ARG;
@@ -152,7 +154,8 @@ airgap_status_t airgap_sender_init(
     const uintptr_t ws_hi = ws_lo + workspace_bytes;
     while (fn_scan_len < 4096u) {
       const uintptr_t fp = reinterpret_cast<uintptr_t>(filename + fn_scan_len);
-      if (fp >= ws_lo && fp < ws_hi) {
+      if ((fp >= ws_lo && fp < ws_hi) ||
+          airgap::internal::spans_overlap(filename + fn_scan_len, 1u, out_sender, sizeof(*out_sender))) {
         return AIRGAP_ERR_INVALID_ARG;
       }
       if (filename[fn_scan_len] == '\0') {
@@ -162,13 +165,14 @@ airgap_status_t airgap_sender_init(
     }
   }
 
+  *out_sender = nullptr;
   uint8_t payload_digest[32] = {};
   airgap::internal::sha256_compute(payload, payload_bytes, payload_digest);
   const uint32_t eff_seed = (cfg->session_seed != 0u)
       ? cfg->session_seed
       : (airgap::internal::read_le32(payload_digest) | 1u);
 
-  const airgap_config_t cfg_snap = *cfg;
+  const airgap_sender_config_t cfg_snap = *cfg;
   char fn_snap[AIRGAP_MAX_FILENAME_BYTES] = {};
   airgap::internal::sanitize_manifest_filename(filename, fn_scan_len, fn_snap);
 
@@ -251,53 +255,33 @@ airgap_status_t airgap_sender_manifest(
 
 airgap_status_t airgap_sender_render_frame(
     airgap_sender_t *sender,
-    uint32_t frame_seq,
-    uint32_t pixfmt,
-    void *pixels_out,
-    size_t stride_bytes,
-    size_t buffer_bytes) {
-  if (sender == nullptr || pixels_out == nullptr ||
-      sender->magic != airgap::internal::kSenderMagic) {
+    uint32_t frame_seq, const airgap_target_t *v) {
+  if (!sender || sender->magic != airgap::internal::kSenderMagic || !v ||
+      v->width != AIRGAP_DEFAULT_WIDTH || v->height != AIRGAP_DEFAULT_HEIGHT)
     return AIRGAP_ERR_INVALID_ARG;
-  }
-  size_t req_buf = 0u;
-  if (!airgap::internal::validate_image_extent(
-          pixfmt, AIRGAP_DEFAULT_WIDTH, AIRGAP_DEFAULT_HEIGHT, stride_bytes, &req_buf)) {
-    return AIRGAP_ERR_INVALID_ARG;
-  }
-  if (buffer_bytes < req_buf) return AIRGAP_ERR_BUFFER_TOO_SMALL;
-  if (airgap::internal::spans_overlap(sender, sender->ws_bytes, pixels_out, req_buf)) {
-    return AIRGAP_ERR_INVALID_ARG;
-  }
-  return airgap::internal::render_continuous_frame(sender, frame_seq, pixfmt, pixels_out, stride_bytes);
+  const auto status = airgap::internal::validate_view(v, {sender,sender->ws_bytes});
+  if (status != AIRGAP_OK) return status;
+  airgap::internal::neutral_chroma(*v);
+  return airgap::internal::render_continuous_frame(sender, frame_seq, v->format, v->data, v->stride_bytes);
 }
 
-airgap_status_t airgap_sender_ingest_beacon(
+airgap_status_t airgap_sender_push_beacon(
     airgap_sender_t *sender,
-    uint32_t pixfmt,
-    const void *pixels,
-    uint32_t width,
-    uint32_t height,
-    size_t stride_bytes,
+    const airgap_image_t *v,
     airgap_sender_feedback_result_t *out_result) {
-  if (sender == nullptr || pixels == nullptr ||
+  if (sender == nullptr || v == nullptr ||
       sender->magic != airgap::internal::kSenderMagic ||
       !sender->beacon_rx_enabled) {
     return AIRGAP_ERR_INVALID_ARG;
   }
-  size_t px_span = 0u;
-  if (width < 160u || height < 96u ||
-      width > sender->cfg.max_camera_width ||
-      height > sender->cfg.max_camera_height ||
-      !airgap::internal::validate_image_extent(pixfmt, width, height, stride_bytes, &px_span)) {
-    return AIRGAP_ERR_INVALID_ARG;
-  }
-  if (airgap::internal::spans_overlap(sender, sender->ws_bytes, pixels, px_span) ||
-      (out_result != nullptr &&
-       airgap::internal::spans_overlap(sender, sender->ws_bytes, out_result, sizeof(*out_result)))) {
-    return AIRGAP_ERR_INVALID_ARG;
-  }
-
+  const auto status = airgap::internal::validate_view(v, {sender,sender->ws_bytes},
+      {out_result,sizeof(*out_result)});
+  if (status != AIRGAP_OK) return status;
+  const uint32_t width=v->width, height=v->height, pixfmt=v->format;
+  const auto *pixels=v->data;
+  const auto stride_bytes=v->stride_bytes;
+  if (width < 160u || height < 96u || width > sender->cfg.max_camera_width ||
+      height > sender->cfg.max_camera_height) return AIRGAP_ERR_INVALID_ARG;
   airgap_sender_feedback_result_t res{};
   res.transfer_complete = sender->transfer_complete ? 1u : 0u;
   if (sender->transfer_complete) {

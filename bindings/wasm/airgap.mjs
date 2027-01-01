@@ -45,10 +45,7 @@ export const AirgapBackend = Object.freeze({
 });
 
 export const AirgapPixelFormat = Object.freeze({
-  RGBA8: 0,
-  RGB8: 1,
-  BGRA8: 2,
-  GRAY8: 3,
+  GRAY8: 0, RGB24: 1, BGR24: 2, RGBA32: 3, BGRA32: 4, NV12: 5, NV21: 6, I420: 7,
 });
 
 export const AirgapLockMode = Object.freeze({
@@ -70,16 +67,17 @@ const REQUIRED_EXPORTS = [
   "airgap_active_backend",
   "airgap_backend_name",
   "airgap_backend_available",
-  "airgap_config_init",
+  "airgap_receiver_config_init",
+  "airgap_sender_config_init",
   "airgap_sender_workspace_size",
   "airgap_sender_init",
   "airgap_sender_manifest",
   "airgap_sender_render_frame",
-  "airgap_sender_ingest_beacon",
+  "airgap_sender_push_beacon",
   "airgap_receiver_workspace_size",
   "airgap_receiver_init",
   "airgap_receiver_reset",
-  "airgap_receiver_ingest_frame",
+  "airgap_receiver_push_frame",
   "airgap_receiver_manifest",
   "airgap_receiver_copy_payload",
   "airgap_receiver_feedback",
@@ -209,10 +207,30 @@ function toHex(u8) {
   return s;
 }
 
+// Packed buffers omit final row padding. For YUV, Y and chroma planes
+// are consecutive with a common pitch (half pitch for planar chroma).
+function frameBytes(format, w, h, stride) {
+  if (format < 5) return stride * (h - 1) + w * bytesPerPixel(format);
+  if (((w | h) & 1) || (format === 7 && (stride & 1))) throw new RangeError("Invalid 4:2:0 layout");
+  return stride * h * 1.5;
+}
+
+function descriptor(ex, ptr, bytes, fmt, w, h, stride) {
+  const view = Math.ceil((ptr + bytes) / 8) * 8;
+  const y = fmt >= 5 ? stride * h : bytes;
+  const u = fmt === 7 ? y / 4 : bytes - y;
+  const v = bytes - y - u;
+  new Uint32Array(ex.memory.buffer, view, 13).set([
+    fmt, w, h, 0, ptr, stride, u ? ptr + y : 0, u ? (v ? stride / 2 : stride) : 0,
+    v ? ptr + y + u : 0, v ? stride / 2 : 0, y, u, v,
+  ]);
+  return view;
+}
+
 function bytesPerPixel(pixfmt) {
-  if (pixfmt === AirgapPixelFormat.RGBA8 || pixfmt === AirgapPixelFormat.BGRA8) return 4;
-  if (pixfmt === AirgapPixelFormat.RGB8) return 3;
-  if (pixfmt === AirgapPixelFormat.GRAY8) return 1;
+  if (pixfmt === AirgapPixelFormat.RGBA32 || pixfmt === AirgapPixelFormat.BGRA32) return 4;
+  if (pixfmt === AirgapPixelFormat.RGB24 || pixfmt === AirgapPixelFormat.BGR24) return 3;
+  if (pixfmt === AirgapPixelFormat.GRAY8 || [5,6,7].includes(pixfmt)) return 1;
   throw new RangeError(`Unsupported pixel format: ${pixfmt}`);
 }
 
@@ -297,12 +315,12 @@ export class AirgapSender {
     }
   }
 
-  renderFrame(frameSeq, outBuffer = null, pixfmt = AirgapPixelFormat.RGBA8) {
+  renderFrame(frameSeq, outBuffer = null, pixfmt = AirgapPixelFormat.RGBA32) {
     this.#ensureLive();
     const seq32 = checkUint32Opt(frameSeq, "frameSeq");
     const bpp = bytesPerPixel(pixfmt);
     const stride = AIRGAP_DEFAULT_WIDTH * bpp;
-    const needed = stride * AIRGAP_DEFAULT_HEIGHT;
+    const needed = frameBytes(pixfmt, AIRGAP_DEFAULT_WIDTH, AIRGAP_DEFAULT_HEIGHT, stride);
     if (outBuffer !== null && !(outBuffer instanceof Uint8Array)) {
       throw new TypeError("outBuffer must be a Uint8Array or null");
     }
@@ -321,17 +339,17 @@ export class AirgapSender {
     }
 
     if (this.#fbCap < needed) {
-      const nextPtr = wasmAlloc(this.#ex, needed);
+      const nextPtr = wasmAlloc(this.#ex, needed + 64);
       if (this.#fbPtr !== 0) this.#ex.free(this.#fbPtr);
       this.#fbPtr = nextPtr;
       this.#fbCap = needed;
     }
-    if (outWasWasm && rangesOverlap(outByteOffset, needed, this.#fbPtr, this.#fbCap)) {
+    if (outWasWasm && rangesOverlap(outByteOffset, needed, this.#fbPtr, this.#fbCap + 64)) {
       throw new RangeError("outBuffer overlaps AirgapSender framebuffer scratch");
     }
 
     const st = this.#ex.airgap_sender_render_frame(
-      this.#handlePtr, seq32, pixfmt >>> 0, this.#fbPtr, stride, needed
+      this.#handlePtr, seq32, descriptor(this.#ex, this.#fbPtr, needed, pixfmt, AIRGAP_DEFAULT_WIDTH, AIRGAP_DEFAULT_HEIGHT, stride)
     );
     if (st !== AirgapStatus.OK) {
       throw new Error(`airgap_sender_render_frame failed: ${readCString(this.#ex, this.#ex.airgap_status_string(st))}`);
@@ -340,7 +358,7 @@ export class AirgapSender {
     return writeOutBufferSafe(this.#ex, src, outBuffer, outWasWasm, outByteOffset, outByteLength, needed);
   }
 
-  ingestBeacon(pixels, width, height, pixfmt = AirgapPixelFormat.RGBA8, strideBytes = 0) {
+  pushBeacon(pixels, width, height, pixfmt = AirgapPixelFormat.RGBA32, strideBytes = 0) {
     this.#ensureLive();
     if (!(pixels instanceof Uint8Array)) {
       throw new TypeError("pixels must be a Uint8Array");
@@ -356,7 +374,7 @@ export class AirgapSender {
     if (!Number.isSafeInteger(stride) || stride < minStride || stride > MAX_WASM_ALLOC) {
       throw new RangeError(`Invalid strideBytes: ${stride} < ${minStride}`);
     }
-    const needed = stride * (height - 1) + minStride;
+    const needed = frameBytes(pixfmt, width, height, stride);
     if (pixels.byteLength < needed || needed > MAX_WASM_ALLOC) {
       throw new RangeError(`Beacon pixel buffer too small: ${pixels.byteLength} < ${needed}`);
     }
@@ -364,7 +382,7 @@ export class AirgapSender {
     const safePixels = snapshotU8IfWasmBacked(this.#ex, pixels, needed);
 
     if (this.#camCap < needed) {
-      const nextPtr = wasmAlloc(this.#ex, needed);
+      const nextPtr = wasmAlloc(this.#ex, needed + 64);
       if (this.#camPtr !== 0) this.#ex.free(this.#camPtr);
       this.#camPtr = nextPtr;
       this.#camCap = needed;
@@ -374,11 +392,11 @@ export class AirgapSender {
     try {
       resPtr = wasmAlloc(this.#ex, 24);
       new Uint8Array(this.#ex.memory.buffer, this.#camPtr, needed).set(safePixels);
-      const st = this.#ex.airgap_sender_ingest_beacon(
-        this.#handlePtr, pixfmt >>> 0, this.#camPtr, width >>> 0, height >>> 0, stride >>> 0, resPtr
+      const st = this.#ex.airgap_sender_push_beacon(
+        this.#handlePtr, descriptor(this.#ex, this.#camPtr, needed, pixfmt, width, height, stride), resPtr
       );
       if (st < 0) {
-        throw new Error(`airgap_sender_ingest_beacon failed: ${readCString(this.#ex, this.#ex.airgap_status_string(st))}`);
+        throw new Error(`airgap_sender_push_beacon failed: ${readCString(this.#ex, this.#ex.airgap_status_string(st))}`);
       }
       const dv = new DataView(this.#ex.memory.buffer, resPtr, 24);
       return {
@@ -455,7 +473,7 @@ export class AirgapReceiver {
     }
   }
 
-  ingestFrame(pixels, width, height, pixfmt = AirgapPixelFormat.RGBA8, strideBytes = 0) {
+  pushFrame(pixels, width, height, pixfmt = AirgapPixelFormat.RGBA32, strideBytes = 0, discontinuity = false) {
     this.#ensureLive();
     if (!(pixels instanceof Uint8Array)) {
       throw new TypeError("pixels must be a Uint8Array");
@@ -471,7 +489,7 @@ export class AirgapReceiver {
     if (!Number.isSafeInteger(stride) || stride < minStride || stride > MAX_WASM_ALLOC) {
       throw new RangeError(`Invalid strideBytes: ${stride} < ${minStride}`);
     }
-    const needed = stride * (height - 1) + minStride;
+    const needed = frameBytes(pixfmt, width, height, stride);
     if (pixels.byteLength < needed || needed > MAX_WASM_ALLOC) {
       throw new RangeError(`Pixel buffer too small: ${pixels.byteLength} < ${needed}`);
     }
@@ -479,23 +497,24 @@ export class AirgapReceiver {
     const safePixels = snapshotU8IfWasmBacked(this.#ex, pixels, needed);
 
     if (this.#frameCap < needed) {
-      const nextPtr = wasmAlloc(this.#ex, needed);
+      const nextPtr = wasmAlloc(this.#ex, needed + 64);
       if (this.#framePtr !== 0) this.#ex.free(this.#framePtr);
       this.#framePtr = nextPtr;
       this.#frameCap = needed;
     }
 
     new Uint8Array(this.#ex.memory.buffer, this.#framePtr, needed).set(safePixels);
-    const st = this.#ex.airgap_receiver_ingest_frame(
-      this.#handlePtr, pixfmt >>> 0, this.#framePtr, width >>> 0, height >>> 0, stride >>> 0, this.#statsPtr
-    );
+    const view = descriptor(this.#ex, this.#framePtr, needed, pixfmt, width, height, stride);
+    const meta = view + 40;
+    new Uint32Array(this.#ex.memory.buffer, meta, 4).set([0, 0, discontinuity ? 1 : 0, 0]);
+    const st = this.#ex.airgap_receiver_push_frame(this.#handlePtr, view, meta, this.#statsPtr);
     if (st < 0) {
-      const error = new Error(`airgap_receiver_ingest_frame failed: ${readCString(this.#ex, this.#ex.airgap_status_string(st))}`);
+      const error = new Error(`airgap_receiver_push_frame failed: ${readCString(this.#ex, this.#ex.airgap_status_string(st))}`);
       error.status = st;
       throw error;
     }
 
-    const dv = new DataView(this.#ex.memory.buffer, this.#statsPtr, 136);
+    const dv = new DataView(this.#ex.memory.buffer, this.#statsPtr, 144);
     const cornersXY = new Float64Array(8);
     for (let i = 0; i < 8; i++) {
       cornersXY[i] = dv.getFloat64(72 + i * 8, true);
@@ -517,6 +536,8 @@ export class AirgapReceiver {
       meanPilotSnrDb: dv.getFloat64(56, true),
       measuredPxPerTile: dv.getFloat64(64, true),
       cornersXY,
+      manifestReady: !!dv.getUint32(136, true),
+      guidanceFlags: dv.getUint32(140, true),
     };
   }
 
@@ -696,17 +717,17 @@ export class AirgapModule {
     return this.exports.airgap_backend_available(checkUint32Opt(backend, "backend")) !== 0;
   }
 
-  renderBeacon(beacon, width = 640, height = 320, outBuffer = null, pixfmt = AirgapPixelFormat.RGBA8) {
+  renderBeacon(beacon, width = 640, height = 320, outBuffer = null, pixfmt = AirgapPixelFormat.RGBA32) {
     if (!beacon || typeof beacon !== "object") {
       throw new TypeError("beacon must be an object");
     }
     if (!Number.isSafeInteger(width) || !Number.isSafeInteger(height) ||
-        width < 180 || height < 96 || width > 16384 || height > 16384) {
+        width < 180 || height < 96 || width > 8192 || height > 8192) {
       throw new RangeError(`Invalid beacon dimensions: ${width}x${height}`);
     }
     const bpp = bytesPerPixel(pixfmt);
     const stride = width * bpp;
-    const needed = stride * height;
+    const needed = frameBytes(pixfmt, width, height, stride);
     checkAllocSize(needed);
     if (outBuffer !== null && !(outBuffer instanceof Uint8Array)) {
       throw new TypeError("outBuffer must be a Uint8Array or null");
@@ -735,7 +756,7 @@ export class AirgapModule {
     let fbPtr = 0;
     try {
       bPtr = wasmAlloc(this.exports, 32);
-      fbPtr = wasmAlloc(this.exports, needed);
+      fbPtr = wasmAlloc(this.exports, needed + 64);
       if (outWasWasm &&
           (rangesOverlap(outByteOffset, needed, bPtr, 32) ||
            rangesOverlap(outByteOffset, needed, fbPtr, needed))) {
@@ -750,7 +771,7 @@ export class AirgapModule {
       dv.setFloat64(24, Number(beacon.meanPilotSnrDb ?? 0), true);
 
       const st = this.exports.airgap_beacon_render(
-        bPtr, pixfmt >>> 0, width >>> 0, height >>> 0, fbPtr, stride >>> 0, needed >>> 0
+        bPtr, descriptor(this.exports, fbPtr, needed, pixfmt, width, height, stride)
       );
       if (st !== AirgapStatus.OK) {
         throw new Error(`airgap_beacon_render failed: ${readCString(this.exports, this.exports.airgap_status_string(st))}`);
@@ -786,7 +807,7 @@ export class AirgapModule {
       szPtr = wasmAlloc(this.exports, 8);
       outHndPtr = wasmAlloc(this.exports, 8);
 
-      this.exports.airgap_config_init(cfgPtr);
+      this.exports.airgap_sender_config_init(cfgPtr);
       const dv = new DataView(this.exports.memory.buffer, cfgPtr, 64);
       if (opts.displayProfile !== undefined) {
         const dp = checkUint32Opt(opts.displayProfile, "displayProfile");
@@ -794,21 +815,21 @@ export class AirgapModule {
         dv.setUint32(8, dp, true);
       }
       if (opts.backend !== undefined) dv.setUint32(12, checkUint32Opt(opts.backend, "backend"), true);
-      if (opts.maxCameraWidth !== undefined) dv.setUint32(24, checkUint32Opt(opts.maxCameraWidth, "maxCameraWidth"), true);
-      if (opts.maxCameraHeight !== undefined) dv.setUint32(28, checkUint32Opt(opts.maxCameraHeight, "maxCameraHeight"), true);
+      if (opts.maxCameraWidth !== undefined) dv.setUint32(16, checkUint32Opt(opts.maxCameraWidth, "maxCameraWidth"), true);
+      if (opts.maxCameraHeight !== undefined) dv.setUint32(20, checkUint32Opt(opts.maxCameraHeight, "maxCameraHeight"), true);
       const maxXfer = opts.maxTransferBytes !== undefined
         ? opts.maxTransferBytes
         : Math.min(AIRGAP_MAX_TRANSFER_BYTES, Math.max(1048576, safePayload.byteLength));
       checkAllocSize(maxXfer);
-      dv.setUint32(32, maxXfer >>> 0, true);
-      dv.setUint32(36, Math.floor(maxXfer / 4294967296) >>> 0, true);
-      if (opts.sessionSeed !== undefined) dv.setUint32(40, checkUint32Opt(opts.sessionSeed, "sessionSeed"), true);
-      if (opts.sessionEpoch !== undefined) dv.setUint32(44, checkUint32Opt(opts.sessionEpoch, "sessionEpoch"), true);
-      if (opts.flags !== undefined) dv.setUint32(48, checkUint32Opt(opts.flags, "flags"), true);
+      dv.setUint32(24, maxXfer >>> 0, true);
+      dv.setUint32(28, Math.floor(maxXfer / 4294967296) >>> 0, true);
+      if (opts.sessionSeed !== undefined) dv.setUint32(32, checkUint32Opt(opts.sessionSeed, "sessionSeed"), true);
+      if (opts.sessionEpoch !== undefined) dv.setUint32(36, checkUint32Opt(opts.sessionEpoch, "sessionEpoch"), true);
+      if (opts.flags !== undefined) dv.setUint32(40, checkUint32Opt(opts.flags, "flags"), true);
       if (opts.modulationDepth !== undefined) {
         const md = Number(opts.modulationDepth);
         if (!Number.isFinite(md)) throw new RangeError(`Invalid modulationDepth: ${opts.modulationDepth}`);
-        dv.setFloat64(56, md, true);
+        dv.setFloat64(48, md, true);
       }
 
       let st = this.exports.airgap_sender_workspace_size(cfgPtr, safePayload.byteLength >>> 0, szPtr);
@@ -867,19 +888,19 @@ export class AirgapModule {
       szPtr = wasmAlloc(this.exports, 8);
       outHndPtr = wasmAlloc(this.exports, 8);
 
-      this.exports.airgap_config_init(cfgPtr);
+      this.exports.airgap_receiver_config_init(cfgPtr);
       const dv = new DataView(this.exports.memory.buffer, cfgPtr, 64);
       if (opts.backend !== undefined) dv.setUint32(12, checkUint32Opt(opts.backend, "backend"), true);
-      if (opts.maxCameraWidth !== undefined) dv.setUint32(24, checkUint32Opt(opts.maxCameraWidth, "maxCameraWidth"), true);
-      if (opts.maxCameraHeight !== undefined) dv.setUint32(28, checkUint32Opt(opts.maxCameraHeight, "maxCameraHeight"), true);
+      if (opts.maxCameraWidth !== undefined) dv.setUint32(16, checkUint32Opt(opts.maxCameraWidth, "maxCameraWidth"), true);
+      if (opts.maxCameraHeight !== undefined) dv.setUint32(20, checkUint32Opt(opts.maxCameraHeight, "maxCameraHeight"), true);
       const maxXfer = opts.maxTransferBytes !== undefined
         ? opts.maxTransferBytes
         : AIRGAP_MAX_TRANSFER_BYTES;
       checkAllocSize(maxXfer);
-      dv.setUint32(32, maxXfer >>> 0, true);
-      dv.setUint32(36, Math.floor(maxXfer / 4294967296) >>> 0, true);
-      if (opts.sessionSeed !== undefined) dv.setUint32(40, checkUint32Opt(opts.sessionSeed, "sessionSeed"), true);
-      if (opts.flags !== undefined) dv.setUint32(48, checkUint32Opt(opts.flags, "flags"), true);
+      dv.setUint32(24, maxXfer >>> 0, true);
+      dv.setUint32(28, Math.floor(maxXfer / 4294967296) >>> 0, true);
+      if (opts.sessionSeed !== undefined) dv.setUint32(32, checkUint32Opt(opts.sessionSeed, "sessionSeed"), true);
+      if (opts.sessionEpoch !== undefined) dv.setUint32(8, checkUint32Opt(opts.sessionEpoch, "sessionEpoch"), true);
 
       let st = this.exports.airgap_receiver_workspace_size(cfgPtr, szPtr);
       if (st !== AirgapStatus.OK) {
@@ -888,7 +909,7 @@ export class AirgapModule {
       const wsBytes = new DataView(this.exports.memory.buffer, szPtr, 4).getUint32(0, true);
       const ws = wasmAllocAligned64(this.exports, wsBytes);
       wsRawPtr = ws.rawPtr;
-      statsPtr = wasmAlloc(this.exports, 136);
+      statsPtr = wasmAlloc(this.exports, 144);
 
       st = this.exports.airgap_receiver_init(cfgPtr, ws.alignedPtr, wsBytes >>> 0, outHndPtr);
       if (st !== AirgapStatus.OK) {
@@ -930,4 +951,15 @@ export async function loadAirgapWasm(source) {
 
   const { instance } = await WebAssembly.instantiate(bytes, {});
   return new AirgapModule(instance);
+}
+
+/** readBytes(filename) returns a BufferSource, or null if the variant is absent. */
+export async function loadAirgapWasmAuto(readBytes) {
+  for (const tier of ["relaxed_simd128", "simd128", "scalar"]) {
+    const bytes = await readBytes("purrfec_airgap_" + tier + ".wasm");
+    if (bytes != null && WebAssembly.validate(bytes)) {
+      return { tier, codec: await loadAirgapWasm(bytes) };
+    }
+  }
+  throw new WebAssembly.CompileError("No compatible Airgap module");
 }

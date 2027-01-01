@@ -24,53 +24,67 @@ struct Result {
 };
 
 [[nodiscard]] inline Result<size_t> sender_workspace_bytes(
-    const airgap_config_t &cfg, size_t payload_bytes) noexcept {
+    const airgap_sender_config_t &cfg, size_t payload_bytes) noexcept {
   size_t bytes = 0u;
   const airgap_status_t st = airgap_sender_workspace_size(&cfg, payload_bytes, &bytes);
   return {st, bytes};
 }
 
 [[nodiscard]] inline Result<size_t> receiver_workspace_bytes(
-    const airgap_config_t &cfg) noexcept {
+    const airgap_receiver_config_t &cfg) noexcept {
   size_t bytes = 0u;
   const airgap_status_t st = airgap_receiver_workspace_size(&cfg, &bytes);
   return {st, bytes};
 }
 
-[[nodiscard]] inline airgap_config_t default_config() noexcept {
-  airgap_config_t cfg{};
-  airgap_config_init(&cfg);
-  return cfg;
-}
-
-[[nodiscard]] inline airgap_config_t default_config(
-    airgap_display_profile_t display_profile,
+[[nodiscard]] inline airgap_sender_config_t sender_config(
+    airgap_display_profile_t profile = AIRGAP_DISPLAY_UNIVERSAL,
     airgap_backend_t backend = AIRGAP_BACKEND_AUTO) noexcept {
-  airgap_config_t cfg{};
-  airgap_config_init(&cfg);
-  cfg.display_profile = static_cast<uint32_t>(display_profile);
-  cfg.backend = static_cast<uint32_t>(backend);
+  airgap_sender_config_t cfg;
+  airgap_sender_config_init(&cfg);
+  cfg.display_profile = profile;
+  cfg.backend = backend;
   return cfg;
 }
 
-[[nodiscard]] inline airgap_status_t render_beacon(
-    const airgap_beacon_state_t &beacon,
-    airgap_pixel_format_t fmt,
-    uint32_t width,
-    uint32_t height,
-    std::span<uint8_t> framebuffer,
-    size_t stride_bytes) noexcept {
-  return airgap_beacon_render(
-      &beacon, static_cast<uint32_t>(fmt), width, height,
-      framebuffer.data(), stride_bytes, framebuffer.size());
+[[nodiscard]] inline airgap_receiver_config_t receiver_config(
+    airgap_backend_t backend = AIRGAP_BACKEND_AUTO) noexcept {
+  airgap_receiver_config_t cfg;
+  airgap_receiver_config_init(&cfg);
+  cfg.backend = backend;
+  return cfg;
+}
+
+inline airgap_receiver_config_t receiver_config(const airgap_sender_config_t &tx) noexcept {
+  auto cfg = receiver_config(static_cast<airgap_backend_t>(tx.backend));
+  cfg.max_camera_width = tx.max_camera_width;
+  cfg.max_camera_height = tx.max_camera_height;
+  cfg.max_transfer_bytes = tx.max_transfer_bytes;
+  return cfg;
+}
+
+inline airgap_image_t image(uint32_t format, const void *data, int width, int height,
+                             size_t stride) noexcept {
+  return {format, width, height, 0, static_cast<const uint8_t *>(data), stride, nullptr, 0, nullptr, 0};
+}
+inline airgap_target_t canvas(uint32_t format, std::span<uint8_t> dst, size_t stride) noexcept {
+  return {format, AIRGAP_DEFAULT_WIDTH, AIRGAP_DEFAULT_HEIGHT, 0,
+          dst.data(), stride, nullptr, 0, nullptr, 0, dst.size(), 0, 0};
 }
 
 class SenderView {
 public:
   SenderView() noexcept = default;
+  SenderView(const SenderView&) = delete;
+  SenderView& operator=(const SenderView&) = delete;
+  SenderView(SenderView&& other) noexcept : handle_(other.handle_) { other.handle_ = nullptr; }
+  SenderView& operator=(SenderView&& other) noexcept {
+    if (this != &other) { handle_ = other.handle_; other.handle_ = nullptr; }
+    return *this;
+  }
 
   airgap_status_t init(
-      const airgap_config_t &cfg,
+      const airgap_sender_config_t &cfg,
       std::span<const uint8_t> payload,
       const char *filename,
       std::span<uint8_t> workspace64) noexcept {
@@ -84,26 +98,13 @@ public:
     return airgap_sender_manifest(handle_, &out);
   }
 
-  [[nodiscard]] airgap_status_t render_frame(
-      uint32_t frame_seq,
-      airgap_pixel_format_t fmt,
-      std::span<uint8_t> framebuffer,
-      size_t stride_bytes) noexcept {
-    return airgap_sender_render_frame(
-        handle_, frame_seq, static_cast<uint32_t>(fmt),
-        framebuffer.data(), stride_bytes, framebuffer.size());
+  [[nodiscard]] airgap_status_t render_frame(uint32_t seq, const airgap_target_t &target) noexcept {
+    return airgap_sender_render_frame(handle_, seq, &target);
   }
 
-  [[nodiscard]] airgap_status_t ingest_beacon(
-      airgap_pixel_format_t fmt,
-      const void *pixels,
-      uint32_t width,
-      uint32_t height,
-      size_t stride_bytes,
-      airgap_sender_feedback_result_t *out_result = nullptr) noexcept {
-    return airgap_sender_ingest_beacon(
-        handle_, static_cast<uint32_t>(fmt), pixels,
-        width, height, stride_bytes, out_result);
+  [[nodiscard]] airgap_status_t push_beacon(const airgap_image_t &view,
+      airgap_sender_feedback_result_t *result = nullptr) noexcept {
+    return airgap_sender_push_beacon(handle_, &view, result);
   }
 
   [[nodiscard]] airgap_sender_t *raw() noexcept { return handle_; }
@@ -116,9 +117,16 @@ private:
 class ReceiverView {
 public:
   ReceiverView() noexcept = default;
+  ReceiverView(const ReceiverView&) = delete;
+  ReceiverView& operator=(const ReceiverView&) = delete;
+  ReceiverView(ReceiverView&& other) noexcept : handle_(other.handle_) { other.handle_ = nullptr; }
+  ReceiverView& operator=(ReceiverView&& other) noexcept {
+    if (this != &other) { handle_ = other.handle_; other.handle_ = nullptr; }
+    return *this;
+  }
 
   airgap_status_t init(
-      const airgap_config_t &cfg,
+      const airgap_receiver_config_t &cfg,
       std::span<uint8_t> workspace64) noexcept {
     handle_ = nullptr;
     return airgap_receiver_init(
@@ -129,16 +137,9 @@ public:
     return airgap_receiver_reset(handle_);
   }
 
-  [[nodiscard]] airgap_status_t ingest_frame(
-      airgap_pixel_format_t fmt,
-      const void *pixels,
-      uint32_t width,
-      uint32_t height,
-      size_t stride_bytes,
-      airgap_frame_stats_t *out_stats = nullptr) noexcept {
-    return airgap_receiver_ingest_frame(
-        handle_, static_cast<uint32_t>(fmt), pixels,
-        width, height, stride_bytes, out_stats);
+  [[nodiscard]] airgap_status_t push_frame(const airgap_image_t &view,
+      airgap_frame_stats_t *stats = nullptr, const airgap_frame_meta_t *meta = nullptr) noexcept {
+    return airgap_receiver_push_frame(handle_, &view, meta, stats);
   }
 
   [[nodiscard]] airgap_status_t manifest(airgap_manifest_t &out) const noexcept {

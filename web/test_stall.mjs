@@ -184,7 +184,7 @@ assert.equal(isMobileCameraUa(deskUa, true), true);
 assert.deepEqual(buildCameraVideoConstraints({ ua: s25Ua }), {
   width: { ideal: 1920 },
   height: { ideal: 1080 },
-  frameRate: { ideal: 30, max: 60 },
+  frameRate: { ideal: 30 },
   facingMode: { ideal: "environment" },
 });
 assert.deepEqual(buildCameraVideoConstraints({ ua: deskUa }), {
@@ -196,8 +196,8 @@ assert.deepEqual(buildCameraVideoConstraints({ ua: deskUa }), {
 assert.deepEqual(buildCameraVideoConstraints({ ua: s25Ua, deviceId: "cam-2" }), {
   width: { ideal: 1920 },
   height: { ideal: 1080 },
-  frameRate: { ideal: 30, max: 60 },
-  deviceId: { exact: "cam-2" },
+  frameRate: { ideal: 30 },
+  deviceId: { ideal: "cam-2" },
 });
 
 let appliedFocus = null;
@@ -223,6 +223,11 @@ const cams = selectSwitchableCameras([
 ]);
 assert.equal(cams.videoInputCount, 3);
 assert.deepEqual(cams.candidates.map(c => c.deviceId), ["b0", "b2"]);
+
+const partialLabels = selectSwitchableCameras(["Tele", "", "Ultrawide", "Front", "Back main 1×"]
+  .map((label, i) => ({ label, deviceId: String(i), kind: "videoinput" })));
+assert.equal(partialLabels.cycleCount, 3);
+assert.deepEqual(partialLabels.candidates.map(c => c.deviceId), ["4", "0", "2", "1"]);
 
 const summary = summarizeCameraTrack({
   label: "camera2 0, facing back",
@@ -262,4 +267,4 @@ assert.deepEqual(g1, { streak: 1, disableForSession: false });
 assert.deepEqual(checkRoiSubRectDegradation(true, 72, 15, g1.streak), { streak: 2, disableForSession: true });
 assert.deepEqual(checkRoiSubRectDegradation(true, 56, 38, 1), { streak: 2, disableForSession: true });
 
-console.log("PASS optical stall, progress, mixed and single phase, reset, wrapping, callback, timing, backpressure and mobile camera tests");
+console.log("PASS optical stall, progress, mixed and single timing slot, reset, wrapping, callback, timing, backpressure and mobile camera tests");

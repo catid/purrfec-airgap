@@ -18,6 +18,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#if defined(AIRGAP_WASM_SCAN)
+#include <wasm_simd128.h>
+#endif
 
 namespace airgap::internal {
 namespace {
@@ -409,6 +412,7 @@ struct ContinuousPhase2Scratch {
 };
 
 struct UnitSlotI16 {
+  uint32_t capture;
   uint32_t fseq;
   uint8_t  decoded;
   uint8_t  obs_count;
@@ -417,9 +421,10 @@ struct UnitSlotI16 {
   uint8_t  tx_bits[28];
   int16_t  llr[224];
 };
-static_assert(sizeof(UnitSlotI16) == 484u, "484 B int16_t UnitSlot for high-dynamic-range Wiener MRC");
+static_assert(sizeof(UnitSlotI16) == 488u, "488 B int16_t UnitSlot for high-dynamic-range Wiener MRC");
 
 struct UnitSlotI8 {
+  uint32_t capture;
   uint32_t fseq;
   uint8_t  decoded;
   uint8_t  obs_count;
@@ -428,7 +433,7 @@ struct UnitSlotI8 {
   uint8_t  tx_bits[28];
   int8_t   llr[224];
 };
-static_assert(sizeof(UnitSlotI8) == 260u, "Compact 260 B int8_t UnitSlot");
+static_assert(sizeof(UnitSlotI8) == 264u, "Compact 264 B int8_t UnitSlot");
 
 static constexpr uint32_t kTotalSm1Slots = 3u * 4u;
 static constexpr uint32_t kTotalFarSlots = 18u * 4u;
@@ -460,7 +465,8 @@ struct BootFarHalfSlot {
   uint64_t data51_b;
   uint16_t group12;
   uint8_t  valid_mask;
-  uint8_t  pad[5];
+  uint8_t  pad;
+  uint32_t capture;
 };
 
 struct ContinuousPersistent {
@@ -1120,7 +1126,27 @@ static void detect_bullseyes_on_plane(
       uint32_t *__restrict__ drow = integ_ring32 + static_cast<size_t>(next_iy & 31u) * stride;
       uint32_t row_acc = 0u;
       drow[0] = 0u;
+#if defined(AIRGAP_WASM_SCAN)
+      // Eight Q12 samples sum to at most 32768. Inclusive prefix
+      // sums therefore fit unsigned halfwords before adding the carry.
+      uint32_t x = 0;
+      const auto zero = wasm_i32x4_splat(0);
+      for (; x + 8 <= pw; x += 8) {
+        auto v = wasm_v128_load(srow+x);
+        v = wasm_i16x8_add(v,wasm_i16x8_shuffle(zero,v,7,8,9,10,11,12,13,14));
+        v = wasm_i16x8_add(v,wasm_i16x8_shuffle(zero,v,6,7,8,9,10,11,12,13));
+        v = wasm_i16x8_add(v,wasm_i16x8_shuffle(zero,v,4,5,6,7,8,9,10,11));
+        const auto carry = wasm_i32x4_splat(row_acc);
+        const auto lo = wasm_i32x4_add(wasm_u32x4_extend_low_u16x8(v),carry);
+        const auto hi = wasm_i32x4_add(wasm_u32x4_extend_high_u16x8(v),carry);
+        wasm_v128_store(drow+x+1,wasm_i32x4_add(lo,wasm_v128_load(prow+x+1)));
+        wasm_v128_store(drow+x+5,wasm_i32x4_add(hi,wasm_v128_load(prow+x+5)));
+        row_acc += wasm_u16x8_extract_lane(v,7);
+      }
+      for (; x < pw; ++x) {
+#else
       for (uint32_t x = 0u; x < pw; ++x) {
+#endif
         row_acc += static_cast<uint32_t>(srow[x]);
         drow[x + 1u] = prow[x + 1u] + row_acc;
       }
@@ -1167,6 +1193,46 @@ static void detect_bullseyes_on_plane(
 
     const uint16_t *__restrict__ row0 = plane + static_cast<size_t>(y) * pw;
     const uint16_t *__restrict__ row1 = row0 + pw;
+#if defined(AIRGAP_WASM_SCAN)
+    const int limit = int(pw) - min_m;
+    int next = min_m, block = 0;
+    unsigned pending = 0, bottom = 0;
+    while (next < limit || pending) {
+      if (!pending) {
+        // Overlap two cells on the final load if needed. All loads
+        // (including horizontal neighbours) stay inside the row.
+        const int skip = next + 8 >= int(pw) ? 4 : 0;
+        block = next - skip;
+        next = block + 8;
+        // Four adjacent 2x2 cells. The low two bits encode raster
+        // order, so equal Q12 intensities pick the original first pixel.
+        const auto a = wasm_v128_load(row0+block);
+        const auto b = wasm_v128_load(row1+block);
+        const auto lower = wasm_u16x8_lt(b,a);
+        const auto m = wasm_u16x8_min(a,b);
+        const auto tag = wasm_v128_or(wasm_i16x8_const(0,1,0,1,0,1,0,1),
+                                     wasm_v128_and(lower,wasm_i16x8_splat(2)));
+        const auto key = wasm_v128_or(wasm_i16x8_shl(m,2),tag);
+        const auto sibling = wasm_i16x8_shuffle(key,key,1,0,3,2,5,4,7,6);
+        const auto outer = [](const uint16_t* row, const uint16_t* side) {
+          return wasm_u16x8_min(wasm_v128_load(side),
+              wasm_u16x8_min(wasm_v128_load(row-1),wasm_v128_load(row+1)));
+        };
+        const auto neighbour = wasm_v128_bitselect(outer(row1+block,row1+block+spw),
+                                                   outer(row0+block,row0+block-spw),lower);
+        const auto keep = wasm_v128_and(wasm_u16x8_lt(key,sibling),
+            wasm_u16x8_le(m,wasm_u16x8_min(neighbour,wasm_i16x8_splat(2662))));
+        bottom = wasm_i16x8_bitmask(lower);
+        pending = wasm_i16x8_bitmask(keep) & (0xffu << skip);
+        if (next > limit) pending &= (1u << ((limit-block+1)&~1)) - 1u;
+        if (!pending) continue;
+      }
+      const int j = __builtin_ctz(pending);
+      pending &= pending-1;
+      const int bx = block+j;
+      const int by = y + ((bottom>>j)&1);
+      const uint32_t bv = plane[size_t(by)*pw+bx];
+#else
     for (int x = min_m; x < static_cast<int>(pw) - min_m; x += 2) {
       const uint32_t c00 = row0[x];
       const uint32_t c10 = row0[x + 1];
@@ -1191,6 +1257,78 @@ static void detect_bullseyes_on_plane(
           static_cast<int>(bv > brow[bx + spw]);
       if (non_min != 0) continue;
 
+#endif
+#if defined(AIRGAP_WASM_SCAN)
+      // On the interior the common camera passes use contiguous
+      // scales. Share their boxes, preserving the exact scalar order
+      // of the threshold tests and per-bucket inserts.
+      const bool half = n_sc == 4 && scfgs[0].r2 == 1 && max_r3 == 5;
+      const bool coarse = (n_sc == 4 || n_sc == 5) && scfgs[0].r2 == 2 &&
+                          scfgs[0].r1 == 0 && scfgs[3].r3 == 8;
+      if ((half || coarse) && bx > max_r3 && by > max_r3 &&
+          bx+max_r3+1 < int(pw) && by+max_r3+1 < int(ph)) {
+        const auto box = [&](int r) {
+          return box_sum_q12(bx-r, by-r, bx+r+1, by+r+1);
+        };
+        const uint32_t s1 = box(1), s2 = box(2), s3 = box(3);
+        if (half) {
+          // Reject all four scales at once using their exact inner
+          // contrasts. Scales 0 and 1 share a bucket and center.
+          const auto sums = wasm_i32x4_make(bv,s1,s2,s3);
+          const auto core = wasm_i32x4_shuffle(sums,sums,0,0,1,1);
+          const auto mid = wasm_i32x4_shuffle(sums,sums,1,2,2,3);
+          const auto center = wasm_f32x4_mul(wasm_f32x4_convert_i32x4(core),
+              wasm_f32x4_const(1.f/4096,1.f/4096,1.f/36864,1.f/36864));
+          const auto ring = wasm_f32x4_mul(wasm_f32x4_convert_i32x4(wasm_i32x4_sub(mid,core)),
+              wasm_f32x4_const(1.f/32768,1.f/98304,1.f/65536,1.f/163840));
+          const auto delta = wasm_f32x4_sub(ring,center);
+          const auto floors = wasm_f32x4_make(bkt_floor[0],bkt_floor[0],bkt_floor[1],bkt_floor[2]);
+          const auto threshold = wasm_f32x4_max(floors,wasm_f32x4_make(
+              scfgs[0].min_din,scfgs[1].min_din,scfgs[2].min_din,scfgs[3].min_din));
+          const auto admissible = wasm_v128_and(wasm_f32x4_ge(delta,threshold),
+              wasm_f32x4_ge(wasm_f32x4_sub(wasm_f32x4_splat(1.0f),center),threshold));
+          if (!wasm_v128_any_true(admissible)) continue;
+          const auto sums3 = wasm_i32x4_make(s3,s3,s3,box(5));
+          const auto outer = wasm_f32x4_mul(wasm_f32x4_convert_i32x4(wasm_i32x4_sub(sums3,mid)),
+              wasm_f32x4_const(1.f/163840,1.f/98304,1.f/98304,1.f/294912));
+          const auto accept = wasm_v128_and(admissible,wasm_f32x4_ge(
+              wasm_f32x4_sub(ring,outer),wasm_f32x4_make(
+                  scfgs[0].min_dout,scfgs[1].min_dout,scfgs[2].min_dout,scfgs[3].min_dout)));
+          const int winners = wasm_i32x4_bitmask(accept);
+          if (winners & 4) push_bucket_peak(1,bx,by,3,wasm_f32x4_extract_lane(delta,2));
+          if (winners & 8) push_bucket_peak(2,bx,by,5,wasm_f32x4_extract_lane(delta,3));
+          if (winners & 3) {
+            const auto scores = wasm_v128_and(delta,accept);
+            push_bucket_peak(0,bx,by,3,std::max(wasm_f32x4_extract_lane(scores,0),
+                                               wasm_f32x4_extract_lane(scores,1)));
+          }
+          continue;
+        }
+        float best = -1.0f;
+        const auto test = [&](int si, uint32_t core, uint32_t mid, uint32_t outer)
+            __attribute__((always_inline)) {
+          const auto &sc = scfgs[si - 1];
+          const int bin = kBktIdx[si];
+          const float center = float(core) * sc.inv_a1;
+          const float ring = float(mid-core) * sc.inv_mid;
+          const float delta = ring-center;
+          const float floor = std::max(sc.min_din, bkt_floor[bin]);
+          if ((delta < floor) | (1.0f-center < floor)) return;
+          if (bin == 0 && delta <= best) return;
+          if (si >= 3) outer = box(kR3[si]);
+          if (ring - float(outer-mid) * sc.inv_out < sc.min_dout) return;
+          if (bin == 0) best = delta;
+          else push_bucket_peak(bin, bx, by, kR3[si], delta);
+        };
+        test(1, bv, s2, s3);
+        test(2, s1, s2, s3);
+        test(3, s1, s3, 0);
+        test(4, s2, box(5), 0);
+        if (n_sc == 5) test(5, s3, box(7), 0);
+        if (best > 0.0f) push_bucket_peak(0u, bx, by, 3u, best);
+        continue;
+      }
+#endif
       uint32_t bcache[11];
       uint32_t bmask = 1u;
       bcache[0] = bv;
@@ -2602,6 +2740,8 @@ static inline void accum_llr_s2_i8(int8_t &dst, float w_llr, float obs) noexcept
   dst = static_cast<int8_t>(s);
 }
 
+#include "airgap_video.inl"
+
 static void resample_visible_tiles(
     const airgap::kernels::KernelTable *kt,
     const uint16_t *lin_q12, uint32_t w, uint32_t h, bool sample_s2,
@@ -2697,6 +2837,12 @@ static void resample_visible_tiles(
           kLatticeTables.data_cell_cy[qy][qx],
           q4_dst, dpw_tile);
 
+      // The collar residual already estimates the noise. Discount weak
+      // contrast and partial saturation before adding evidence to a slot.
+      if (kVideoAdaptive && sat_cnt && sat_cnt <= 400u) {
+        const float loss = 1.f + sat_cnt * (1.f / 180.f);
+        tr.tile_nstd[tidx] *= loss * std::clamp(0.35f / half_amp, 1.f, 2.f);
+      }
       if (sat_cnt > 400u) {
         tr.tile_vis[tidx] = 0u;
         tr.tile_glared[tidx] = 1u;
@@ -3089,7 +3235,7 @@ __attribute__((noinline)) airgap_status_t render_continuous_frame(
   for (uint32_t y = 0u; y < kDispH; ++y) {
     const int16_t *srow = tx->luma_q12 + static_cast<size_t>(y) * kDispW;
     uint8_t *drow = out_base + static_cast<ptrdiff_t>(y) * st;
-    if (pixfmt == AIRGAP_PIXFMT_RGBA8 || pixfmt == AIRGAP_PIXFMT_BGRA8) {
+    if (pixfmt == AIRGAP_PIXFMT_RGBA32 || pixfmt == AIRGAP_PIXFMT_BGRA32) {
       for (uint32_t x = 0u; x < kDispW; ++x) {
         int32_t lin_q = 2048 + ((static_cast<int32_t>(srow[x]) * swing_q12) >> 12);
         lin_q = std::clamp(lin_q, 48, 3994);
@@ -3421,6 +3567,8 @@ void reset_continuous_receiver(airgap_receiver_t *receiver) noexcept {
   std::memset(receiver->cont_persistent, 0, receiver->cont_persistent_bytes);
   auto *ps = reinterpret_cast<ContinuousPersistent *>(receiver->cont_persistent);
   ps->magic = kContPersistMagic;
+  // A short optical sequence cannot establish the full fountain packet index.
+  ps->require_descriptor = receiver->fountain_initialized;
   for (uint32_t i = 0u; i < kTotalSm1Slots; ++i) ps->sm1_ring[i].fseq = 0xFFFFFFFFu;
   for (uint32_t i = 0u; i < kTotalFarSlots; ++i) ps->far_ring[i].fseq = 0xFFFFFFFFu;
   for (uint32_t i = 0u; i < kTotalS0Slots;  ++i) ps->s0_ring[i].fseq  = 0xFFFFFFFFu;
@@ -3456,7 +3604,7 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
   auto linearize_rows = [&](uint32_t y_begin, uint32_t y_end) noexcept {
     const uint16_t *__restrict__ lut = kGamma22Tables.gamma22_to_q12;
     switch (pixfmt) {
-      case AIRGAP_PIXFMT_RGBA8:
+      case AIRGAP_PIXFMT_RGBA32:
         for (uint32_t y = y_begin; y < y_end; ++y) {
           const uint8_t *__restrict__ s = src_base + static_cast<ptrdiff_t>(y) * st_bytes;
           uint16_t *__restrict__ d = lin_q12 + static_cast<size_t>(y) * width;
@@ -3464,6 +3612,28 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
           for (; x + 4u <= width; x += 4u) {
             const uint8_t *__restrict__ p = s + x * 4u;
 #if defined(__wasm__)
+#if defined(AIRGAP_WASM_SCAN)
+            // Reduce all channel differences before looking up sixteen
+            // achromatic pixels. Alpha does not enter the luma equation.
+            if (x + 16u <= width) {
+              uint64_t diff = 0;
+#pragma clang loop unroll(full)
+              for (unsigned j = 0; j < 64; j += 8) {
+                uint64_t v;
+                std::memcpy(&v, p+j, 8);
+                diff |= v ^ (v >> 8);
+              }
+              if (!(diff & 0x0000ffff0000ffffULL)) {
+#pragma clang loop unroll(full)
+                for (unsigned j = 0; j < 16; j+=2) {
+                  const uint32_t pair = uint32_t(lut[p[4*j]]) | uint32_t(lut[p[4*j+4]]) << 16;
+                  std::memcpy(d+x+j, &pair, 4);
+                }
+                x += 12;
+                continue;
+              }
+            }
+#endif
             // For achromatic RGBA input, all three channel lookups agree.
             // Compare R/G and G/B within each pixel, ignoring alpha.
             uint64_t a, b;
@@ -3508,7 +3678,7 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
           }
         }
         break;
-      case AIRGAP_PIXFMT_BGRA8:
+      case AIRGAP_PIXFMT_BGRA32:
         for (uint32_t y = y_begin; y < y_end; ++y) {
           const uint8_t *__restrict__ s = src_base + static_cast<ptrdiff_t>(y) * st_bytes;
           uint16_t *__restrict__ d = lin_q12 + static_cast<size_t>(y) * width;
@@ -3517,7 +3687,8 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
           }
         }
         break;
-      case AIRGAP_PIXFMT_RGB8:
+      case AIRGAP_PIXFMT_BGR24:
+      case AIRGAP_PIXFMT_RGB24:
         for (uint32_t y = y_begin; y < y_end; ++y) {
           const uint8_t *__restrict__ s = src_base + static_cast<ptrdiff_t>(y) * st_bytes;
           uint16_t *__restrict__ d = lin_q12 + static_cast<size_t>(y) * width;
@@ -3544,27 +3715,11 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
 
   auto *ps_cand = reinterpret_cast<ContinuousPersistent *>(receiver->cont_persistent);
   const bool have_live_ps = receiver->continuous_initialized && (ps_cand->magic == kContPersistMagic);
-  if (have_live_ps && (ps_cand->prev_cam_w != width || ps_cand->prev_cam_h != height)) {
-    const uint64_t lhs = static_cast<uint64_t>(width) * static_cast<uint64_t>(ps_cand->prev_cam_h);
-    const uint64_t rhs = static_cast<uint64_t>(height) * static_cast<uint64_t>(ps_cand->prev_cam_w);
-    const uint64_t tol = 3ULL * static_cast<uint64_t>(std::max({width, height, ps_cand->prev_cam_w, ps_cand->prev_cam_h}));
-    if (ps_cand->tracked_valid && ps_cand->prev_cam_w > 0u && ps_cand->prev_cam_h > 0u &&
-        ((lhs >= rhs) ? (lhs - rhs <= tol) : (rhs - lhs <= tol))) {
-      const double sx = static_cast<double>(width) / static_cast<double>(ps_cand->prev_cam_w);
-      const double sy = static_cast<double>(height) / static_cast<double>(ps_cand->prev_cam_h);
-      ps_cand->H[0] *= sx; ps_cand->H[1] *= sx; ps_cand->H[2] *= sx;
-      ps_cand->H[3] *= sy; ps_cand->H[4] *= sy; ps_cand->H[5] *= sy;
-      for (uint32_t hi = 0u; hi < kNumHubs; ++hi) {
-        ps_cand->hub_res_dx[hi] *= static_cast<float>(sx);
-        ps_cand->hub_res_dy[hi] *= static_cast<float>(sy);
-      }
-      ps_cand->est_px_per_tile *= static_cast<float>(0.5 * (sx + sy));
-    } else {
-      ps_cand->tracked_valid = false;
-    }
-    ps_cand->prev_cam_w = width;
-    ps_cand->prev_cam_h = height;
-  }
+  if (have_live_ps && ps_cand->prev_cam_w &&
+      (ps_cand->prev_cam_w != width || ps_cand->prev_cam_h != height))
+    reset_continuous_receiver(receiver);
+
+
 
   uint32_t lin_y0 = 0u, lin_y1 = height;
   if (have_live_ps && ps_cand->tracked_valid && ps_cand->last_num_idx >= 78u) {
@@ -3876,7 +4031,11 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
 #endif
 
   auto lost_lock = [&]() noexcept -> airgap_status_t {
-    if (have_live_ps) ps_cand->tracked_valid = false;
+    if (have_live_ps) {
+      ps_cand->tracked_valid = false;
+      expire_observations(*ps_cand, receiver->diag.frames_ingested + 9u);
+      if (kVideoCombine || kVideoTear) std::memset(ps_cand->prev_tile_valid, 0, sizeof(ps_cand->prev_tile_valid));
+    }
     airgap_receiver_diagnostics_t &dg = receiver->diag;
     airgap_receiver_diagnostics_t empty{};
     empty.frames_ingested = dg.frames_ingested;
@@ -3969,6 +4128,14 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
       std::chrono::duration_cast<std::chrono::microseconds>(t_after_res - t_after_grid).count());
 #endif
 
+  ScanSplit split{};
+  if (kVideoTear && mean_alpha > 0.015f) {
+    split = find_split(tr, num_idx, dom_fseq, est_tile_loc);
+    if (split.valid) route_split(split, tr, ps, p2, sample_s2);
+  }
+  const unsigned focus = kVideoFocus && sample_s2 ? focus_mask(lin_q12, width, height, tr, num_idx, ps) : 0u;
+  const uint32_t capture = receiver->diag.frames_ingested;
+  expire_observations(ps, capture);
   p2.num_conv = 0u;
   uint32_t mrc_combines = 0u;
   uint32_t sic_cancels  = 0u;
@@ -4010,7 +4177,7 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
     pool += refund;
   };
 
-  // A valid data unit identifies its epoch and cyclic phase, but not the
+  // A valid data unit identifies its epoch and cyclic timing slot, but not the
   // complete fountain descriptor. Never mix a known foreign capture into
   // the decoder, including units that converged before its first bootstrap.
   bool descriptor_conflict = false;
@@ -4097,6 +4264,7 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
         bf.valid_mask = 0u;
         bf.group12 = grp12;
       }
+      bf.capture = capture;
       if (half_b == 0u) {
         bf.data51_a = d51;
         bf.valid_mask |= 1u;
@@ -4192,7 +4360,8 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
     verified_now = stage1_greedy_ok;
     if (!verified_now) {
       const int32_t esc_cost = 20;
-      if (prep_bobcat_llr_q4_i16(slot.llr, p2.inner_ws.llr_q4) && spend_esc_tokens(esc_cost, shell_kind)) {
+      const bool ready = prep_bobcat_llr_q4_i16(slot.llr, p2.inner_ws.llr_q4);
+      if (ready && spend_esc_tokens(esc_cost, shell_kind)) {
         n_cands = 0u;
         bobcat_diag_t bdiag{};
         bopts.effort = BOBCAT_EFFORT_FAST;
@@ -4312,7 +4481,10 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
     verified_now = stage1_greedy_ok;
     if (!verified_now) {
       const int32_t esc_cost = 20;
-      if (prep_bobcat_llr_q4_s2(slot.llr, p2.inner_ws.llr_q4) && spend_esc_tokens(esc_cost, 2u)) {
+      const bool ready = (kVideoCombine && slot.obs_count > 1u)
+          ? read_combined(slot.llr, p2.inner_ws.llr_q4)
+          : prep_bobcat_llr_q4_s2(slot.llr, p2.inner_ws.llr_q4);
+      if (ready && spend_esc_tokens(esc_cost, 2u)) {
         n_cands = 0u;
         bobcat_diag_t bdiag{};
         bopts.effort = BOBCAT_EFFORT_FAST;
@@ -4363,7 +4535,7 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
       ++crc_rej;
       ++rej_per_shell[4];
       if (slot.fail_count < 250u) ++slot.fail_count;
-      if (slot.obs_count >= 3u) {
+      if (slot.obs_count >= (kVideoCombine ? 4u : 3u)) {
         slot.obs_count = 0u;
         std::memset(slot.llr, 0, sizeof(slot.llr));
       }
@@ -4385,6 +4557,16 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
     ps.tile_half_dc_q8[t * 2u + 1u] = static_cast<int16_t>((s_h1 * 8) / 112);
   }
 
+  // Only S2 has sufficient spatial resolution to use both pieces of a
+  // bisected tile. A missing coarse tile must not refresh a slot or probe.
+  auto coarse_visible = [&](unsigned t) noexcept {
+    return tr.tile_vis[t] && (!split.valid || tr.tile_wmain[t] > 0.f);
+  };
+  auto erased = [&](unsigned t) noexcept {
+    return (kVideoAdaptive && tr.tile_glared[t]) ||
+           (split.valid && tr.tile_vis[t] && tr.tile_wmain[t] == 0.f);
+  };
+
   for (uint32_t uidx = 0u; uidx < 3u; ++uidx) {
     const uint32_t tx_base = 1u + uidx * 8u;
     uint32_t q_cands[4] = {0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu};
@@ -4397,7 +4579,7 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
     for (uint32_t ty = 0u; ty < 14u && n_qc < 4u; ++ty) {
       for (uint32_t dx = 0u; dx < 8u && n_qc < 4u; ++dx) {
         const uint32_t tidx = ty * kTilesX + (tx_base + dx);
-        if (!tr.tile_vis[tidx]) continue;
+        if (!coarse_visible(tidx)) continue;
         push_qc(tr.tile_qmain[tidx]);
         if (tr.tile_walt[tidx] > 0.10f) push_qc(tr.tile_qalt[tidx]);
       }
@@ -4405,6 +4587,7 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
     for (uint32_t qci = 0u; qci < n_qc; ++qci) {
       const uint32_t q_tar = q_cands[qci];
       UnitSlotI16 &mslot = get_sm1_ring_slot_i16(ps.sm1_ring, uidx, q_tar);
+      if (!mslot.decoded) mslot.capture = capture;
       if (mslot.decoded) { ++already_dec_frame; continue; }
 
       double dc_bias_sum = 0.0;
@@ -4412,7 +4595,7 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
       for (uint32_t ty = 0u; ty < 14u; ++ty) {
         for (uint32_t dx = 0u; dx < 8u; ++dx) {
           const uint32_t tidx = ty * kTilesX + (tx_base + dx);
-          if (!tr.tile_vis[tidx]) continue;
+          if (!coarse_visible(tidx)) continue;
           const uint32_t qm_b = tr.tile_qmain[tidx] & 4092u;
           const uint32_t qa_b = tr.tile_qalt[tidx] & 4092u;
           const bool is_main = (qm_b == q_tar);
@@ -4431,7 +4614,7 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
       for (uint32_t ty = 0u; ty < 14u; ++ty) {
         for (uint32_t dx = 0u; dx < 8u; ++dx) {
           const uint32_t tidx = ty * kTilesX + (tx_base + dx);
-          if (!tr.tile_vis[tidx]) continue;
+          if (!coarse_visible(tidx)) continue;
           const uint32_t qm_b = tr.tile_qmain[tidx] & 4092u;
           const uint32_t qa_b = tr.tile_qalt[tidx] & 4092u;
           const bool is_main = (qm_b == q_tar);
@@ -4497,20 +4680,21 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
     for (uint32_t ti = 0u; ti < 16u; ++ti) {
       const uint32_t tidx = static_cast<uint32_t>(kLatticeTables.far_quad_ty[q][ti]) * kTilesX +
                             kLatticeTables.far_quad_tx[q][ti];
-      if (!tr.tile_vis[tidx]) continue;
+      if (!coarse_visible(tidx)) continue;
       push_qc(tr.tile_qmain[tidx]);
       if (tr.tile_walt[tidx] > 0.12f) push_qc(tr.tile_qalt[tidx]);
     }
     for (uint32_t qci = 0u; qci < n_qc; ++qci) {
       const uint32_t q_tar = q_cands[qci];
       UnitSlotI16 &fslot = get_ring_slot_i16(ps.far_ring, q, q_tar);
+      if (!fslot.decoded) fslot.capture = capture;
       if (fslot.decoded) { ++already_dec_frame; continue; }
 
       bool any_added = false;
       for (uint32_t ti = 0u; ti < 16u; ++ti) {
         const uint32_t tidx = static_cast<uint32_t>(kLatticeTables.far_quad_ty[q][ti]) * kTilesX +
                               kLatticeTables.far_quad_tx[q][ti];
-        if (!tr.tile_vis[tidx]) continue;
+        if (!coarse_visible(tidx)) continue;
         const bool is_main = (tr.tile_qmain[tidx] == q_tar);
         const bool is_alt  = (tr.tile_qalt[tidx] == q_tar && tr.tile_walt[tidx] > 0.12f);
         if (!is_main && !is_alt) continue;
@@ -4552,7 +4736,17 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
       const uint32_t t01 = t00 + kTilesX;
       const uint32_t t11 = t01 + 1u;
       const uint32_t t_arr[4] = {t00, t10, t01, t11};
-      if (!tr.tile_vis[t00] || !tr.tile_vis[t10] || !tr.tile_vis[t01] || !tr.tile_vis[t11]) continue;
+      // A sampled but glared quadrant is an erasure. A cropped quadrant
+      // lacks even a timing estimate, so retain the original crop policy.
+      const bool partial = !coarse_visible(t00) || !coarse_visible(t10) || !coarse_visible(t01) || !coarse_visible(t11);
+      if (partial) {
+        if (!kVideoAdaptive && !split.valid) continue;
+        unsigned missing = 0;
+        for (unsigned t : t_arr) {
+          if (!coarse_visible(t)) missing += erased(t) ? 1u : 4u;
+        }
+        if (missing >= 4u) continue;
+      }
 
       uint32_t q_cands[4] = {0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu};
       uint32_t n_qc = 0u;
@@ -4561,19 +4755,25 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
         for (uint32_t i = 0u; i < n_qc; ++i) if (q_cands[i] == qv) return;
         if (n_qc < 4u) q_cands[n_qc++] = qv;
       };
-      push_s0_qc(tr.tile_qmain[t00]);
-      push_s0_qc(tr.tile_qmain[t11]);
-      if (tr.tile_walt[t00] > 0.16f) push_s0_qc(tr.tile_qalt[t00]);
-      if (tr.tile_walt[t11] > 0.16f) push_s0_qc(tr.tile_qalt[t11]);
+      if (partial) {
+        for (unsigned t : t_arr) if (coarse_visible(t)) push_s0_qc(tr.tile_qmain[t]);
+      } else {
+        push_s0_qc(tr.tile_qmain[t00]);
+        push_s0_qc(tr.tile_qmain[t11]);
+        if (tr.tile_walt[t00] > 0.16f) push_s0_qc(tr.tile_qalt[t00]);
+        if (tr.tile_walt[t11] > 0.16f) push_s0_qc(tr.tile_qalt[t11]);
+      }
 
       for (uint32_t qci = 0u; qci < n_qc; ++qci) {
         const uint32_t qm = q_cands[qci];
         UnitSlotI16 &slot_m = get_ring_slot_i16(ps.s0_ring, hidx, qm);
+        if (!slot_m.decoded) slot_m.capture = capture;
         if (slot_m.decoded) { ++already_dec_frame; continue; }
 
         bool used_sic = false;
         for (uint32_t q_ord = 0u; q_ord < 4u; ++q_ord) {
           const uint32_t tidx = t_arr[q_ord];
+          if (partial && !coarse_visible(tidx)) continue;
           const bool is_main = (tr.tile_qmain[tidx] == qm);
           const bool is_alt  = (tr.tile_qalt[tidx] == qm && tr.tile_walt[tidx] > 0.12f);
           if (!is_main && !is_alt) continue;
@@ -4632,11 +4832,12 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
         const bool newly_dec = stage_converged_i16(slot_m, 0u, static_cast<uint16_t>(hidx), hidx);
         if (newly_dec && used_sic) ++sic_cancels;
 
-        if (newly_dec || slot_m.decoded) {
+        if (!partial && (newly_dec || slot_m.decoded)) {
           const uint32_t qm_now = slot_m.fseq;
           const uint32_t qa = tr.tile_qalt[t00];
           if (tr.tile_walt[t00] > 0.16f && qa != qm_now && ((qa % 3u) != 0u)) {
             UnitSlotI16 &slot_a = get_ring_slot_i16(ps.s0_ring, hidx, qa);
+            if (!slot_a.decoded) slot_a.capture = capture;
             if (!slot_a.decoded) {
               for (uint32_t q_ord = 0u; q_ord < 4u; ++q_ord) {
                 const uint32_t tidx = t_arr[q_ord];
@@ -4658,14 +4859,17 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
               if (stage_converged_i16(slot_a, 0u, static_cast<uint16_t>(hidx), hidx)) ++sic_cancels;
             }
           }
-          if (newly_dec && ps.prev_tile_valid[t00] && ps.prev_tile_qalt[t00] == qm_now) {
+          if (newly_dec && ps.prev_tile_valid[t00] && ps.prev_tile_qalt[t00] == qm_now &&
+              (!(kVideoCombine || kVideoTear) || ps.prev_tile_walt_q8[t00])) {
             const uint32_t qp = ps.prev_tile_qmain[t00];
             if (qp != qm_now && ((qp % 3u) != 0u)) {
               UnitSlotI16 &slot_p = get_ring_slot_i16(ps.s0_ring, hidx, qp);
+              if (!slot_p.decoded) slot_p.capture = capture;
               if (!slot_p.decoded) {
                 for (uint32_t q_ord = 0u; q_ord < 4u; ++q_ord) {
                   const uint32_t tidx = t_arr[q_ord];
                   if (!ps.prev_tile_valid[tidx] || ps.prev_tile_qmain[tidx] != qp || ps.prev_tile_qalt[tidx] != qm_now) continue;
+                  if ((kVideoCombine || kVideoTear) && !ps.prev_tile_walt_q8[tidx]) continue;
                   const int8_t *pq4 = ps.prev_tile_q4_q5 + static_cast<size_t>(tidx) * 224u;
                   const float phdc0 = static_cast<float>(ps.prev_tile_half_dc_q8[tidx * 2u + 0u]) * (1.0f / 256.0f);
                   const float phdc1 = static_cast<float>(ps.prev_tile_half_dc_q8[tidx * 2u + 1u]) * (1.0f / 256.0f);
@@ -4694,18 +4898,19 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
   if (!sample_s2 && tok_core > 0) tok_s1 += std::min<int32_t>(tok_core, 4800);
   const bool fine_rx = !receiver->fountain_initialized || (receiver->block_bytes == 8u);
   if (est_tile_loc >= 21.0f) {
-    // A loop can return to a cached phase after other phases. On cache hits,
+    // A loop can return to a cached timing slot after other refreshes. On cache hits,
     // re-read at most two visible Boot142s from fresh observations. Preserve
     // all original MRC state when the observations are too weak.
     unsigned probes_left = had_reference ? 2u : 0u;
     UnitSlotI16 fresh_probe;
     auto process_s1_domino = [&](uint32_t q_target, uint32_t uidx, uint32_t t0, uint32_t t1) noexcept {
-      if (!tr.tile_vis[t0] || !tr.tile_vis[t1]) return;
+      const bool partial = !coarse_visible(t0) || !coarse_visible(t1);
       UnitSlotI16 &cached = get_ring_slot_i16(ps.s1_ring, uidx, q_target);
+      if (!cached.decoded) cached.capture = capture;
       const bool probe = cached.decoded != 0u;
       if (probe) {
         ++already_dec_frame;
-        if (!probes_left || descriptor_conflict ||
+        if (partial || !probes_left || descriptor_conflict ||
             tr.tile_qmain[t0] != q_target || tr.tile_qmain[t1] != q_target ||
             airgap::inner::classify_unit(q_target, 1u, uidx) != airgap::inner::UnitKind::Boot142) return;
         --probes_left;
@@ -4720,6 +4925,7 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
       bool any_sic   = false;
       for (uint32_t half = 0u; half < 2u; ++half) {
         const uint32_t tidx = ts[half];
+        if (partial && !coarse_visible(tidx)) continue;
         const bool is_main = (tr.tile_qmain[tidx] == q_target);
         const bool is_alt  = (tr.tile_qalt[tidx] == q_target && tr.tile_walt[tidx] > 0.18f);
         if (!is_main && !is_alt) continue;
@@ -4773,7 +4979,7 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
       }
       if (any_added) {
         if (slot.obs_count < 250u) slot.obs_count++;
-        if (any_main || any_sic || slot.obs_count >= 2u) {
+        if (slot.obs_count >= 2u || (!partial && (any_main || any_sic))) {
           const uint32_t exp_slot = (fine_rx || uidx >= 128u) ? (91u + uidx) : uidx;
           if (stage_converged_i16(slot, 1u, static_cast<uint16_t>(uidx), exp_slot, probe) && any_sic) {
             ++sic_cancels;
@@ -4782,37 +4988,33 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
       }
     };
 
-    for (uint32_t pass = 0u; pass < 2u; ++pass) {
-      for (uint32_t ty = 0u; ty < kTilesY; ++ty) {
-        for (uint32_t d = 0u; d < 13u; ++d) {
-          const uint32_t t0 = ty * kTilesX + d * 2u;
-          const uint32_t t1 = t0 + 1u;
-          if (!tr.tile_vis[t0] || !tr.tile_vis[t1]) continue;
-          const uint32_t qt = (pass == 0u) ? tr.tile_qmain[t0] : tr.tile_qalt[t0];
-          if (pass == 1u && (tr.tile_walt[t0] <= 0.18f || qt == tr.tile_qmain[t0])) continue;
-          if ((qt & 1u) == 0u || !fine_rx) process_s1_domino(qt, ty * 13u + d, t0, t1);
-        }
+    auto visit_pair = [&](unsigned pass, unsigned unit, unsigned t0, unsigned t1, bool vertical) noexcept {
+      const bool partial = !coarse_visible(t0) || !coarse_visible(t1);
+      if (partial && !(pass == 0 &&
+          ((coarse_visible(t0) && erased(t1)) || (coarse_visible(t1) && erased(t0))))) return;
+      const unsigned source = coarse_visible(t0) ? t0 : t1;
+      const unsigned q = pass ? tr.tile_qalt[source] : tr.tile_qmain[source];
+      if (pass && (tr.tile_walt[source] <= 0.18f || q == tr.tile_qmain[source])) return;
+      auto matches = [&](unsigned epoch) noexcept {
+        return !fine_rx || ((epoch & 1u) == static_cast<unsigned>(vertical));
+      };
+      if (matches(q)) process_s1_domino(q, unit, t0, t1);
+      if (split.valid && !partial && !pass) {
+        const unsigned other = tr.tile_qmain[t1];
+        if (other != q && matches(other)) process_s1_domino(other, unit, t0, t1);
       }
+    };
+    for (unsigned pass = 0; pass < 2; ++pass) {
+      for (unsigned t = 0; t < kNumTiles; t += 2) visit_pair(pass, t/2, t, t+1, false);
       if (fine_rx) {
-        uint32_t uidx = 0u;
-        for (uint32_t d = 0u; d < 7u; ++d) {
-          for (uint32_t tcol = 0u; tcol < kTilesX; ++tcol, ++uidx) {
-            const uint32_t t0 = (d * 2u) * kTilesX + tcol;
-            const uint32_t t1 = t0 + kTilesX;
-            if (!tr.tile_vis[t0] || !tr.tile_vis[t1]) continue;
-            const uint32_t qt = (pass == 0u) ? tr.tile_qmain[t0] : tr.tile_qalt[t0];
-            if (pass == 1u && (tr.tile_walt[t0] <= 0.18f || qt == tr.tile_qmain[t0])) continue;
-            if ((qt & 1u) == 1u) process_s1_domino(qt, uidx, t0, t1);
+        unsigned unit = 0;
+        for (unsigned row = 0; row < 14; row += 2) {
+          for (unsigned col = 0; col < kTilesX; ++col) {
+            const unsigned t = row*kTilesX + col;
+            visit_pair(pass, unit++, t, t+kTilesX, true);
           }
         }
-        for (uint32_t d = 0u; d < 13u; ++d, ++uidx) {
-          const uint32_t t0 = 14u * kTilesX + d * 2u;
-          const uint32_t t1 = t0 + 1u;
-          if (!tr.tile_vis[t0] || !tr.tile_vis[t1]) continue;
-          const uint32_t qt = (pass == 0u) ? tr.tile_qmain[t0] : tr.tile_qalt[t0];
-          if (pass == 1u && (tr.tile_walt[t0] <= 0.18f || qt == tr.tile_qmain[t0])) continue;
-          if ((qt & 1u) == 1u) process_s1_domino(qt, uidx, t0, t1);
-        }
+        for (unsigned t = 14*kTilesX; t < kNumTiles; t += 2) visit_pair(pass, unit++, t, t+1, true);
       }
     }
   }
@@ -4835,26 +5037,71 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
         break;
       }
       ++s2_vis_seen;
-      const int8_t *m_src = p2.tile_m16_q7 + static_cast<size_t>(tidx) * 672u;
-      const uint32_t qm = tr.tile_qmain[tidx];
+      int8_t *m_src = p2.tile_m16_q7 + static_cast<size_t>(tidx) * 672u;
+      uint32_t qm = tr.tile_qmain[tidx];
       const uint32_t qa = tr.tile_qalt[tidx];
-      const float wm = tr.tile_wmain[tidx];
+      const float wm = split.valid ? 1.f : tr.tile_wmain[tidx];
       const float wa = tr.tile_walt[tidx];
       const float wp = tr.tile_wprev[tidx];
 
       const uint32_t uidx0 = tidx * 2u + 0u;
       const uint32_t uidx1 = tidx * 2u + 1u;
 
+
+      if (split.valid && tr.tile_wmain[tidx] == 0.f) {
+        // A bisected word may have no usable single-capture decode. Write
+        // only the matching spatial samples to each parity slot, including
+        // W11 where both epochs otherwise occupy the same basis function.
+        uint8_t side[224];
+        const unsigned below = split_word(ps, tidx, split, side, qm);
+        if (below > 0 && below < 224) {
+          const float weight = wiener_llr_weight_exact(kAmpS2, 1.f, 0.f, tr.tile_nstd[tidx] * 1.15f);
+          for (unsigned half = 0; half < 2; ++half) {
+            const unsigned q = half ? split.bottom : split.top;
+            const unsigned gated = focus ? weak_modes(m_src, q & 1u, focus) : 0u;
+            for (unsigned sub = 0; sub < 2; ++sub) {
+              if (gated & (1u << sub)) continue;
+              const unsigned unit = uidx0 + sub;
+              UnitSlotI8 &sl = get_s2_ring_slot(ps.s2_ring, unit, q);
+              if (sl.decoded) { ++already_dec_frame; continue; }
+              sl.capture = capture;
+              const unsigned mode = sub ? 2u : q & 1u;
+              for (unsigned i = 0; i < 224; ++i) {
+                if (side[i] == half)
+                  accum_llr_s2_i8(sl.llr[i], weight, q7_i8_to_float(m_src[3*i+mode]));
+              }
+              if (sl.obs_count < 250u) ++sl.obs_count;
+              if (sl.obs_count > 1u || (half ? below : 224-below) >= 160u)
+                stage_converged_s2_224(sl, static_cast<uint16_t>(unit));
+            }
+          }
+          continue;
+        }
+      }
+      const unsigned gated = focus && wa < 0.05f ? weak_modes(m_src, qm & 1u, focus) : 0u;
+
+      if (kVideoAdaptive && est_tile_loc >= 60.f && wm > 0.87f && crc_rej && tr.tile_nstd[tidx] > 0.05f) {
+        int noise = 0, detail = 0;
+        for (unsigned i = 0; i < 224; ++i) {
+          noise += std::abs(m_src[3*i+1-(qm&1u)]);
+          detail += std::abs(m_src[3*i+2]);
+        }
+        if (noise > 224 * 8 && detail > 224 * 14) integrate_fine(lin_q12, width, height, tr, ps, tidx, m_src);
+      }
       // 1. Sub-0 (uidx0 = tidx*2+0): W_01 on even fseq, W_10 on odd fseq — 0% cross-talk even on 50/50 straddles!
-      {
+      if (!(gated & 1u)) {
         auto decode_sub0_phase = [&](uint32_t qt, float w_self, uint32_t q_other, float w_other, float w_ghost) noexcept {
           UnitSlotI8 &slot = get_s2_ring_slot(ps.s2_ring, uidx0, qt);
+          if (!slot.decoded) slot.capture = capture;
           if (slot.decoded) { ++already_dec_frame; return; }
           const uint32_t par = qt & 1u;
           const float same_par_interf = (((q_other & 1u) == par) ? w_other : 0.0f);
           const float w_llr = wiener_llr_weight_exact(kAmpS2, w_self, same_par_interf, tr.tile_nstd[tidx] * 1.15f);
+          int8_t corrected[224];
+          const bool equalize = kVideoAdaptive && w_self > 0.87f && (slot.obs_count || crc_rej > 0);
+          if (equalize) cancel_leakage(ps.tile_q4_q5 + tidx*224u, m_src, tidx, par, corrected);
           for (uint32_t q_i = 0u; q_i < 224u; ++q_i) {
-            const float obs = q7_i8_to_float(m_src[q_i * 3u + par]);
+            const float obs = q7_i8_to_float(equalize ? corrected[q_i] : m_src[q_i * 3u + par]);
             accum_llr_s2_i8(slot.llr[q_i], w_llr, obs);
             if ((q_i & 31u) == 0u) {
               accum_shell_snr(4u, w_self * kAmpS2, obs, tr.tile_nstd[tidx] * 1.15f, kAmpS2 * same_par_interf);
@@ -4872,8 +5119,9 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
       }
 
       // 2. Sub-1 (uidx1 = tidx*2+1): W_11 (16 B H16 on data tiles, 8 B B8 on boot tiles) with Forward & Ghost Hard SIC!
-      {
+      if (!(gated & 2u)) {
         UnitSlotI8 &slot1_m = get_s2_ring_slot(ps.s2_ring, uidx1, qm);
+        if (!slot1_m.decoded) slot1_m.capture = capture;
         if (slot1_m.decoded) {
           ++already_dec_frame;
         } else {
@@ -4893,6 +5141,7 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
 
           if ((dec_ok || slot1_m.decoded) && wa > 0.18f && qa != slot1_m.fseq) {
             UnitSlotI8 &slot1_a = get_s2_ring_slot(ps.s2_ring, uidx1, qa);
+            if (!slot1_a.decoded) slot1_a.capture = capture;
             if (!slot1_a.decoded) {
               const float w_llr_a = wiener_llr_weight_exact(kAmpS2, wa, wp, tr.tile_nstd[tidx] * 1.2f);
               for (uint32_t q_i = 0u; q_i < 224u; ++q_i) {
@@ -4971,7 +5220,7 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
   std::memcpy(ps.prev_tile_q4_q5, ps.tile_q4_q5, sizeof(ps.tile_q4_q5));
   std::memcpy(ps.prev_tile_half_dc_q8, ps.tile_half_dc_q8, sizeof(ps.tile_half_dc_q8));
   for (uint32_t t = 0u; t < kNumTiles; ++t) {
-    ps.prev_tile_valid[t]    = tr.tile_vis[t];
+    ps.prev_tile_valid[t]    = coarse_visible(t);
     ps.prev_tile_qmain[t]    = static_cast<uint32_t>((static_cast<int>(tr.tile_qmain[t]) + frame_q_shift) & 4095);
     ps.prev_tile_qalt[t]     = static_cast<uint32_t>((static_cast<int>(tr.tile_qalt[t])  + frame_q_shift) & 4095);
     ps.prev_tile_wmain_q8[t] = static_cast<uint8_t>(std::clamp(fast_round_i32(tr.tile_wmain[t] * 255.0f), 0, 255));
@@ -4997,7 +5246,7 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
       }
     }
     for (uint32_t u = 0u; u < 3u; ++u) {
-      UnitSlotI16 tmp[4];
+      UnitSlotI16 tmp[4]{};
       for (uint32_t k = 0u; k < 4u; ++k) tmp[k].fseq = 0xFFFFFFFFu;
       for (uint32_t k = 0u; k < 4u; ++k) {
         UnitSlotI16 &s = ps.sm1_ring[u * 4u + k];
@@ -5017,6 +5266,7 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
     if (rk == 2u) {
       UnitSlotI8 &sl = get_s2_ring_slot(ps.s2_ring, uidx, qf);
       if (!sl.decoded) {
+        sl.capture = capture;
         sl.decoded = 1u;
         airgap::inner::encode_bobcat_packed_bits28(receiver->plans, prof, raw38, sl.tx_bits);
         if (sl.obs_count >= 2u) ++mrc_combines;
@@ -5024,6 +5274,7 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
     } else if (rk == 4u) {
       UnitSlotI16 &sl = get_sm1_ring_slot_i16(ps.sm1_ring, uidx, qf);
       if (!sl.decoded) {
+        sl.capture = capture;
         sl.decoded = 1u;
         airgap::inner::encode_bobcat_packed_bits28(receiver->plans, prof, raw38, sl.tx_bits);
         if (sl.obs_count >= 2u) ++mrc_combines;
@@ -5032,6 +5283,7 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
       UnitSlotI16 *ring = (rk == 0u) ? ps.s0_ring : ((rk == 1u) ? ps.s1_ring : ps.far_ring);
       UnitSlotI16 &sl = get_ring_slot_i16(ring, uidx, qf);
       if (!sl.decoded) {
+        sl.capture = capture;
         sl.decoded = 1u;
         airgap::inner::encode_bobcat_packed_bits28(receiver->plans, prof, raw38, sl.tx_bits);
         if (sl.obs_count >= 2u) ++mrc_combines;
@@ -5119,7 +5371,7 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
 
   // A long jump is harmless when no decoded slots were reused. Fresh
   // descriptor plus stale slots requires a clean optical restart.
-  if (distant_reference && already_dec_frame) descriptor_conflict = true;
+  if (stale_descriptor(distant_reference, already_dec_frame)) descriptor_conflict = true;
   const bool hold_capture = descriptor_conflict || (ps.require_descriptor && !descriptor_seen);
   if (descriptor_conflict && !had_fountain) {
     // A cold exposure spanning two transfers must not select one by scan order.
@@ -5358,15 +5610,7 @@ __attribute__((noinline)) airgap_status_t ingest_continuous_frame(
 #endif
   dg.frames_locked++;
 
-  if (hold_capture) {
-    // Discard optical history and uncommitted slices only. Wirehair progress
-    // survives. A far-field link can need two captures for a fresh bootstrap.
-    BootFarHalfSlot halves[4];
-    if (!descriptor_conflict) std::memcpy(halves, ps.bootfar_ring, sizeof(halves));
-    reset_continuous_receiver(receiver);
-    if (!descriptor_conflict) std::memcpy(ps.bootfar_ring, halves, sizeof(halves));
-  }
-  ps.require_descriptor = hold_capture;
+  finish_optical_capture(receiver, ps, hold_capture, descriptor_conflict);
   if (out_stats != nullptr) *out_stats = stats;
   if (receiver->corrupt_payload) return AIRGAP_ERR_CORRUPT_PAYLOAD;
   return receiver->transfer_complete ? AIRGAP_COMPLETE : AIRGAP_NEED_MORE;

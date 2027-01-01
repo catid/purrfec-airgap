@@ -87,28 +87,28 @@ static int run_bench() {
   };
 
   for (uint32_t i = 0u; i < 2u; ++i) {
-    airgap_config_t cfg = airgap::default_config(profs[i], AIRGAP_BACKEND_AUTO);
+    airgap_sender_config_t cfg = airgap::sender_config(profs[i], AIRGAP_BACKEND_AUTO);
     cfg.max_camera_width = AIRGAP_DEFAULT_WIDTH;
     cfg.max_camera_height = AIRGAP_DEFAULT_HEIGHT;
     cfg.max_transfer_bytes = 262144u;
 
+    auto rcfg = airgap::receiver_config(cfg);
     size_t sws_n = 0u, rws_n = 0u;
     if (airgap_sender_workspace_size(&cfg, payload.size(), &sws_n) != AIRGAP_OK) return 1;
-    if (airgap_receiver_workspace_size(&cfg, &rws_n) != AIRGAP_OK) return 1;
+    if (airgap_receiver_workspace_size(&rcfg, &rws_n) != AIRGAP_OK) return 1;
     AlignedBuf sws(sws_n), rws(rws_n);
     airgap::SenderView tx;
     airgap::ReceiverView rx;
     if (tx.init(cfg, payload, "bench.bin", sws.span()) != AIRGAP_OK) return 1;
-    if (rx.init(cfg, rws.span()) != AIRGAP_OK) return 1;
+    if (rx.init(airgap::receiver_config(cfg), rws.span()) != AIRGAP_OK) return 1;
 
     std::vector<uint8_t> rgba(static_cast<size_t>(AIRGAP_DEFAULT_WIDTH) * AIRGAP_DEFAULT_HEIGHT * 4u);
     const auto t0 = std::chrono::steady_clock::now();
     uint32_t frames = 0u;
     airgap_status_t st = AIRGAP_NEED_MORE;
     for (uint32_t f = 0u; f < 64u && st != AIRGAP_COMPLETE; ++f) {
-      if (tx.render_frame(f, AIRGAP_PIXFMT_RGBA8, rgba, AIRGAP_DEFAULT_WIDTH * 4u) != AIRGAP_OK) return 1;
-      st = rx.ingest_frame(AIRGAP_PIXFMT_RGBA8, rgba.data(),
-                           AIRGAP_DEFAULT_WIDTH, AIRGAP_DEFAULT_HEIGHT, AIRGAP_DEFAULT_WIDTH * 4u);
+      if (tx.render_frame(f, airgap::canvas(AIRGAP_PIXFMT_RGBA32, rgba, AIRGAP_DEFAULT_WIDTH * 4u)) != AIRGAP_OK) return 1;
+      st = rx.push_frame(airgap::image(AIRGAP_PIXFMT_RGBA32, rgba.data(), AIRGAP_DEFAULT_WIDTH, AIRGAP_DEFAULT_HEIGHT, AIRGAP_DEFAULT_WIDTH * 4u));
       ++frames;
     }
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
@@ -147,7 +147,7 @@ int main(int argc, char **argv) {
       return 1;
     }
     std::vector<uint8_t> data((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
-    airgap_config_t cfg = airgap::default_config(prof, AIRGAP_BACKEND_AUTO);
+    airgap_sender_config_t cfg = airgap::sender_config(prof, AIRGAP_BACKEND_AUTO);
     cfg.max_transfer_bytes = std::max<uint64_t>(1048576ULL, data.size());
 
     size_t sws_n = 0u;
@@ -166,7 +166,7 @@ int main(int argc, char **argv) {
     std::filesystem::create_directories(out_dir);
     std::vector<uint8_t> rgb(static_cast<size_t>(AIRGAP_DEFAULT_WIDTH) * AIRGAP_DEFAULT_HEIGHT * 3u);
     for (uint32_t f = 0u; f < total_frames; ++f) {
-      if (sender.render_frame(f, AIRGAP_PIXFMT_RGB8, rgb, AIRGAP_DEFAULT_WIDTH * 3u) != AIRGAP_OK) return 1;
+      if (sender.render_frame(f, airgap::canvas(AIRGAP_PIXFMT_RGB24, rgb, AIRGAP_DEFAULT_WIDTH * 3u)) != AIRGAP_OK) return 1;
       char fname[64];
       std::snprintf(fname, sizeof(fname), "/frame_%05u.ppm", f);
       if (!write_ppm(out_dir + fname, AIRGAP_DEFAULT_WIDTH, AIRGAP_DEFAULT_HEIGHT, rgb.data())) return 1;
@@ -188,7 +188,7 @@ int main(int argc, char **argv) {
       return 1;
     }
 
-    airgap_config_t cfg = airgap::default_config();
+    auto cfg = airgap::receiver_config();
     cfg.max_camera_width = 4096u;
     cfg.max_camera_height = 4096u;
     cfg.max_transfer_bytes = AIRGAP_MAX_TRANSFER_BYTES;
@@ -204,7 +204,7 @@ int main(int argc, char **argv) {
     for (const auto &fp : files) {
       uint32_t w = 0u, h = 0u;
       if (!read_ppm(fp, w, h, rgb)) continue;
-      st = receiver.ingest_frame(AIRGAP_PIXFMT_RGB8, rgb.data(), w, h, static_cast<size_t>(w) * 3u);
+      st = receiver.push_frame(airgap::image(AIRGAP_PIXFMT_RGB24, rgb.data(), w, h, static_cast<size_t>(w) * 3u));
       if (st == AIRGAP_COMPLETE || st < 0) break;
     }
     if (st != AIRGAP_COMPLETE) {

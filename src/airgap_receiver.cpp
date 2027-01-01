@@ -98,7 +98,7 @@ struct ReceiverLayout {
   size_t total_bytes;
 };
 
-static bool compute_receiver_layout(const airgap_config_t *cfg, ReceiverLayout *L) noexcept {
+static bool compute_receiver_layout(const airgap_receiver_config_t *cfg, ReceiverLayout *L) noexcept {
   std::memset(L, 0, sizeof(*L));
   L->off_hdr = 0u;
   size_t cur = align_up_64(sizeof(airgap_receiver_t));
@@ -342,9 +342,10 @@ bool push_verified_fountain_packets(
 extern "C" {
 
 airgap_status_t airgap_receiver_workspace_size(
-    const airgap_config_t *cfg, size_t *out_bytes) {
-  if (cfg == nullptr || out_bytes == nullptr) return AIRGAP_ERR_INVALID_ARG;
-  if (cfg->abi_version != AIRGAP_ABI_VERSION || cfg->struct_size != sizeof(airgap_config_t)) {
+    const airgap_receiver_config_t *cfg, size_t *out_bytes) {
+  if (cfg == nullptr || out_bytes == nullptr ||
+      airgap::internal::spans_overlap(cfg, sizeof(*cfg), out_bytes, sizeof(*out_bytes))) return AIRGAP_ERR_INVALID_ARG;
+  if (cfg->abi_version != AIRGAP_ABI_VERSION || cfg->struct_size != sizeof(airgap_receiver_config_t)) {
     return AIRGAP_ERR_ABI_MISMATCH;
   }
   if (!airgap::internal::validate_config(cfg)) return AIRGAP_ERR_INVALID_ARG;
@@ -358,16 +359,18 @@ airgap_status_t airgap_receiver_workspace_size(
 }
 
 airgap_status_t airgap_receiver_init(
-    const airgap_config_t *cfg,
+    const airgap_receiver_config_t *cfg,
     void *workspace,
     size_t workspace_bytes,
     airgap_receiver_t **out_receiver) {
   if (cfg == nullptr || workspace == nullptr || out_receiver == nullptr ||
+      airgap::internal::spans_overlap(cfg, sizeof(*cfg), out_receiver, sizeof(*out_receiver)) ||
+
       airgap::internal::spans_overlap(workspace, workspace_bytes, out_receiver, sizeof(*out_receiver))) {
     return AIRGAP_ERR_INVALID_ARG;
   }
   *out_receiver = nullptr;
-  if (cfg->abi_version != AIRGAP_ABI_VERSION || cfg->struct_size != sizeof(airgap_config_t)) {
+  if (cfg->abi_version != AIRGAP_ABI_VERSION || cfg->struct_size != sizeof(airgap_receiver_config_t)) {
     return AIRGAP_ERR_ABI_MISMATCH;
   }
   if (!airgap::internal::validate_config(cfg)) return AIRGAP_ERR_INVALID_ARG;
@@ -386,7 +389,7 @@ airgap_status_t airgap_receiver_init(
 
   if (!airgap::inner::inner_workspace_supported()) return AIRGAP_ERR_ABI_MISMATCH;
 
-  const airgap_config_t cfg_snap = *cfg;
+  const airgap_receiver_config_t cfg_snap = *cfg;
   auto *base = static_cast<uint8_t *>(workspace);
   auto *r = reinterpret_cast<airgap_receiver_t *>(base + L.off_hdr);
   std::memset(r, 0, sizeof(*r));
@@ -430,31 +433,26 @@ airgap_status_t airgap_receiver_reset(airgap_receiver_t *receiver) {
   return AIRGAP_OK;
 }
 
-airgap_status_t airgap_receiver_ingest_frame(
+airgap_status_t airgap_receiver_push_frame(
     airgap_receiver_t *receiver,
-    uint32_t pixfmt,
-    const void *pixels,
-    uint32_t width,
-    uint32_t height,
-    size_t stride_bytes,
+    const airgap_image_t *v, const airgap_frame_meta_t *meta,
     airgap_frame_stats_t *out_stats) {
-  if (receiver == nullptr || pixels == nullptr ||
+  if (receiver == nullptr || v == nullptr ||
       receiver->magic != airgap::internal::kReceiverMagic) {
     return AIRGAP_ERR_INVALID_ARG;
   }
-  size_t px_span = 0u;
-  if (width < 160u || height < 120u ||
-      width > receiver->cfg.max_camera_width ||
-      height > receiver->cfg.max_camera_height ||
-      !airgap::internal::validate_image_extent(pixfmt, width, height, stride_bytes, &px_span)) {
-    return AIRGAP_ERR_INVALID_ARG;
+  const auto status = airgap::internal::validate_view(v, {receiver,receiver->ws_bytes},
+      {out_stats,sizeof(*out_stats)}, meta);
+  if (status != AIRGAP_OK) return status;
+  const uint32_t width=v->width, height=v->height, pixfmt=v->format;
+  const auto *pixels=v->data;
+  const auto stride_bytes=v->stride_bytes;
+  if (width < 160u || height < 120u || width > receiver->cfg.max_camera_width ||
+      height > receiver->cfg.max_camera_height) return AIRGAP_ERR_INVALID_ARG;
+  if (meta && (meta->flags & AIRGAP_FRAME_DISCONTINUITY)) {
+    airgap::internal::reset_continuous_receiver(receiver);
+    receiver->last_rx_locked = receiver->has_last_diag_fseq = receiver->has_snr_ema = false;
   }
-  if (airgap::internal::spans_overlap(receiver, receiver->ws_bytes, pixels, px_span) ||
-      (out_stats != nullptr &&
-       airgap::internal::spans_overlap(receiver, receiver->ws_bytes, out_stats, sizeof(*out_stats)))) {
-    return AIRGAP_ERR_INVALID_ARG;
-  }
-
   receiver->diag.frames_ingested++;
   if (receiver->corrupt_payload) return AIRGAP_ERR_CORRUPT_PAYLOAD;
   if (receiver->transfer_complete) {
@@ -462,7 +460,7 @@ airgap_status_t airgap_receiver_ingest_frame(
       airgap_frame_stats_t st{};
       st.unique_blocks_collected = receiver->unique_blocks;
       st.blocks_needed = receiver->total_blocks;
-      st.transfer_complete = 1u;
+      st.manifest_ready = st.transfer_complete = 1u;
       st.detected_display_profile = receiver->latched_display_profile;
       st.measured_px_per_tile = receiver->last_measured_px_per_tile;
       st.mean_pilot_snr_db = receiver->ema_pilot_snr_db;
@@ -471,8 +469,22 @@ airgap_status_t airgap_receiver_ingest_frame(
     return AIRGAP_COMPLETE;
   }
 
-  return airgap::internal::ingest_continuous_frame(
+  const auto result = airgap::internal::ingest_continuous_frame(
       receiver, pixfmt, pixels, width, height, stride_bytes, out_stats);
+  if (out_stats && result >= 0) {
+    out_stats->manifest_ready = receiver->transfer_complete;
+    const auto &d = receiver->diag;
+    uint32_t hints = 0;
+    if (!receiver->last_rx_locked) hints |= AIRGAP_GUIDANCE_NO_LOCK;
+    else {
+      if (out_stats->measured_px_per_tile < 16) hints |= AIRGAP_GUIDANCE_TOO_FAR;
+      if (d.tiles_glared) hints |= AIRGAP_GUIDANCE_GLARE;
+      if (d.tiles_cropped) hints |= AIRGAP_GUIDANCE_CROPPED;
+      if (!out_stats->units_decoded_this_frame) hints |= AIRGAP_GUIDANCE_HOLD_STEADY;
+    }
+    out_stats->guidance_flags = receiver->transfer_complete ? 0 : hints;
+  }
+  return result;
 }
 
 airgap_status_t airgap_receiver_manifest(
@@ -496,6 +508,7 @@ airgap_status_t airgap_receiver_copy_payload(
     size_t *out_bytes) {
   if (receiver == nullptr || out_bytes == nullptr ||
       receiver->magic != airgap::internal::kReceiverMagic ||
+      airgap::internal::spans_overlap(out_payload, capacity_bytes, out_bytes, sizeof(*out_bytes)) ||
       airgap::internal::spans_overlap(receiver, receiver->ws_bytes, out_bytes, sizeof(*out_bytes))) {
     return AIRGAP_ERR_INVALID_ARG;
   }

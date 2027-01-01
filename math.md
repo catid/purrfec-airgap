@@ -61,7 +61,7 @@ z=\frac{C_{e_*r_*}}{\sqrt{10^{-6}+\sum_h P_{hr_*}^2}}
 
 With 16 equal, aligned responses, $`z`$ approaches 4. With one nonzero response it is at most 1, even if that response is enormous.
 
-With confirmed prior timing and $`n\ge16`$, the short search covers groups $`e_{\rm last}-2`$ through $`e_{\rm last}+12`$ modulo 512. It requires $`z\ge\min(4.35,0.72\sqrt n)`$. Failure, or lack of a valid starting point, triggers a search over all 512 groups.
+With confirmed previous timing and $`n\ge16`$, the short search covers groups $`e_{\rm last}-2`$ through $`e_{\rm last}+12`$ modulo 512. It requires $`z\ge\min(4.35,0.72\sqrt n)`$. Failure, or lack of a valid starting point, triggers a search over all 512 groups.
 
 #### What other tests does the winner have to pass?
 

@@ -1,3 +1,4 @@
+template<class T> static const T *address(const T &value) { return &value; }
 /*
  * purrfec-airgap (AIRGAP_1.0) — 12-Scenario Ray-Traced Optical Channel Torture & 64/64 Blind Matrix Suite
  * Copyright (c) 2026 Christopher A. Taylor.  All rights reserved.
@@ -101,7 +102,7 @@ struct DisplayFrameCache {
       }
     }
 
-    CHECK(sender.render_frame(fseq, AIRGAP_PIXFMT_RGB8, rgb[slot], AIRGAP_DEFAULT_WIDTH * 3u) == AIRGAP_OK);
+    CHECK(sender.render_frame(fseq, airgap::canvas(AIRGAP_PIXFMT_RGB24, rgb[slot], AIRGAP_DEFAULT_WIDTH * 3u)) == AIRGAP_OK);
     const size_t n = rgb[slot].size();
     for (size_t i = 0; i < n; ++i) {
       rad[slot][i] = eotf_lut[rgb[slot][i]];
@@ -294,10 +295,10 @@ static SimStats run_optical_scenario(const OpticalProfile &prof, uint32_t max_ca
   std::vector<uint8_t> payload(prof.file_bytes);
   for (auto &b : payload) b = static_cast<uint8_t>(splitmix(rng) & 0xFFu);
 
-  airgap_config_t scfg = airgap::default_config(prof.display_profile, AIRGAP_BACKEND_AUTO);
+  airgap_sender_config_t scfg = airgap::sender_config(prof.display_profile, AIRGAP_BACKEND_AUTO);
   scfg.max_transfer_bytes = static_cast<uint32_t>(std::max<size_t>(131072u, prof.file_bytes * 2u));
 
-  airgap_config_t rcfg = airgap::default_config(AIRGAP_DISPLAY_UNIVERSAL, AIRGAP_BACKEND_AUTO);
+  airgap_receiver_config_t rcfg = airgap::receiver_config(AIRGAP_BACKEND_AUTO);
   rcfg.max_camera_width = prof.cam_w;
   rcfg.max_camera_height = prof.cam_h;
   rcfg.max_transfer_bytes = scfg.max_transfer_bytes;
@@ -340,8 +341,7 @@ static SimStats run_optical_scenario(const OpticalProfile &prof, uint32_t max_ca
             : static_cast<uint8_t>(splitmix(rng) & 0xFFu);
       }
       airgap_frame_stats_t fstats{};
-      const airgap_status_t bst = receiver.ingest_frame(
-          AIRGAP_PIXFMT_RGB8, cam_rgb.data(), prof.cam_w, prof.cam_h, prof.cam_w * 3u, &fstats);
+      const airgap_status_t bst = receiver.push_frame(airgap::image(AIRGAP_PIXFMT_RGB24, cam_rgb.data(), prof.cam_w, prof.cam_h, prof.cam_w * 3u), &fstats);
       CHECK(bst == AIRGAP_NEED_MORE);
       CHECK(fstats.units_decoded_this_frame == 0u);
       t_cursor += prof.frame_step;
@@ -427,8 +427,7 @@ static SimStats run_optical_scenario(const OpticalProfile &prof, uint32_t max_ca
     }
 
     airgap_frame_stats_t fstats{};
-    const airgap_status_t st = receiver.ingest_frame(
-        AIRGAP_PIXFMT_RGB8, cam_rgb.data(), prof.cam_w, prof.cam_h, prof.cam_w * 3u, &fstats);
+    const airgap_status_t st = receiver.push_frame(airgap::image(AIRGAP_PIXFMT_RGB24, cam_rgb.data(), prof.cam_w, prof.cam_h, prof.cam_w * 3u), &fstats);
     CHECK(st == AIRGAP_NEED_MORE || st == AIRGAP_COMPLETE);
 
     out.captures_used = cap + 1u;
@@ -484,13 +483,13 @@ static void run_scenario_10_two_laptop_duplex_handshake() {
     std::vector<uint8_t> payload(file_bytes);
     for (auto &b : payload) b = static_cast<uint8_t>(splitmix(rng) & 0xFFu);
 
-    airgap_config_t scfg = airgap::default_config(dp, AIRGAP_BACKEND_AUTO);
+    airgap_sender_config_t scfg = airgap::sender_config(dp, AIRGAP_BACKEND_AUTO);
     scfg.flags = AIRGAP_FLAG_ENABLE_BEACON_RX;
     scfg.max_camera_width = 640u;
     scfg.max_camera_height = 360u;
     scfg.max_transfer_bytes = 131072u;
 
-    airgap_config_t rcfg = airgap::default_config(AIRGAP_DISPLAY_UNIVERSAL, AIRGAP_BACKEND_AUTO);
+    airgap_receiver_config_t rcfg = airgap::receiver_config(AIRGAP_BACKEND_AUTO);
     rcfg.max_camera_width = 1920u;
     rcfg.max_camera_height = 1080u;
     rcfg.max_transfer_bytes = 131072u;
@@ -533,7 +532,7 @@ static void run_scenario_10_two_laptop_duplex_handshake() {
     bool sender_auto_stopped = false;
 
     for (uint32_t f = 0u; f < 32u && !sender_auto_stopped; ++f) {
-      CHECK(sender.render_frame(f, AIRGAP_PIXFMT_RGB8, tx_rgb, AIRGAP_DEFAULT_WIDTH * 3u) == AIRGAP_OK);
+      CHECK(sender.render_frame(f, airgap::canvas(AIRGAP_PIXFMT_RGB24, tx_rgb, AIRGAP_DEFAULT_WIDTH * 3u)) == AIRGAP_OK);
       ++frames_sent;
       for (size_t i = 0; i < tx_rgb.size(); ++i) tx_rad[i] = eotf_lut[tx_rgb[i]];
 
@@ -564,13 +563,12 @@ static void run_scenario_10_two_laptop_duplex_handshake() {
       }
 
       airgap_frame_stats_t fstats{};
-      (void)receiver.ingest_frame(AIRGAP_PIXFMT_RGB8, cam_rgb.data(), w.cam_w, w.cam_h, w.cam_w * 3u, &fstats);
+      (void)receiver.push_frame(airgap::image(AIRGAP_PIXFMT_RGB24, cam_rgb.data(), w.cam_w, w.cam_h, w.cam_w * 3u), &fstats);
 
       // Laptop B renders its dual-bullseye SipHash-2-4 return beacon; Laptop A views it shrunk to 55% + sigma=1.15 blur + 1.8 DN noise!
       airgap_beacon_state_t bstate{};
       CHECK(receiver.feedback(bstate) == AIRGAP_OK);
-      CHECK(airgap_beacon_render(&bstate, AIRGAP_PIXFMT_RGB8, 640u, 360u,
-                                 beacon_disp.data(), 640u * 3u, beacon_disp.size()) == AIRGAP_OK);
+      CHECK(airgap_beacon_render(&bstate, address(airgap_target_t{AIRGAP_PIXFMT_RGB24, int(640u), int(360u), 0, beacon_disp.data(), 640u * 3u, nullptr, 0, nullptr, 0, beacon_disp.size(), 0, 0})) == AIRGAP_OK);
       std::fill(beacon_lin.begin(), beacon_lin.end(), 0.06f);
       for (uint32_t v = 0u; v < 360u; ++v) {
         for (uint32_t u = 0u; u < 640u; ++u) {
@@ -594,8 +592,7 @@ static void run_scenario_10_two_laptop_duplex_handshake() {
       }
 
       airgap_sender_feedback_result_t sfb{};
-      const airgap_status_t bst = sender.ingest_beacon(
-          AIRGAP_PIXFMT_RGB8, beacon_cam.data(), 640u, 360u, 640u * 3u, &sfb);
+      const airgap_status_t bst = sender.push_beacon(airgap::image(AIRGAP_PIXFMT_RGB24, beacon_cam.data(), 640u, 360u, 640u * 3u), &sfb);
       if (sfb.beacon_detected != 0u) ++beacons_detected;
       if (bst == AIRGAP_COMPLETE) {
         CHECK(sfb.peer_display_profile == static_cast<uint32_t>(dp));
@@ -782,9 +779,9 @@ static void run_scenario_11_continuous_fade_valcd_and_h0() {
     std::vector<uint8_t> payload(file_bytes);
     for (auto &b : payload) b = static_cast<uint8_t>(splitmix(rng) & 0xFFu);
 
-    airgap_config_t scfg = airgap::default_config(AIRGAP_DISPLAY_UNIVERSAL, AIRGAP_BACKEND_AUTO);
+    airgap_sender_config_t scfg = airgap::sender_config(AIRGAP_DISPLAY_UNIVERSAL, AIRGAP_BACKEND_AUTO);
     scfg.max_transfer_bytes = 131072u;
-    airgap_config_t rcfg = airgap::default_config(AIRGAP_DISPLAY_UNIVERSAL, AIRGAP_BACKEND_AUTO);
+    airgap_receiver_config_t rcfg = airgap::receiver_config(AIRGAP_BACKEND_AUTO);
     rcfg.max_camera_width = 1920u;
     rcfg.max_camera_height = 1080u;
     rcfg.max_transfer_bytes = 131072u;
@@ -830,8 +827,7 @@ static void run_scenario_11_continuous_fade_valcd_and_h0() {
           pair_rad.data(), warp, 0.35, 0.04, 0.92, 2.2, 1.2, rng, sensor_lin, psf_tmp, cam_rgb);
 
       airgap_frame_stats_t fstats{};
-      const airgap_status_t st = receiver.ingest_frame(
-          AIRGAP_PIXFMT_RGB8, cam_rgb.data(), 1920u, 1080u, 1920u * 3u, &fstats);
+      const airgap_status_t st = receiver.push_frame(airgap::image(AIRGAP_PIXFMT_RGB24, cam_rgb.data(), 1920u, 1080u, 1920u * 3u), &fstats);
       CHECK(st == AIRGAP_NEED_MORE || st == AIRGAP_COMPLETE);
       caps_used = cap + 1u;
       sic_cnt += fstats.units_sic_assisted;
@@ -856,9 +852,9 @@ static void run_scenario_11_continuous_fade_valcd_and_h0() {
     std::vector<uint8_t> payload(file_bytes);
     for (auto &b : payload) b = static_cast<uint8_t>(splitmix(rng) & 0xFFu);
 
-    airgap_config_t scfg = airgap::default_config();
+    airgap_sender_config_t scfg = airgap::sender_config();
     scfg.max_transfer_bytes = 131072u;
-    airgap_config_t rcfg = airgap::default_config();
+    airgap_receiver_config_t rcfg = airgap::receiver_config();
     rcfg.max_camera_width = 1920u;
     rcfg.max_camera_height = 1080u;
     rcfg.max_transfer_bytes = 131072u;
@@ -891,7 +887,7 @@ static void run_scenario_11_continuous_fade_valcd_and_h0() {
           cam_rgb[i] = static_cast<uint8_t>(splitmix(rng) & 0xFFu);
         }
         airgap_frame_stats_t h0_st{};
-        CHECK(receiver.ingest_frame(AIRGAP_PIXFMT_RGB8, cam_rgb.data(), 960u, 540u, 960u * 3u, &h0_st) == AIRGAP_NEED_MORE);
+        CHECK(receiver.push_frame(airgap::image(AIRGAP_PIXFMT_RGB24, cam_rgb.data(), 960u, 540u, 960u * 3u), &h0_st) == AIRGAP_NEED_MORE);
         CHECK(h0_st.units_decoded_this_frame == 0u);
         continue;
       }
@@ -905,8 +901,7 @@ static void run_scenario_11_continuous_fade_valcd_and_h0() {
       render_camera_from_display_rad(
           pair_rad.data(), w, 0.45, 0.04, 0.92, 0.0, 1.2, rng, sensor_lin, psf_tmp, cam_rgb);
       airgap_frame_stats_t fstats{};
-      const airgap_status_t st = receiver.ingest_frame(
-          AIRGAP_PIXFMT_RGB8, cam_rgb.data(), w.cam_w, w.cam_h, w.cam_w * 3u, &fstats);
+      const airgap_status_t st = receiver.push_frame(airgap::image(AIRGAP_PIXFMT_RGB24, cam_rgb.data(), w.cam_w, w.cam_h, w.cam_w * 3u), &fstats);
       CHECK(st == AIRGAP_NEED_MORE || st == AIRGAP_COMPLETE);
       if (cap == 5u) blocks_far = fstats.unique_blocks_collected;
       if (cap == 39u) blocks_mid = fstats.unique_blocks_collected;
@@ -924,7 +919,7 @@ static void run_scenario_11_continuous_fade_valcd_and_h0() {
 
   // 11C. 1,500-Frame Structured H0 Clutter False-Positive Gate (0 / 1,500 false accepts!)
   {
-    airgap_config_t rcfg = airgap::default_config();
+    airgap_receiver_config_t rcfg = airgap::receiver_config();
     rcfg.max_camera_width = 320u;
     rcfg.max_camera_height = 240u;
     rcfg.max_transfer_bytes = 65536u;
@@ -957,7 +952,7 @@ static void run_scenario_11_continuous_fade_valcd_and_h0() {
         }
       }
       airgap_frame_stats_t st{};
-      CHECK(receiver.ingest_frame(AIRGAP_PIXFMT_GRAY8, h0_gray.data(), 320u, 240u, 320u, &st) == AIRGAP_NEED_MORE);
+      CHECK(receiver.push_frame(airgap::image(AIRGAP_PIXFMT_GRAY8, h0_gray.data(), 320u, 240u, 320u), &st) == AIRGAP_NEED_MORE);
       false_units += st.units_decoded_this_frame;
     }
     CHECK(false_units == 0u);
@@ -998,9 +993,9 @@ static void run_scenario_12_continuous_64_condition_blind_matrix() {
       std::vector<uint8_t> payload(file_bytes);
       for (auto &b : payload) b = static_cast<uint8_t>(splitmix(rng) & 0xFFu);
 
-      airgap_config_t scfg = airgap::default_config();
+      airgap_sender_config_t scfg = airgap::sender_config();
       scfg.max_transfer_bytes = 131072u;
-      airgap_config_t rcfg = airgap::default_config();
+      airgap_receiver_config_t rcfg = airgap::receiver_config();
       rcfg.max_camera_width = std::max(320u, cam_w);
       rcfg.max_camera_height = std::max(240u, cam_h);
       rcfg.max_transfer_bytes = 131072u;
@@ -1043,8 +1038,7 @@ static void run_scenario_12_continuous_64_condition_blind_matrix() {
 
         render_camera_from_display_rad(
             pair_rad.data(), warp, psf, veil, ctr, cam_g, 1.1, rng, sensor_lin, psf_tmp, cam_rgb);
-        const airgap_status_t st = receiver.ingest_frame(
-            AIRGAP_PIXFMT_RGB8, cam_rgb.data(), cam_w, cam_h, cam_w * 3u);
+        const airgap_status_t st = receiver.push_frame(airgap::image(AIRGAP_PIXFMT_RGB24, cam_rgb.data(), cam_w, cam_h, cam_w * 3u));
         pairs_used = cap + 1u;
         if (st == AIRGAP_COMPLETE) {
           ok = true;

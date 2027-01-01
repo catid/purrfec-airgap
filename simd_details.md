@@ -259,7 +259,7 @@ Each history entry has eight bytes of bookkeeping, 28 bytes for 224 re-encoded s
 | `S-1`, `Sfar`, `S0` and `S1` | `(3 + 18 + 91 + 195) × 4` | 484 | 594,352 B |
 | `S2` | `780 × 2` | 260 | 405,600 B |
 
-That is 999,952 bytes for these arrays. The receiver also stores prior tile samples, bootstrap data and other state. For `S-1` the history follows the four-frame groups.
+That is 999,952 bytes for these arrays. The receiver also stores previous tile samples, bootstrap data and other state. For `S-1` the history follows the four-frame groups.
 
 For `S-1`, `Sfar` and `S0`, the [accumulator](src/airgap_continuous.cpp#L2579-L2587) rounds `16 × weight × observation`. It clips the update to ±8192 and the sum to ±30,000. [`S1`](src/airgap_continuous.cpp#L4680-L4700) uses the same limits but folds the scaling into an integer multiplier with ten fractional bits.
 
@@ -271,27 +271,28 @@ The [native audit](tests/audit_airgap.py) checks stack reports, object files and
 
 ## 7. What runs in the browser?
 
-The [build script](scripts/build_wasm.sh) links two freestanding modules with zero host imports. Each exports linear memory and 24 functions, comprising the 22 C API functions plus `malloc` and `free`. The [JavaScript binding](bindings/wasm/airgap.mjs) uses the latter to manage arenas, frame buffers and temporary results.
+The [build script](scripts/build_wasm.sh) links two standard modules and an optional relaxed SIMD128 module with zero host imports. Each exports linear memory and 25 functions, comprising the 23 C API functions plus `malloc` and `free`. The [JavaScript binding](bindings/wasm/airgap.mjs) uses the latter to manage arenas, frame buffers and temporary results.
 
 | File | Execution path |
 | --- | --- |
 | `purrfec_airgap_simd128.wasm` | Includes W3C SIMD128 kernels and the scalar implementation |
 | `purrfec_airgap_scalar.wasm` | Runs without SIMD128 |
+| `purrfec_airgap_relaxed_simd128.wasm` | Optional build for browsers supporting relaxed SIMD128 |
 
-The [app](web/app.mjs#L386) validates a small SIMD probe. At each location it tries SIMD128 first if supported, then scalar. It checks `../build/wasm/`, `../build_wasm/` and finally the directory containing `app.mjs`.
+The [loader](web/wasm_loader.mjs) checks `./wasm/`, `../build/wasm/`, `../build_wasm/` and finally the directory containing `app.mjs`. At each location it tries supported variants in order of preference, starting with relaxed SIMD128, then SIMD128 and finally scalar.
 
-After loading a module, the page asks a Web Worker to load the same URL. The worker has its own WebAssembly instance and receiver.
+After loading a module, the page sends the same module bytes to a Web Worker. The worker has its own WebAssembly instance and receiver.
 
 ### Which bytes move between threads?
 
 One 1280 × 720 RGBA frame holds `1280 × 720 × 4 = 3,686,400` bytes. The camera path uses `requestVideoFrameCallback` when available and otherwise deduplicates display ticks using `getVideoPlaybackQuality()` or `video.currentTime`. It keeps one worker request in flight. If the worker is still busy when a new camera frame arrives, the app skips that capture before reading the canvas.
 
-1. The main thread calls `drawImage` with a source rectangle, then `getImageData`. The returned image owns a fresh RGBA buffer.
-2. `postMessage` transfers ownership of that buffer to the [receiver worker](web/rx_worker.mjs). This handoff avoids copying the pixel array between threads.
-3. The worker calls `ingestFrame`. The binding copies the pixels into WASM linear memory, growing its reusable input buffer when necessary, and calls the C receiver.
+1. The main thread calls `drawImage` with a source rectangle. It transfers a `VideoFrame` snapshot of the canvas to the [receiver worker](web/rx_worker.mjs) when available.
+2. The worker copies the pixels into reusable storage. If that path is unavailable or the copy fails, the app transfers the RGBA buffer from `getImageData` instead.
+3. The worker calls `pushFrame`. The binding copies the pixels into WASM linear memory, growing its reusable input buffer when necessary, and calls the C receiver.
 4. The worker returns statistics, diagnostics and feedback. At completion it also returns the manifest and transfers the copied payload.
 
-The handoff needs no shared memory, but canvas readback and the copy into WASM still cost time. If the worker is unavailable, fails or misses its 1500 ms startup timeout, the app can decode on the main thread. The in-browser loopback always uses the main thread.
+The handoff needs no shared memory, but canvas readback and the copy into WASM still cost time. If the worker is unavailable, fails or misses its 15 s startup timeout, the app can decode on the main thread. The in-browser loopback always uses the main thread.
 
 ### Why does the camera resolution change?
 
@@ -324,7 +325,7 @@ This optimization changes the source rectangle passed to the canvas. Whether it 
 
 ### How do I tell where the time went?
 
-Choose **Copy Diagnostics** during camera reception and look for `cam.grabMs`, which covers the canvas draw and readback. The worker's `cam.wasmMs` times the binding's `ingestFrame` call, including its input copy. Neither number measures all the time from sensor exposure to a visible result.
+Choose **Copy Diagnostics** during camera reception and look for `cam.grabMs`, which covers the canvas draw and readback. The worker's `cam.wasmMs` times the binding's `pushFrame` call, including its input copy. Neither number measures all the time from sensor exposure to a visible result.
 
 `cam.lockedWasmMs` and `cam.unlockedWasmMs` track separate averages, split at four detected anchors. Check `worker.active`, `worker.fallback`, `worker.error` and `worker.droppedBusyFrames` alongside `cam.roi` and the actual frame dimensions. A fast locked average can coexist with expensive searches between locks.
 

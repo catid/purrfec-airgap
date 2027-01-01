@@ -49,10 +49,14 @@ export declare const AirgapBackend: {
 export type AirgapBackendValue = (typeof AirgapBackend)[keyof typeof AirgapBackend];
 
 export declare const AirgapPixelFormat: {
-  readonly RGBA8: 0;
-  readonly RGB8: 1;
-  readonly BGRA8: 2;
-  readonly GRAY8: 3;
+  readonly GRAY8: 0;
+  readonly RGB24: 1;
+  readonly BGR24: 2;
+  readonly RGBA32: 3;
+  readonly BGRA32: 4;
+  readonly NV12: 5;
+  readonly NV21: 6;
+  readonly I420: 7;
 };
 export type AirgapPixelFormatValue = (typeof AirgapPixelFormat)[keyof typeof AirgapPixelFormat];
 
@@ -125,6 +129,8 @@ export interface AirgapFrameStats {
   meanPilotSnrDb: number;
   measuredPxPerTile: number;
   cornersXY: Float64Array;
+  guidanceFlags: number;
+  manifestReady: boolean;
 }
 
 export interface AirgapBeaconState {
@@ -164,7 +170,7 @@ export interface AirgapSenderOptions {
 }
 
 export interface AirgapReceiverOptions {
-  flags?: AirgapFlagBits;
+  sessionEpoch?: number;
   backend?: AirgapBackendValue;
   maxCameraWidth?: number;
   maxCameraHeight?: number;
@@ -184,21 +190,22 @@ export interface AirgapWasmExports {
   airgap_active_backend(requested: number): number;
   airgap_backend_name(backend: number): number;
   airgap_backend_available(backend: number): number;
-  airgap_config_init(cfgPtr: number): void;
+  airgap_receiver_config_init(cfgPtr: number): void;
+  airgap_sender_config_init(cfgPtr: number): void;
   airgap_sender_workspace_size(cfgPtr: number, payloadBytes: number, outBytesPtr: number): number;
   airgap_sender_init(cfgPtr: number, payloadPtr: number, payloadBytes: number, filenamePtr: number, wsPtr: number, wsBytes: number, outSenderPtr: number): number;
   airgap_sender_manifest(senderPtr: number, outManifestPtr: number): number;
-  airgap_sender_render_frame(senderPtr: number, frameSeq: number, pixfmt: number, pixelsOutPtr: number, strideBytes: number, bufferBytes: number): number;
-  airgap_sender_ingest_beacon(senderPtr: number, pixfmt: number, pixelsPtr: number, width: number, height: number, strideBytes: number, outResultPtr: number): number;
+  airgap_sender_render_frame(senderPtr: number, frameSeq: number, targetPtr: number): number;
+  airgap_sender_push_beacon(senderPtr: number, imagePtr: number, outResultPtr: number): number;
   airgap_receiver_workspace_size(cfgPtr: number, outBytesPtr: number): number;
   airgap_receiver_init(cfgPtr: number, wsPtr: number, wsBytes: number, outReceiverPtr: number): number;
   airgap_receiver_reset(receiverPtr: number): number;
-  airgap_receiver_ingest_frame(receiverPtr: number, pixfmt: number, pixelsPtr: number, width: number, height: number, strideBytes: number, outStatsPtr: number): number;
+  airgap_receiver_push_frame(receiverPtr: number, imagePtr: number, metaPtr: number, outStatsPtr: number): number;
   airgap_receiver_manifest(receiverPtr: number, outManifestPtr: number): number;
   airgap_receiver_copy_payload(receiverPtr: number, outPayloadPtr: number, capacityBytes: number, outBytesPtr: number): number;
   airgap_receiver_feedback(receiverPtr: number, outBeaconPtr: number): number;
   airgap_receiver_diagnostics(receiverPtr: number, outDiagPtr: number): number;
-  airgap_beacon_render(beaconPtr: number, pixfmt: number, width: number, height: number, pixelsOutPtr: number, strideBytes: number, bufferBytes: number): number;
+  airgap_beacon_render(beaconPtr: number, targetPtr: number): number;
 }
 
 export declare class AirgapModule {
@@ -221,7 +228,7 @@ export declare class AirgapSender {
   readonly isDestroyed: boolean;
   manifest(): AirgapManifest;
   renderFrame(frameSeq: number, outRgba?: Uint8Array | null, pixfmt?: AirgapPixelFormatValue): Uint8Array;
-  ingestBeacon(pixels: Uint8Array, width: number, height: number, pixfmt?: AirgapPixelFormatValue, strideBytes?: number): AirgapSenderFeedbackResult;
+  pushBeacon(pixels: Uint8Array, width: number, height: number, pixfmt?: AirgapPixelFormatValue, strideBytes?: number): AirgapSenderFeedbackResult;
   destroy(): void;
   free(): void;
 }
@@ -230,7 +237,7 @@ export declare class AirgapReceiver {
   private constructor();
   readonly isDestroyed: boolean;
   reset(): void;
-  ingestFrame(pixels: Uint8Array, width: number, height: number, pixfmt?: AirgapPixelFormatValue, strideBytes?: number): AirgapFrameStats;
+  pushFrame(pixels: Uint8Array, width: number, height: number, pixfmt?: AirgapPixelFormatValue, strideBytes?: number, discontinuity?: boolean): AirgapFrameStats;
   feedback(): AirgapBeaconState;
   diagnostics(): AirgapReceiverDiagnostics;
   manifest(): AirgapManifest;
@@ -241,3 +248,8 @@ export declare class AirgapReceiver {
 
 export declare function sanitizeManifestFilename(raw?: string | null): string;
 export declare function loadAirgapWasm(source: BufferSource | Uint8Array | Response | string | URL): Promise<AirgapModule>;
+
+/** Return null from readBytes for a tier that is not installed. */
+export function loadAirgapWasmAuto(
+  readBytes: (filename: string) => ArrayBuffer | Uint8Array | null | PromiseLike<ArrayBuffer | Uint8Array | null>
+): Promise<{ tier: "relaxed_simd128" | "simd128" | "scalar"; codec: AirgapModule }>;

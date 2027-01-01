@@ -173,7 +173,7 @@ export function projectViewportOntoDisplay(cornersXY, frameW, frameH, diag = nul
 }
 
 /**
- * Evidence from locked captures, not animation ticks. A phase is a 12-bit
+ * Evidence from locked captures, not animation ticks. A timing slot is a 12-bit
  * cyclic address. Mixed exposures can report two phases or a placeholder,
  * so never infer a paused sender from one half of a changing pair.
  */
@@ -224,7 +224,7 @@ export class StuckSenderTracker {
     this.blocks = blocks;
     info.progressStalled = nowMs - this.recentBlocks[0] >= 3000;
     // Very sparse locks can establish a plateau before there is enough
-    // evidence to identify a single phase or even measure a recent rate.
+    // evidence to identify a single timing slot or even measure a recent rate.
     if (info.progressStalled) info.reason = "plateau";
     if (this.lastLockMs !== null && nowMs - this.lastLockMs > 3000) this.recent.length = 0;
     this.lastLockMs = nowMs;
@@ -252,7 +252,7 @@ export class StuckSenderTracker {
     if (single >= 0 && h.slice(0, -1).every(x => x.key === h[0].key) && key !== h[0].key) return info;
 
     // A short loss of lock, a stray header or an occasional mixed exposure
-    // need not erase the evidence. A new single phase clears the alert now.
+    // need not erase the evidence. A new single timing slot clears the alert now.
     if (single >= 0 && !diag.fseqDelta) {
       const hits = h.filter(x => x.single === single);
       // Accept occasional ambiguous labels during a pan only when all
@@ -323,16 +323,18 @@ export class VideoFramePacer {
     this.rvfcSeq++;
   }
 
-  poll(video, nowMs, workerBusy) {
+  poll(video, nowMs, workerBusy, result = {}) {
+    const callback = this.polledRvfc !== this.rvfcSeq;
     let count = 0;
-    try {
-      count = video?.getVideoPlaybackQuality?.()?.totalVideoFrames || 0;
-    } catch { /* A media stream may not support playback quality. */ }
+    if (callback || this.lastRvfcMs === null || nowMs - this.lastRvfcMs >= this.staleMs) {
+      try {
+        count = video?.getVideoPlaybackQuality?.()?.totalVideoFrames || 0;
+      } catch { /* A media stream may not support playback quality. */ }
+    }
     const time = video?.currentTime;
     const hasTime = Number.isFinite(time);
     const counted = count > 0 && count !== this.lastQualityFrames;
     const timed = hasTime && Math.abs(time - this.lastCurrentTime) > 1e-5;
-    const callback = this.polledRvfc !== this.rvfcSeq;
     let any = false;
     if (callback) {
       this.polledRvfc = this.rvfcSeq;
@@ -373,19 +375,24 @@ export class VideoFramePacer {
     }
 
     const cameraSeq = this.currentCameraSeq;
+    result.cameraSeq = cameraSeq;
+    result.shouldGrab = false;
+    result.droppedDelta = 0;
     if (!cameraSeq || cameraSeq === this.lastDispatchedSeq) {
-      return { shouldGrab: false, droppedDelta: 0, cameraSeq };
+      return result;
     }
     if (workerBusy) {
       // Count only observed replacements while busy. A synthetic poll
       // cannot replace a camera observation or become a pending one.
       const replaced = !this.weakClock && this.pendingBusySeq && this.pendingBusySeq !== cameraSeq;
       if (!this.weakClock) this.pendingBusySeq = cameraSeq;
-      return { shouldGrab: false, droppedDelta: replaced ? 1 : 0, cameraSeq };
+      result.droppedDelta = replaced ? 1 : 0;
+      return result;
     }
     this.lastDispatchedSeq = cameraSeq;
     this.pendingBusySeq = 0;
-    return { shouldGrab: true, droppedDelta: 0, cameraSeq };
+    result.shouldGrab = true;
+    return result;
   }
 }
 
@@ -579,39 +586,86 @@ export function buildCameraVideoConstraints({ ua = "", uaDataMobile = false, dev
   const video = {
     width: { ideal: 1920 },
     height: { ideal: 1080 },
-    frameRate: mobile ? { ideal: 30, max: 60 } : { ideal: 60 },
+    frameRate: mobile ? { ideal: 30 } : { ideal: 60 },
   };
   if (deviceId) {
-    video.deviceId = { exact: String(deviceId) };
+    video.deviceId = { ideal: String(deviceId) };
   } else {
     video.facingMode = { ideal: "environment" };
   }
   return video;
 }
 
+export function trackId(track) {
+  try { return track?.getSettings?.()?.deviceId || null; } catch { return null; }
+}
+
+// Keep permission denials terminal. Some Android drivers reject even advisory
+// constraints. Drop the format before dropping a chosen camera, then try any input.
+export async function openCamera(media, options, current) {
+  const preferred = buildCameraVideoConstraints(options);
+  const rear = { facingMode: { ideal: "environment" } };
+  const attempts = [preferred];
+  if (preferred.deviceId) attempts.push({ deviceId: preferred.deviceId });
+  attempts.push(rear, true);
+  for (const video of attempts) {
+    if (!current()) return null;
+    try {
+      const stream = await media.getUserMedia({ video, audio: false });
+      const actual = trackId(stream.getVideoTracks?.()[0]);
+      const mismatch = video.deviceId && actual && actual !== video.deviceId.ideal;
+      if (current() && !mismatch) return stream;
+      stream.getTracks().forEach(t => t.stop());
+      if (!current()) return null;
+      // A different format may have outweighed the device preference.
+      // Let Camera2 release this lens before making the narrower request.
+      await new Promise(resolve => setTimeout(resolve, 400));
+    } catch (err) {
+      if (video === true || !["OverconstrainedError", "ConstraintNotSatisfiedError",
+          "NotFoundError", "DevicesNotFoundError", "TypeError"].includes(err.name)) throw err;
+    }
+  }
+}
+
 export async function applySafeContinuousFocus(track) {
   try {
     const caps = track?.getCapabilities?.();
-    if (Array.isArray(caps?.focusMode) && caps.focusMode.includes("continuous")) {
-      await track.applyConstraints?.({ advanced: [{ focusMode: "continuous" }] });
-      return true;
+    const advanced = [];
+    for (const key of ["focusMode", "exposureMode"]) {
+      if (Array.isArray(caps?.[key]) && caps[key].includes("continuous")) {
+        // Independent optional constraints let a driver skip one unsupported mode.
+        advanced.push({ [key]: "continuous" });
+      }
     }
+    if (!advanced.length || !track.applyConstraints) return false;
+    await track.applyConstraints({ advanced });
+    return true;
   } catch {
-    // Ignore unsupported constraint rejections on mobile or desktop drivers.
+    return false;
   }
-  return false;
 }
 
 export function selectSwitchableCameras(devices) {
-  if (!Array.isArray(devices)) return { videoInputCount: 0, candidates: [] };
+  if (!Array.isArray(devices)) return { videoInputCount: 0, candidates: [], cycleCount: 0 };
   const vids = devices.filter(
     d => d && d.kind === "videoinput" && typeof d.deviceId === "string" && d.deviceId.length > 0
   );
-  const rear = vids.filter(d => !/\b(?:front|user|facetime|selfie)\b/i.test(String(d.label || "")));
-  return {
-    videoInputCount: vids.length,
-    candidates: rear.length >= 2 ? rear : vids,
-  };
+  const rear = vids.filter(d => d.label?.trim() && !/\b(?:front|user|facetime|selfie)\b/i.test(String(d.label || "")));
+  // Never infer optical zoom from a Camera2 index. Keep anonymous lenses
+  // available, preferring explicit main/1x labels to specialty lenses.
+  function rank({ label = "" }) {
+    if (!label?.trim()) return 4;
+    if (/ultra|macro|tele|0[.,][56]\s*[x×]/i.test(label)) return 2;
+    if (/\b(?:front|user|facetime|selfie)\b/i.test(label)) return 3;
+    return /\bmain\b|\b1(?:[.,]0)?\s*[x×]/i.test(label) ? 0 : 1;
+  }
+  const candidates = rear.length >= 2
+    ? rear.concat(vids.filter(d => !d.label?.trim()))
+    : vids;
+  candidates.sort((a, b) => rank(a) - rank(b));
+  // Keep ambiguous inputs in the explicit picker. When possible, the
+  // shortcut should only select from the known rear choices.
+  return { videoInputCount: vids.length, candidates, cycleCount: rear.length >= 2 ? rear.length : candidates.length };
 }
 
 const SAFE_TRACK_SETTING_KEYS = [

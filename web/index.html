@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' blob:; connect-src 'self'; worker-src 'self'; media-src 'self' blob:; object-src 'none'; base-uri 'none'" />
   <title>purrfec-airgap — Offline Display-to-Camera Fountain Bridge</title>
-  <link rel="stylesheet" href="./styles.css?v=20261231-stall2-7203e8f" />
+  <link rel="stylesheet" href="./styles.css?v=20270101-camera2-api-d2327a9" />
 </head>
 <body>
   <header>
@@ -83,6 +83,8 @@
       <div id="rxCameraActions" class="controls">
         <button id="camStartBtn" class="primary" type="button" disabled>Start Camera</button>
         <button id="camStopBtn" type="button" disabled>Stop Camera</button>
+        <select id="camPicker" class="hidden" disabled aria-label="Camera lens"></select>
+        <button id="camFocusBtn" type="button" class="hidden">Tap to refocus</button>
         <button id="camLensBtn" type="button" class="hidden" disabled>Switch Lens</button>
       </div>
 
@@ -119,12 +121,13 @@
               <span id="rxVfProgress" class="rx-vf-prog">0.0% · 0 / ? blocks</span>
               <span id="rxVfAim" class="rx-vf-aim hidden"></span>
             </div>
+            <div id="rxLiveCamera" class="rx-vf-hint"></div>
             <span id="rxVfHint" class="rx-vf-hint">Keep scanning until verified.</span>
           </div>
         </div>
       </div>
 
-      <p class="rx-instructions">Scan the other device’s <strong>moving</strong> pattern. Stay in focus and keep scanning until the file is verified. A still image can only give you one frame.</p>
+      <p class="rx-instructions">Scan the other device’s <strong>moving</strong> pattern. Choose the rear 1× camera. Move closer if the pattern is small. Tilt the phone to reduce glare. A still image can only give you one frame.</p>
 
       <div class="controls rx-optional">
         <button id="rxBeaconToggleBtn" type="button" disabled>Show 2-Laptop Return Beacon</button>
@@ -180,6 +183,6 @@
     </section>
   </main>
 
-  <script type="module" src="./app.mjs?v=20261231-stall2-7203e8f"></script>
+  <script type="module" src="./app.mjs?v=20270101-camera2-api-d2327a9"></script>
 </body>
 </html>

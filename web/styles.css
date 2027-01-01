@@ -544,6 +544,8 @@ button[data-sizer]::before {
 /* The camera actions stay in the same place through start, pause and completion.
    Group the verified image and file link before the metrics. */
 #rxCameraActions { margin-bottom: 0.5rem; }
+#camPicker { min-width: 0; max-width: min(100%, 23rem); text-overflow: ellipsis; }
+#rxLiveCamera { color: #99e2ff; }
 .rx-optional { margin-top: 0.75rem; }
 .rx-optional button, #rxCameraActions button, #rxDownloadBox > * {
   max-width: 100%;

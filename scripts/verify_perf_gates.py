@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Machine-checked Repo Spec Anchor, 22-symbol AIRGAP_1.0 ABI parity across
+Machine-checked Repo Spec Anchor, 23-symbol AIRGAP_1.0 ABI parity across
 airgap.h / airgap.map / airgap.exports, zero hardcoded user paths,
 and clean-slate source hygiene verifier for purrfec-airgap.
 
@@ -19,23 +19,24 @@ def ensure(cond: bool, msg: str) -> None:
         raise RuntimeError(str(msg))
 
 
-EXPECTED_22_EXPORTS = {
+EXPECTED_EXPORTS = {
     "airgap_abi_version",
     "airgap_active_backend",
     "airgap_available_backends",
     "airgap_backend_available",
     "airgap_backend_name",
     "airgap_beacon_render",
-    "airgap_config_init",
+    "airgap_receiver_config_init",
+    "airgap_sender_config_init",
     "airgap_receiver_copy_payload",
     "airgap_receiver_diagnostics",
     "airgap_receiver_feedback",
-    "airgap_receiver_ingest_frame",
+    "airgap_receiver_push_frame",
     "airgap_receiver_init",
     "airgap_receiver_manifest",
     "airgap_receiver_reset",
     "airgap_receiver_workspace_size",
-    "airgap_sender_ingest_beacon",
+    "airgap_sender_push_beacon",
     "airgap_sender_init",
     "airgap_sender_manifest",
     "airgap_sender_render_frame",
@@ -130,7 +131,7 @@ def check_source_tree(repo: Path) -> list[str]:
             if phrase not in atxt:
                 errs.append(f"AGENTS.md Spec Anchor missing required phrase: {phrase!r}")
 
-    # 2. Exact 22-symbol AIRGAP_1.0 ABI sync across airgap.h, airgap.map, airgap.exports
+    # 2. Exact 23-symbol AIRGAP_1.0 ABI sync across airgap.h, airgap.map, airgap.exports
     hdr_path = repo / "include" / "airgap" / "airgap.h"
     map_path = repo / "src" / "airgap.map"
     exp_path = repo / "src" / "airgap.exports"
@@ -146,10 +147,10 @@ def check_source_tree(repo: Path) -> list[str]:
             ("src/airgap.map", m_syms),
             ("src/airgap.exports", e_syms),
         ]:
-            if s != EXPECTED_22_EXPORTS:
+            if s != EXPECTED_EXPORTS:
                 errs.append(
-                    f"{label} export mismatch: extra={sorted(s - EXPECTED_22_EXPORTS)}, "
-                    f"missing={sorted(EXPECTED_22_EXPORTS - s)}"
+                    f"{label} export mismatch: extra={sorted(s - EXPECTED_EXPORTS)}, "
+                    f"missing={sorted(EXPECTED_EXPORTS - s)}"
                 )
 
     # 3. Verify zero `$` math decorators & zero workflow jargon in README.md & docs/USAGE.md
@@ -231,17 +232,17 @@ def run_self_test() -> None:
         (troot / "docs" / "USAGE.md").write_text("# Usage\nClean API guide.\n", encoding="utf-8")
         (troot / "math.md").write_text("# Math\nShort overview.\n", encoding="utf-8")
         (troot / "include" / "airgap" / "airgap.h").write_text(
-            "\n".join(f"AIRGAP_API int {s}(void);" for s in sorted(EXPECTED_22_EXPORTS)) + "\n",
+            "\n".join(f"AIRGAP_API int {s}(void);" for s in sorted(EXPECTED_EXPORTS)) + "\n",
             encoding="utf-8",
         )
         (troot / "src" / "airgap.map").write_text(
             "AIRGAP_1.0 {\n  global:\n"
-            + "\n".join(f"    {s};" for s in sorted(EXPECTED_22_EXPORTS))
+            + "\n".join(f"    {s};" for s in sorted(EXPECTED_EXPORTS))
             + "\n  local:\n    *;\n};\n",
             encoding="utf-8",
         )
         (troot / "src" / "airgap.exports").write_text(
-            "\n".join(f"_{s}" for s in sorted(EXPECTED_22_EXPORTS)) + "\n",
+            "\n".join(f"_{s}" for s in sorted(EXPECTED_EXPORTS)) + "\n",
             encoding="utf-8",
         )
         (troot / "src" / "airgap_common.cpp").write_text("\n", encoding="utf-8")
@@ -275,7 +276,7 @@ def main() -> int:
             for e in errs:
                 print(f"ERROR: {e}", file=sys.stderr)
             return 1
-        print("verify_perf_gates(check-source): PASS — 22/22 AIRGAP_1.0 exports & spec anchor verified")
+        print("verify_perf_gates(check-source): PASS — 23/23 AIRGAP_1.0 exports & spec anchor verified")
     return 0
 
 

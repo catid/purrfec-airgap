@@ -89,22 +89,23 @@ int main(int argc, char **argv) {
   CHECK(fp && std::fread(payload.data(), 1, payload.size(), fp) == payload.size());
   CHECK(std::fgetc(fp) == EOF);
   std::fclose(fp);
-  airgap_config_t cfg;
-  airgap_config_init(&cfg);
+  airgap_sender_config_t cfg;
+  airgap_sender_config_init(&cfg);
+  auto rcfg = airgap::receiver_config(cfg);
   size_t sw, rw;
   CHECK(airgap_sender_workspace_size(&cfg, payload.size(), &sw) == AIRGAP_OK);
-  CHECK(airgap_receiver_workspace_size(&cfg, &rw) == AIRGAP_OK);
+  CHECK(airgap_receiver_workspace_size(&rcfg, &rw) == AIRGAP_OK);
   Arena sb(sw), rb(rw);
   airgap::SenderView sender;
   airgap::ReceiverView rx;
   CHECK(sender.init(cfg, payload, "secretphoto.jpg", sb.span()) == AIRGAP_OK);
-  CHECK(rx.init(cfg, rb.span()) == AIRGAP_OK);
+  CHECK(rx.init(airgap::receiver_config(cfg), rb.span()) == AIRGAP_OK);
   airgap_manifest_t man{};
   CHECK(sender.manifest(man) == AIRGAP_OK && man.block_bytes == 8 && man.total_blocks == 7438);
 
   constexpr int width = 1280, height = 720;
   Bytes camera(width * height);
-  CHECK(sender.render_frame(0, AIRGAP_PIXFMT_GRAY8, src, W) == AIRGAP_OK);
+  CHECK(sender.render_frame(0, airgap::canvas(AIRGAP_PIXFMT_GRAY8, src, W)) == AIRGAP_OK);
   const double c = std::cos(0.02) * 64 / 48, s = std::sin(0.02) * 64 / 48;
   // This pose at x=820 produced a warped 24-hub coarse fit (2.96 px RMS).
   // The finer search must run in the same capture, before tracking can help.
@@ -123,7 +124,7 @@ int main(int argc, char **argv) {
     CHECK(rx.reset() == AIRGAP_OK);
     airgap_frame_stats_t st{};
     airgap_receiver_diagnostics_t d{};
-    CHECK(rx.ingest_frame(AIRGAP_PIXFMT_GRAY8, camera.data(), width, height, width, &st) == AIRGAP_NEED_MORE);
+    CHECK(rx.push_frame(airgap::image(AIRGAP_PIXFMT_GRAY8, camera.data(), width, height, width), &st) == AIRGAP_NEED_MORE);
     CHECK(rx.diagnostics(d) == AIRGAP_OK);
     std::printf("coarse x=%d hubs=%u rms=%.3f blocks=%u\n", centerX, st.anchors_detected,
                 d.reproj_rms_px, st.unique_blocks_collected);
@@ -141,7 +142,7 @@ int main(int argc, char **argv) {
     unsigned s0_frames = 0, rejected = 0;
     for (int i = 0; i < limit; ++i) {
       unsigned q = live ? i : 0;
-      if (i == 0 || live) CHECK(sender.render_frame(q, AIRGAP_PIXFMT_GRAY8, src, W) == AIRGAP_OK);
+      if (i == 0 || live) CHECK(sender.render_frame(q, airgap::canvas(AIRGAP_PIXFMT_GRAY8, src, W)) == AIRGAP_OK);
       int left = 1140, top = -80;
       if (view == View::Sweep) {
         // Ten stops across the top, reverse along the bottom, return to the starting view.
@@ -158,7 +159,7 @@ int main(int argc, char **argv) {
         if (view == View::Blurred) blur(out);
       }
       auto start = std::chrono::steady_clock::now();
-      auto ret = rx.ingest_frame(AIRGAP_PIXFMT_GRAY8, out.data(), N, N, N, &st);
+      auto ret = rx.push_frame(airgap::image(AIRGAP_PIXFMT_GRAY8, out.data(), N, N, N), &st);
       ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
       CHECK(ret == AIRGAP_NEED_MORE || ret == AIRGAP_COMPLETE);
       CHECK(rx.diagnostics(d) == AIRGAP_OK);
@@ -215,11 +216,11 @@ int main(int argc, char **argv) {
       else CHECK(rejected > 0 && d.level_rejected_total[5] == rejected);
       // A fresh lock with new decodes followed by a blank must clear frame-local data.
       CHECK(rx.reset() == AIRGAP_OK);
-      CHECK(rx.ingest_frame(AIRGAP_PIXFMT_GRAY8, out.data(), N, N, N, &st) == AIRGAP_NEED_MORE);
+      CHECK(rx.push_frame(airgap::image(AIRGAP_PIXFMT_GRAY8, out.data(), N, N, N), &st) == AIRGAP_NEED_MORE);
       CHECK(st.units_decoded_this_frame > 0 && rx.diagnostics(d) == AIRGAP_OK);
       rejected = d.level_rejected_total[0];
       std::fill(out.begin(), out.end(), 128);
-      CHECK(rx.ingest_frame(AIRGAP_PIXFMT_GRAY8, out.data(), N, N, N, &st) == AIRGAP_NEED_MORE);
+      CHECK(rx.push_frame(airgap::image(AIRGAP_PIXFMT_GRAY8, out.data(), N, N, N), &st) == AIRGAP_NEED_MORE);
       CHECK(rx.diagnostics(d) == AIRGAP_OK && !d.lock_mode && !d.hdr_phases_valid);
       CHECK(d.level_rejected_total[0] == rejected && d.level_decoded_total[4] > 0);
       CHECK(std::all_of(d.level_decoded_frame, d.level_decoded_frame + 6, [](auto n) { return !n; }));

@@ -140,11 +140,13 @@ static constexpr uint32_t kBeaconMaxCands     = 48u;
 
 [[maybe_unused]] static inline uint32_t bytes_per_pixel(uint32_t pixfmt) noexcept {
   switch (pixfmt) {
-    case AIRGAP_PIXFMT_RGBA8:
-    case AIRGAP_PIXFMT_BGRA8:
+    case AIRGAP_PIXFMT_RGBA32:
+    case AIRGAP_PIXFMT_BGRA32:
       return 4u;
-    case AIRGAP_PIXFMT_RGB8:
+    case AIRGAP_PIXFMT_BGR24:
+    case AIRGAP_PIXFMT_RGB24:
       return 3u;
+    case AIRGAP_PIXFMT_I420: case AIRGAP_PIXFMT_NV21: case AIRGAP_PIXFMT_NV12:
     case AIRGAP_PIXFMT_GRAY8:
       return 1u;
     default:
@@ -174,24 +176,73 @@ static constexpr uint32_t kBeaconMaxCands     = 48u;
   return true;
 }
 
+struct Span { const void *ptr; size_t bytes; };
+
+template<class View>
+static inline airgap_status_t validate_view(const View *v, Span arena, Span out = {},
+                                            const airgap_frame_meta_t *meta = nullptr) noexcept {
+  if (!v || v->reserved || !v->data || v->width <= 0 || v->height <= 0 ||
+      v->width > 8192 || v->height > 8192 ||
+      (meta && (meta->reserved || (meta->flags & ~uint32_t(AIRGAP_FRAME_DISCONTINUITY)))))
+    return AIRGAP_ERR_INVALID_ARG;
+  size_t y = 0, uv = 0;
+  if (!validate_image_extent(v->format, v->width, v->height, v->stride_bytes, &y))
+    return AIRGAP_ERR_INVALID_ARG;
+  const bool planar = v->format == AIRGAP_PIXFMT_I420;
+  size_t cr = 0;
+  if (v->format >= AIRGAP_PIXFMT_NV12) {
+    if (!v->uv_data || ((v->width | v->height) & 1) ||
+        !validate_image_extent(AIRGAP_PIXFMT_GRAY8, planar ? v->width/2 : v->width,
+                               v->height/2, v->uv_stride_bytes, &uv)) return AIRGAP_ERR_INVALID_ARG;
+  } else if (v->uv_data || v->uv_stride_bytes) return AIRGAP_ERR_INVALID_ARG;
+  if (planar) {
+    if (!v->v_data || !validate_image_extent(AIRGAP_PIXFMT_GRAY8, v->width/2, v->height/2,
+                                            v->v_stride_bytes, &cr)) return AIRGAP_ERR_INVALID_ARG;
+  } else if (v->v_data || v->v_stride_bytes) return AIRGAP_ERR_INVALID_ARG;
+  if constexpr (requires { v->data_bytes; }) {
+    if (v->data_bytes < y || v->uv_bytes < uv || v->v_bytes < cr) return AIRGAP_ERR_BUFFER_TOO_SMALL;
+    if ((!uv && v->uv_bytes) || (!cr && v->v_bytes)) return AIRGAP_ERR_INVALID_ARG;
+  }
+  const Span ranges[] = {{v,sizeof(*v)}, {v->data,y}, {v->uv_data,uv}, {v->v_data,cr},
+                         arena, out, {meta,sizeof(*meta)}};
+  for (unsigned i=0; i<7; ++i) {
+    auto a = ranges[i];
+    if (a.bytes > UINTPTR_MAX - uintptr_t(a.ptr)) return AIRGAP_ERR_INVALID_ARG;
+    for (unsigned j=0; j<i; ++j)
+      if (spans_overlap(a.ptr,a.bytes,ranges[j].ptr,ranges[j].bytes)) return AIRGAP_ERR_INVALID_ARG;
+  }
+  return AIRGAP_OK;
+}
+
+static inline void neutral_chroma(const airgap_target_t &v) noexcept {
+  if (v.uv_data)
+    for (int y=0; y<v.height/2; ++y) {
+      std::memset(v.uv_data + y*v.uv_stride_bytes, 128, v.v_data ? v.width/2 : v.width);
+      if (v.v_data) std::memset(v.v_data + y*v.v_stride_bytes, 128, v.width/2);
+    }
+}
+
 [[maybe_unused]] static inline void write_pixel_any(
     uint8_t *row_ptr, uint32_t x, uint32_t pixfmt, uint8_t r, uint8_t g, uint8_t b) noexcept {
   switch (pixfmt) {
-    case AIRGAP_PIXFMT_RGBA8: {
+    case AIRGAP_PIXFMT_RGBA32: {
       uint8_t *p = row_ptr + static_cast<size_t>(x) * 4u;
       p[0] = r; p[1] = g; p[2] = b; p[3] = 255u;
       break;
     }
-    case AIRGAP_PIXFMT_BGRA8: {
+    case AIRGAP_PIXFMT_BGRA32: {
       uint8_t *p = row_ptr + static_cast<size_t>(x) * 4u;
       p[0] = b; p[1] = g; p[2] = r; p[3] = 255u;
       break;
     }
-    case AIRGAP_PIXFMT_RGB8: {
+    case AIRGAP_PIXFMT_BGR24:
+    case AIRGAP_PIXFMT_RGB24: {
       uint8_t *p = row_ptr + static_cast<size_t>(x) * 3u;
-      p[0] = r; p[1] = g; p[2] = b;
+      p[0] = pixfmt == AIRGAP_PIXFMT_BGR24 ? b : r; p[1] = g;
+      p[2] = pixfmt == AIRGAP_PIXFMT_BGR24 ? r : b;
       break;
     }
+    case AIRGAP_PIXFMT_I420: case AIRGAP_PIXFMT_NV21: case AIRGAP_PIXFMT_NV12:
     case AIRGAP_PIXFMT_GRAY8: {
       row_ptr[x] = static_cast<uint8_t>((static_cast<uint32_t>(r) +
                                          static_cast<uint32_t>(g) * 2u +
@@ -212,7 +263,7 @@ static constexpr uint32_t kBeaconMaxCands     = 48u;
     const uint8_t *row = base + static_cast<ptrdiff_t>(y) * st;
     uint8_t *dst = out_luma + static_cast<size_t>(y) * w;
     switch (pixfmt) {
-      case AIRGAP_PIXFMT_RGBA8:
+      case AIRGAP_PIXFMT_RGBA32:
         for (uint32_t x = 0u; x < w; ++x) {
           const uint8_t *p = row + static_cast<size_t>(x) * 4u;
           dst[x] = static_cast<uint8_t>((static_cast<uint32_t>(p[0]) +
@@ -220,7 +271,7 @@ static constexpr uint32_t kBeaconMaxCands     = 48u;
                                          static_cast<uint32_t>(p[2]) + 2u) >> 2u);
         }
         break;
-      case AIRGAP_PIXFMT_BGRA8:
+      case AIRGAP_PIXFMT_BGRA32:
         for (uint32_t x = 0u; x < w; ++x) {
           const uint8_t *p = row + static_cast<size_t>(x) * 4u;
           dst[x] = static_cast<uint8_t>((static_cast<uint32_t>(p[2]) +
@@ -228,7 +279,8 @@ static constexpr uint32_t kBeaconMaxCands     = 48u;
                                          static_cast<uint32_t>(p[0]) + 2u) >> 2u);
         }
         break;
-      case AIRGAP_PIXFMT_RGB8:
+      case AIRGAP_PIXFMT_BGR24:
+      case AIRGAP_PIXFMT_RGB24:
         for (uint32_t x = 0u; x < w; ++x) {
           const uint8_t *p = row + static_cast<size_t>(x) * 3u;
           dst[x] = static_cast<uint8_t>((static_cast<uint32_t>(p[0]) +
@@ -236,6 +288,7 @@ static constexpr uint32_t kBeaconMaxCands     = 48u;
                                          static_cast<uint32_t>(p[2]) + 2u) >> 2u);
         }
         break;
+      case AIRGAP_PIXFMT_I420: case AIRGAP_PIXFMT_NV21: case AIRGAP_PIXFMT_NV12:
       case AIRGAP_PIXFMT_GRAY8:
         std::memcpy(dst, row, w);
         break;
@@ -277,7 +330,8 @@ struct BeaconBullseyeCand {
 };
 
 void sha256_compute(const void *data, size_t bytes, uint8_t out_digest[32]) noexcept;
-bool validate_config(const airgap_config_t *cfg) noexcept;
+bool validate_config(const airgap_sender_config_t *cfg) noexcept;
+bool validate_config(const airgap_receiver_config_t *cfg) noexcept;
 
 bool decode_return_beacon_luma(
     const uint8_t *luma,

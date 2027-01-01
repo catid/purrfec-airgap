@@ -30,7 +30,9 @@ option(AIRGAP_ANDROID_16K_PAGES "Align ELF PT_LOAD segments to >= 16 KiB (64 KiB
 option(AIRGAP_ENABLE_ZERO_ALLOC_WRAP "Enable Linux --wrap=malloc zero-allocation enforcement in airgap_tests" ON)
 
 set(AIRGAP_WIREHAIR_DIR "" CACHE PATH "Optional local source path to catid/wirehair")
+set(AIRGAP_WIREHAIR_TAG "be044d7aea66d21d0a54ae19eb76bfecd6aa483d" CACHE STRING "Git revision for the bundled Wirehair dependency")
 set(AIRGAP_BOBCAT_DIR "" CACHE PATH "Optional local source path to catid/bobcat")
+set(AIRGAP_BOBCAT_TAG "d2327a945f41dac63ca23947509178a24bbe0af5" CACHE STRING "Git revision for the bundled Bobcat dependency")
 
 if(_airgap_top_level AND AIRGAP_BUILD_TESTS)
   include(CTest)
@@ -75,7 +77,7 @@ if(NOT TARGET wirehair::wirehair)
     FetchContent_Declare(
       wirehair
       GIT_REPOSITORY https://github.com/catid/wirehair.git
-      GIT_TAG        7ab139673286f90a646cd171a4025dcf769aa59d
+      GIT_TAG        "${AIRGAP_WIREHAIR_TAG}"
     )
     FetchContent_MakeAvailable(wirehair)
   endif()
@@ -84,8 +86,13 @@ endif()
 if(NOT TARGET bobcat::bobcat)
   set(BOBCAT_ENABLE_REGIME_SHORT OFF)
   set(BOBCAT_ENABLE_REGIME_TBCC ON)
-  set(BOBCAT_ENABLE_REGIME_PLOTKIN OFF)
-  set(BOBCAT_ENABLE_REGIME_LDPC OFF)
+  # A shared Bobcat target or installed archive must also serve Caracal
+  # DATA tags regardless of subdirectory or static link order.
+  if(_airgap_top_level AND (_airgap_saved_shared OR _airgap_is_wasm))
+    set(BOBCAT_ENABLE_REGIME_LDPC OFF)
+  else()
+    set(BOBCAT_ENABLE_REGIME_LDPC ON)
+  endif()
   set(BOBCAT_BUILD_SHARED OFF)
   set(BOBCAT_BUILD_SOFT_DECISION OFF)
   set(BOBCAT_BUILD_TESTS OFF)
@@ -102,14 +109,14 @@ if(NOT TARGET bobcat::bobcat)
       FetchContent_Declare(
         bobcat
         GIT_REPOSITORY https://github.com/catid/bobcat.git
-        GIT_TAG        7203e8f69d71785ebefb8b0de953ae6ee1ecb560
+        GIT_TAG        "${AIRGAP_BOBCAT_TAG}"
         EXCLUDE_FROM_ALL
       )
     else()
       FetchContent_Declare(
         bobcat
         GIT_REPOSITORY https://github.com/catid/bobcat.git
-        GIT_TAG        7203e8f69d71785ebefb8b0de953ae6ee1ecb560
+        GIT_TAG        "${AIRGAP_BOBCAT_TAG}"
       )
     endif()
     FetchContent_MakeAvailable(bobcat)
@@ -217,10 +224,26 @@ target_include_directories(airgap PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
     $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
 )
-if(BUILD_SHARED_LIBS)
-  target_link_libraries(airgap PRIVATE $<BUILD_INTERFACE:wirehair::wirehair> $<BUILD_INTERFACE:bobcat::bobcat>)
+if(NOT BUILD_SHARED_LIBS AND _airgap_top_level AND NOT _airgap_is_wasm)
+  # Both pinned static targets consist of TARGET_OBJECTS expressions.
+  # Include their objects in the installed archive, keeping the versions paired.
+  foreach(dep IN ITEMS wirehair bobcat)
+    get_target_property(objects ${dep}::${dep} SOURCES)
+    target_sources(airgap PRIVATE ${objects})
+  endforeach()
+  find_package(Threads REQUIRED)
+  target_link_libraries(airgap PRIVATE Threads::Threads)
+  if(CMAKE_THREAD_LIBS_INIT)
+    set(AIRGAP_PC_RUNTIME " ${CMAKE_THREAD_LIBS_INIT}")
+  endif()
+  foreach(lib IN LISTS CMAKE_CXX_IMPLICIT_LINK_LIBRARIES)
+    if(lib MATCHES "^(stdc\\+\\+|c\\+\\+|m|atomic)$")
+      target_link_libraries(airgap INTERFACE "$<$<LINK_LANGUAGE:C>:${lib}>")
+      string(APPEND AIRGAP_PC_RUNTIME " -l${lib}")
+    endif()
+  endforeach()
 else()
-  target_link_libraries(airgap PRIVATE wirehair::wirehair bobcat::bobcat)
+  target_link_libraries(airgap PRIVATE $<BUILD_INTERFACE:wirehair::wirehair> $<BUILD_INTERFACE:bobcat::bobcat>)
 endif()
 if(UNIX AND NOT APPLE AND NOT _airgap_is_wasm)
   target_link_libraries(airgap PRIVATE m)
@@ -271,6 +294,13 @@ if(AIRGAP_BUILD_TESTS AND NOT _airgap_is_wasm)
   if(_airgap_flags_lc MATCHES "fsanitize=.*address")
     set(_airgap_has_asan ON)
   endif()
+
+  set(video_test_sources ${AIRGAP_CORE_SRCS})
+  list(REMOVE_ITEM video_test_sources src/airgap_continuous.cpp)
+  add_executable(airgap_video_tests tests/video.cpp ${video_test_sources})
+  target_include_directories(airgap_video_tests PRIVATE include src)
+  target_link_libraries(airgap_video_tests PRIVATE wirehair::wirehair bobcat::bobcat)
+  add_test(NAME airgap_video_tests COMMAND airgap_video_tests)
 
   add_executable(airgap_tests tests/airgap_tests.cpp)
   target_link_libraries(airgap_tests PRIVATE airgap $<BUILD_INTERFACE:bobcat::bobcat>)
@@ -323,6 +353,20 @@ if(_airgap_top_level AND NOT _airgap_is_wasm)
     install(TARGETS airgap_cli RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
   endif()
 
+  # Compute the relative path even for multiarch install directories.
+  if(IS_ABSOLUTE "${CMAKE_INSTALL_LIBDIR}")
+      set(AIRGAP_PC_PREFIX "${CMAKE_INSTALL_PREFIX}")
+      set(AIRGAP_PC_LIBDIR "${CMAKE_INSTALL_LIBDIR}")
+  else()
+      file(RELATIVE_PATH _rel "/${CMAKE_INSTALL_LIBDIR}/pkgconfig" "/")
+      set(AIRGAP_PC_PREFIX "\${pcfiledir}/${_rel}")
+      set(AIRGAP_PC_LIBDIR "\${prefix}/${CMAKE_INSTALL_LIBDIR}")
+  endif()
+  if(IS_ABSOLUTE "${CMAKE_INSTALL_INCLUDEDIR}")
+      set(AIRGAP_PC_INCLUDEDIR "${CMAKE_INSTALL_INCLUDEDIR}")
+  else()
+      set(AIRGAP_PC_INCLUDEDIR "\${prefix}/${CMAKE_INSTALL_INCLUDEDIR}")
+  endif()
   configure_file(
       "${CMAKE_CURRENT_SOURCE_DIR}/cmake/airgap.pc.in"
       "${CMAKE_CURRENT_BINARY_DIR}/airgap.pc"
@@ -330,31 +374,25 @@ if(_airgap_top_level AND NOT _airgap_is_wasm)
   install(FILES "${CMAKE_CURRENT_BINARY_DIR}/airgap.pc"
           DESTINATION "${CMAKE_INSTALL_LIBDIR}/pkgconfig")
 
-  if(BUILD_SHARED_LIBS)
-    install(TARGETS airgap
-        EXPORT airgapTargets
-        LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}"
-        ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}"
-        RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
-    install(EXPORT airgapTargets
-        FILE airgapTargets.cmake
-        NAMESPACE airgap::
-        DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/airgap")
-    configure_package_config_file(
-        "${CMAKE_CURRENT_SOURCE_DIR}/cmake/airgapConfig.cmake.in"
-        "${CMAKE_CURRENT_BINARY_DIR}/airgapConfig.cmake"
-        INSTALL_DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/airgap")
-    write_basic_package_version_file(
-        "${CMAKE_CURRENT_BINARY_DIR}/airgapConfigVersion.cmake"
-        VERSION ${PROJECT_VERSION}
-        COMPATIBILITY SameMajorVersion)
-    install(FILES
-        "${CMAKE_CURRENT_BINARY_DIR}/airgapConfig.cmake"
-        "${CMAKE_CURRENT_BINARY_DIR}/airgapConfigVersion.cmake"
-        DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/airgap")
-  else()
-    install(TARGETS airgap
-        ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}"
-        LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}")
-  endif()
+  install(TARGETS airgap
+      EXPORT airgapTargets
+      LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}"
+      ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}"
+      RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
+  install(EXPORT airgapTargets
+      FILE airgapTargets.cmake
+      NAMESPACE airgap::
+      DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/airgap")
+  configure_package_config_file(
+      "${CMAKE_CURRENT_SOURCE_DIR}/cmake/airgapConfig.cmake.in"
+      "${CMAKE_CURRENT_BINARY_DIR}/airgapConfig.cmake"
+      INSTALL_DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/airgap")
+  write_basic_package_version_file(
+      "${CMAKE_CURRENT_BINARY_DIR}/airgapConfigVersion.cmake"
+      VERSION ${PROJECT_VERSION}
+      COMPATIBILITY SameMajorVersion)
+  install(FILES
+      "${CMAKE_CURRENT_BINARY_DIR}/airgapConfig.cmake"
+      "${CMAKE_CURRENT_BINARY_DIR}/airgapConfigVersion.cmake"
+      DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/airgap")
 endif()

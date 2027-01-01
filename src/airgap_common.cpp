@@ -167,16 +167,21 @@ void sha256_compute(const void *data, size_t bytes, uint8_t out_digest[32]) noex
   }
 }
 
-bool validate_config(const airgap_config_t *cfg) noexcept {
+bool validate_config(const airgap_receiver_config_t *cfg) noexcept {
+  return cfg && cfg->abi_version == AIRGAP_ABI_VERSION && cfg->struct_size == sizeof(*cfg) &&
+      cfg->backend <= AIRGAP_BACKEND_WASM_SIMD128 && !cfg->reserved0 && cfg->session_epoch <= 255u &&
+      cfg->max_camera_width >= 160 && cfg->max_camera_width <= 8192 &&
+      cfg->max_camera_height >= 120 && cfg->max_camera_height <= 8192 &&
+      cfg->max_transfer_bytes && cfg->max_transfer_bytes <= AIRGAP_MAX_TRANSFER_BYTES;
+}
+
+bool validate_config(const airgap_sender_config_t *cfg) noexcept {
   if (cfg == nullptr) return false;
-  if (cfg->abi_version != AIRGAP_ABI_VERSION || cfg->struct_size != sizeof(airgap_config_t)) {
+  if (cfg->abi_version != AIRGAP_ABI_VERSION || cfg->struct_size != sizeof(airgap_sender_config_t)) {
     return false;
   }
   if (cfg->display_profile > AIRGAP_DISPLAY_FAST_IPS_OLED) return false;
   if (cfg->backend > AIRGAP_BACKEND_WASM_SIMD128) return false;
-  if (cfg->canvas_width != AIRGAP_DEFAULT_WIDTH || cfg->canvas_height != AIRGAP_DEFAULT_HEIGHT) {
-    return false;
-  }
   if (cfg->max_camera_width < 160u || cfg->max_camera_width > 8192u ||
       cfg->max_camera_height < 120u || cfg->max_camera_height > 8192u) {
     return false;
@@ -509,15 +514,23 @@ int airgap_backend_available(int backend) {
   return ((mask >> static_cast<uint32_t>(backend)) & 1u) != 0u ? 1 : 0;
 }
 
-void airgap_config_init(airgap_config_t *cfg) {
+void airgap_receiver_config_init(airgap_receiver_config_t *cfg) {
+  if (!cfg) return;
+  *cfg = {};
+  cfg->abi_version = AIRGAP_ABI_VERSION;
+  cfg->struct_size = sizeof(*cfg);
+  cfg->max_camera_width = 1920;
+  cfg->max_camera_height = 1080;
+  cfg->max_transfer_bytes = 1048576;
+}
+
+void airgap_sender_config_init(airgap_sender_config_t *cfg) {
   if (cfg == nullptr) return;
   std::memset(cfg, 0, sizeof(*cfg));
   cfg->abi_version = AIRGAP_ABI_VERSION;
-  cfg->struct_size = sizeof(airgap_config_t);
+  cfg->struct_size = sizeof(airgap_sender_config_t);
   cfg->display_profile = AIRGAP_DISPLAY_UNIVERSAL;
   cfg->backend = AIRGAP_BACKEND_AUTO;
-  cfg->canvas_width = AIRGAP_DEFAULT_WIDTH;
-  cfg->canvas_height = AIRGAP_DEFAULT_HEIGHT;
   cfg->max_camera_width = 1920u;
   cfg->max_camera_height = 1080u;
   cfg->max_transfer_bytes = 1048576u;
@@ -531,27 +544,19 @@ void airgap_config_init(airgap_config_t *cfg) {
 // Self-contained zero-allocation dual-bullseye + 64-bit SipHash-2-4 Manchester return beacon (< 256 B stack)
 airgap_status_t airgap_beacon_render(
     const airgap_beacon_state_t *beacon,
-    uint32_t pixfmt,
-    uint32_t width,
-    uint32_t height,
-    void *pixels_out,
-    size_t stride_bytes,
-    size_t buffer_bytes) {
-  if (beacon == nullptr || pixels_out == nullptr) return AIRGAP_ERR_INVALID_ARG;
+    const airgap_target_t *v) {
+  if (!beacon) return AIRGAP_ERR_INVALID_ARG;
+  const auto status = airgap::internal::validate_view(v, {beacon,sizeof(*beacon)});
+  if (status != AIRGAP_OK) return status;
+  const uint32_t width=v->width, height=v->height, pixfmt=v->format;
+  auto *pixels_out=v->data;
+  const auto stride_bytes=v->stride_bytes;
   if (beacon->detected_display_profile > AIRGAP_DISPLAY_FAST_IPS_OLED ||
       beacon->sha256_tag > 0xFFFFu) {
     return AIRGAP_ERR_INVALID_ARG;
   }
   if (width < 180u || height < 96u) return AIRGAP_ERR_INVALID_ARG;
-  size_t req = 0u;
-  if (!airgap::internal::validate_image_extent(pixfmt, width, height, stride_bytes, &req)) {
-    return AIRGAP_ERR_INVALID_ARG;
-  }
-  if (buffer_bytes < req) return AIRGAP_ERR_BUFFER_TOO_SMALL;
-  if (airgap::internal::spans_overlap(beacon, sizeof(*beacon), pixels_out, req)) {
-    return AIRGAP_ERR_INVALID_ARG;
-  }
-
+  airgap::internal::neutral_chroma(*v);
   const uint64_t word64 = airgap::internal::pack_beacon_word64(
       beacon->rx_locked != 0u,
       beacon->ack_done != 0u,

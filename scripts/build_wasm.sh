@@ -5,6 +5,7 @@
 #   <out_dir>/purrfec_airgap_scalar.wasm   (Portable wasm32 scalar fallback, <= 180 KiB Brotli, 0 imports)
 #
 # Usage: scripts/build_wasm.sh [out_dir]
+# Set WASM_RELAXED_SIMD=ON for an additional *_relaxed_simd128.wasm.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -178,7 +179,8 @@ while IFS= read -r raw_sym; do
 done < "${REPO_ROOT}/src/airgap.exports"
 
 build_variant() {
-  local mode="$1"
+  local mode="$1" simd_flag=-mno-relaxed-simd
+  [[ "$mode" == relaxed_simd128 ]] && simd_flag=-mrelaxed-simd
   local objdir="${OUT_DIR}/_obj_${mode}"
   local out_wasm="${OUT_DIR}/purrfec_airgap_${mode}.wasm"
   mkdir -p "${objdir}"
@@ -188,11 +190,11 @@ build_variant() {
   local airgap_inc=(-I"${REPO_ROOT}/include" -I"${REPO_ROOT}/src" -I"${WIREHAIR_DIR}/include" -I"${BOBCAT_DIR}/include")
   local bobcat_defs=(-DBOBCAT_BUILDING -DBOBCAT_STATIC -DBOBCAT_HAS_WASM32=1 -DBOBCAT_HAS_TU_TARGET_FLAGS=1
                      -DBOBCAT_ENABLE_REGIME_SHORT=0 -DBOBCAT_ENABLE_REGIME_TBCC=1
-                     -DBOBCAT_ENABLE_REGIME_PLOTKIN=0 -DBOBCAT_ENABLE_REGIME_LDPC=0
+                     -DBOBCAT_ENABLE_REGIME_LDPC=0
                      -fno-strict-aliasing -fno-vectorize -fno-slp-vectorize)
   local bc_kernel="${BOBCAT_DIR}/src/fec/bobcat_fec_scalar.cpp"
   local bc_api_defs=()
-  if [[ "${mode}" == "simd128" ]]; then
+  if [[ "${mode}" != scalar ]]; then
     # Bulk memory avoids libc calls for tile copies and clearing per-frame buffers.
     wirehair_defs+=(-DWH3_BUILD_WASM_SIMD128=1 -mbulk-memory)
     airgap_defs+=(-DAIRGAP_HAS_WASM_SIMD128=1 -mbulk-memory)
@@ -221,8 +223,8 @@ build_variant() {
       "${wirehair_defs[@]}" -I"${WIREHAIR_DIR}/include" -I"${WIREHAIR_DIR}/codec" -I"${WIREHAIR_DIR}/codec/v3" \
       -c "${WIREHAIR_DIR}/codec/v3/${wu}.cpp" -o "${objdir}/wh3_${wu//\//_}.o"
   done
-  if [[ "${mode}" == "simd128" ]]; then
-    run_bg "${CLANGXX_BIN}" "${HOT_FLAGS[@]}" -std=c++20 -fno-rtti -msimd128 \
+  if [[ "${mode}" != scalar ]]; then
+    run_bg "${CLANGXX_BIN}" "${HOT_FLAGS[@]}" -std=c++20 -fno-rtti -msimd128 "$simd_flag" \
       "${wirehair_defs[@]}" -I"${WIREHAIR_DIR}/include" -I"${WIREHAIR_DIR}/codec" -I"${WIREHAIR_DIR}/codec/v3" \
       -c "${WIREHAIR_DIR}/codec/v3/kernels/wh3_kernels_wasm_simd128.cpp" -o "${objdir}/wh3_simd128.o"
   fi
@@ -231,12 +233,13 @@ build_variant() {
   run_bg "${CLANGXX_BIN}" "${HOT_FLAGS[@]}" -std=c++20 -fno-rtti -mno-simd128 \
     "${bobcat_defs[@]}" -I"${BOBCAT_DIR}/include" -I"${BOBCAT_DIR}/src/fec" \
     "${bc_api_defs[@]}" -c "${BOBCAT_DIR}/src/fec/api.cpp" -o "${objdir}/bc_api.o"
-  if [[ "${mode}" == "simd128" ]]; then
-    run_bg "${CLANGXX_BIN}" "${HOT_FLAGS[@]}" -std=c++20 -fno-rtti -msimd128 \
+  if [[ "${mode}" != scalar ]]; then
+    run_bg "${CLANGXX_BIN}" "${HOT_FLAGS[@]}" -std=c++20 -fno-rtti -msimd128 "$simd_flag" \
       "${bobcat_defs[@]}" -I"${BOBCAT_DIR}/include" -I"${BOBCAT_DIR}/src/fec" \
       -x c++ -c "${bc_kernel}" -o "${objdir}/bc_simd128.o"
   else
-    run_bg "${CLANGXX_BIN}" "${HOT_FLAGS[@]}" -std=c++20 -fno-rtti -mno-simd128 \
+    # Limit inlining in the scalar decoder to keep the fallback below 180 KiB.
+    run_bg "${CLANGXX_BIN}" "${HOT_FLAGS[@]}" -Os -std=c++20 -fno-rtti -mno-simd128 \
       "${bobcat_defs[@]}" -I"${BOBCAT_DIR}/include" -I"${BOBCAT_DIR}/src/fec" \
       -c "${bc_kernel}" -o "${objdir}/bc_scalar.o"
   fi
@@ -252,12 +255,16 @@ build_variant() {
     ag_hot_flags=("${COMMON_FLAGS[@]}")
   fi
   for au in airgap_receiver airgap_continuous kernels/airgap_kernels_scalar; do
-    run_bg "${CLANGXX_BIN}" "${ag_hot_flags[@]}" -std=c++20 -fno-rtti -mno-simd128 \
+    local scan_flags=(-mno-simd128)
+    if [[ "$mode" == relaxed_simd128 && "$au" == airgap_continuous ]]; then
+      scan_flags=(-msimd128 -DAIRGAP_WASM_SCAN=1 -fno-vectorize -fno-slp-vectorize)
+    fi
+    run_bg "${CLANGXX_BIN}" "${ag_hot_flags[@]}" -std=c++20 -fno-rtti "${scan_flags[@]}" \
       "${airgap_defs[@]}" "${airgap_inc[@]}" \
       -c "${REPO_ROOT}/src/${au}.cpp" -o "${objdir}/airgap_${au//\//_}.o"
   done
-  if [[ "${mode}" == "simd128" ]]; then
-    run_bg "${CLANGXX_BIN}" "${HOT_FLAGS[@]}" -std=c++20 -fno-rtti -msimd128 \
+  if [[ "${mode}" != scalar ]]; then
+    run_bg "${CLANGXX_BIN}" "${HOT_FLAGS[@]}" -std=c++20 -fno-rtti -msimd128 "$simd_flag" \
       "${airgap_defs[@]}" "${airgap_inc[@]}" \
       -c "${REPO_ROOT}/src/kernels/airgap_kernels_wasm_simd128.cpp" -o "${objdir}/airgap_k_wasm_simd128.o"
   fi
@@ -268,7 +275,7 @@ build_variant() {
 
   "${CLANGXX_BIN}" --target=wasm32-wasi "--sysroot=${WASI_SYSROOT}" ${RES_ARGS[@]+"${RES_ARGS[@]}"} \
     -Oz -fno-exceptions -fno-rtti -nostartfiles \
-    -Wl,--no-entry -Wl,--gc-sections -Wl,--strip-all \
+    -Wl,--no-entry -Wl,--gc-sections -Wl,--strip-all -Wl,--compress-relocations \
     -Wl,--stack-first -Wl,-z,stack-size=262144 \
     "${EXPORT_FLAGS[@]}" \
     "${objdir}"/*.o \
@@ -276,11 +283,13 @@ build_variant() {
 
   if [[ -n "${WASM_OPT:-}" && -x "${WASM_OPT}" ]]; then
     local wopt_flags=(-O3 --enable-bulk-memory --enable-sign-ext --enable-mutable-globals --enable-nontrapping-float-to-int)
-    [[ "${mode}" == "simd128" ]] && wopt_flags+=(--enable-simd)
+    [[ "${mode}" != scalar ]] && wopt_flags+=(--enable-simd)
+    [[ "$mode" == relaxed_simd128 ]] && wopt_flags+=(--enable-relaxed-simd)
     "${WASM_OPT}" "${wopt_flags[@]}" "${out_wasm}" -o "${out_wasm}"
   elif command -v wasm-opt >/dev/null 2>&1; then
     local wopt_flags=(-O3 --enable-bulk-memory --enable-sign-ext --enable-mutable-globals --enable-nontrapping-float-to-int)
-    [[ "${mode}" == "simd128" ]] && wopt_flags+=(--enable-simd)
+    [[ "${mode}" != scalar ]] && wopt_flags+=(--enable-simd)
+    [[ "$mode" == relaxed_simd128 ]] && wopt_flags+=(--enable-relaxed-simd)
     wasm-opt "${wopt_flags[@]}" "${out_wasm}" -o "${out_wasm}"
   fi
   local sz
@@ -290,3 +299,7 @@ build_variant() {
 
 build_variant simd128
 build_variant scalar
+
+if [[ "${WASM_RELAXED_SIMD:-OFF}" == ON ]]; then
+  build_variant relaxed_simd128
+fi

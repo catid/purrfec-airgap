@@ -3,8 +3,8 @@
  * Copyright (c) 2026 Christopher A. Taylor.  All rights reserved.
  * SPDX-License-Identifier: BSD-3-Clause
  *
- * Runs AirgapReceiver.ingestFrame() off the UI / camera-capture thread using zero-copy
- * transferable ImageData buffers (zero COOP/COEP or SharedArrayBuffer headers required).
+ * Runs AirgapReceiver.pushFrame() off the UI / camera-capture thread using zero-copy
+ * transferable video frames or pixel buffers (zero COOP/COEP or SharedArrayBuffer headers required).
  */
 
 const bindingUrl = new URL("../bindings/wasm/airgap.mjs", import.meta.url);
@@ -21,6 +21,9 @@ let receiver = null;
 let rxCapW = 0;
 let rxCapH = 0;
 let maxTransferBytes = DEFAULT_MAX_TRANSFER_BYTES;
+let pixels;
+let epoch = 0;
+const packed = { layout: [{ offset: 0, stride: 0 }] };
 
 function ensureReceiver(maxW = DEFAULT_MAX_AXIS, maxH = DEFAULT_MAX_AXIS) {
   if (!airgapMod) {
@@ -51,6 +54,7 @@ self.addEventListener("message", async (ev) => {
   const msg = ev.data;
   if (!msg || typeof msg !== "object") return;
 
+  if (msg.type === "init" || msg.type === "reset" || msg.type === "ensure") ++epoch;
   if (msg.type === "init") {
     try {
       if (typeof msg.maxTransferBytes === "number" && msg.maxTransferBytes > 0) {
@@ -62,6 +66,7 @@ self.addEventListener("message", async (ev) => {
       const backendId = airgapMod.activeBackend(binding.AirgapBackend.AUTO);
       self.postMessage({
         type: "ready",
+        videoFrames: typeof self.VideoFrame?.prototype?.copyTo === "function",
         version: airgapMod.versionString(),
         backendId,
         backendName: airgapMod.backendName(backendId),
@@ -119,21 +124,50 @@ self.addEventListener("message", async (ev) => {
   }
 
   if (msg.type === "frame") {
-    const buf = msg.buf;
-    const hasBuf = buf instanceof ArrayBuffer;
+    const frame = msg.frame;
     try {
       const w = msg.width >>> 0;
       const h = msg.height >>> 0;
-      const needed = w * h * 4;
-      if (!hasBuf || buf.byteLength < needed || w === 0 || h === 0) {
-        throw new RangeError(`Invalid frame buffer (${hasBuf ? buf.byteLength : 0} B for ${w}x${h})`);
+      if (!receiver || w < 160 || h < 120 || w > rxCapW || h > rxCapH) {
+        throw new RangeError("Frame outside configured receiver bounds");
       }
-      ensureReceiver(w, h);
-      const u8 = new Uint8Array(buf, 0, needed);
+      const needed = w * h * 4;
+      let u8, format = binding.AirgapPixelFormat.RGBA32;
+      if (frame) {
+        // Accept only packed, unscaled canvas snapshots. No implicit YUV
+        // conversion or assumptions about the browser's native channel order.
+        const generation = epoch;
+        const start = performance.now();
+        try {
+          if (frame.codedWidth !== w || frame.codedHeight !== h) throw new RangeError();
+          if (frame.format === "BGRA" || frame.format === "BGRX") {
+            format = binding.AirgapPixelFormat.BGRA32;
+          } else if (frame.format !== "RGBA" && frame.format !== "RGBX") {
+            throw new RangeError();
+          }
+          if (!(pixels?.length >= needed)) pixels = new Uint8Array(needed);
+          packed.layout[0].stride = w * 4;
+          await frame.copyTo(pixels, packed);
+          if (generation !== epoch) return;
+          u8 = pixels;
+          msg.grabMs += performance.now() - start;
+        } catch {
+          if (generation === epoch) self.postMessage({ type: "useImageData", gen: msg.gen });
+          return;
+        }
+      } else {
+        const buf = msg.buf;
+        const offset = msg.byteOffset ?? 0;
+        if (!(buf instanceof ArrayBuffer) || !Number.isSafeInteger(offset) ||
+            offset < 0 || buf.byteLength - offset < needed) {
+          throw new RangeError("Invalid frame buffer");
+        }
+        u8 = new Uint8Array(buf, offset, needed);
+      }
       const t0 = performance.now();
       let st;
       try {
-        st = receiver.ingestFrame(u8, w, h, binding.AirgapPixelFormat.RGBA8);
+        st = receiver.pushFrame(u8, w, h, format, 0, msg.discontinuity === true);
       } catch (err) {
         if (err?.status !== binding.AirgapStatus.ERR_CORRUPT_PAYLOAD) throw err;
         receiver.reset();
@@ -183,6 +217,8 @@ self.addEventListener("message", async (ev) => {
           message: err?.message || String(err),
         }
       );
+    } finally {
+      frame?.close();
     }
   }
 });

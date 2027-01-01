@@ -75,7 +75,7 @@ function verifyHeaderExportsDtsParity() {
     .filter(Boolean)
     .map((s) => s.replace(/^_/, ""))
     .sort();
-  ensure(hdrSyms.length === 22, `Expected 22 header symbols, got ${hdrSyms.length}`);
+  ensure(hdrSyms.length === 23, `Expected 23 header symbols, got ${hdrSyms.length}`);
   ensure(JSON.stringify(hdrSyms) === JSON.stringify(expSyms), "Header vs airgap.exports symbol mismatch");
 
   for (const sym of hdrSyms) {
@@ -139,6 +139,24 @@ async function main() {
     "createReceiver > MAX_WASM_ALLOC"
   );
 
+  // Exercise descriptor placement before and after framebuffer growth.
+  for (const mod of [modScal, modSimd]) {
+    const sample = Uint8Array.of(0x12, 0x25, 0x48);
+    const tx = mod.createSender(sample);
+    const rx = mod.createReceiver({ maxTransferBytes: 4096 });
+    try {
+      for (const format of Object.values(AirgapPixelFormat)) {
+        rx.reset();
+        const im = tx.renderFrame(0, null, format);
+        const st = rx.pushFrame(im, AIRGAP_DEFAULT_WIDTH, AIRGAP_DEFAULT_HEIGHT, format, 0, true);
+        ensure(st.status === AirgapStatus.COMPLETE && st.manifestReady, "format " + format);
+        ensure(Number.isInteger(st.guidanceFlags), "guidance flags");
+        const received = rx.copyPayload();
+        ensure(received.length === sample.length && received.every((x,i) => x === sample[i]), "round trip");
+      }
+    } finally { rx.destroy(); tx.destroy(); }
+  }
+
   // Filename sanitization (JS & C99 on-wire defense-in-depth)
   ensure(sanitizeManifestFilename("../../../etc/passwd") === "passwd", "path traversal strip failed");
   ensure(sanitizeManifestFilename("C:\\Windows\\System32\\cmd.exe") === "cmd.exe", "Windows path strip failed");
@@ -159,7 +177,7 @@ async function main() {
     expectThrows(() => s.renderFrame(-1), RangeError, "negative frameSeq");
     expectThrows(() => s.renderFrame(0, new Uint8Array(16)), RangeError, "undersized outBuffer");
     expectThrows(() => s.renderFrame(0, "not-u8"), TypeError, "invalid outBuffer type");
-    expectThrows(() => s.ingestBeacon("bad", 640, 320), TypeError, "invalid beacon buffer");
+    expectThrows(() => s.pushBeacon("bad", 640, 320), TypeError, "invalid beacon buffer");
     s.free();
     ensure(s.isDestroyed, "sender marked destroyed");
     s.destroy();
@@ -167,16 +185,16 @@ async function main() {
     expectThrows(() => s.height, Error, "UAF sender.height");
     expectThrows(() => s.manifest(), Error, "UAF sender.manifest()");
     expectThrows(() => s.renderFrame(0), Error, "UAF sender.renderFrame()");
-    expectThrows(() => s.ingestBeacon(new Uint8Array(640 * 320 * 4), 640, 320), Error, "UAF sender.ingestBeacon()");
+    expectThrows(() => s.pushBeacon(new Uint8Array(640 * 320 * 4), 640, 320), Error, "UAF sender.pushBeacon()");
 
     const r = modSimd.createReceiver({ maxTransferBytes: 65536 });
-    expectThrows(() => r.ingestFrame("bad", 1664, 960), TypeError, "non-Uint8Array frame");
-    expectThrows(() => r.ingestFrame(new Uint8Array(100), 1664, 960), RangeError, "undersized frame");
+    expectThrows(() => r.pushFrame("bad", 1664, 960), TypeError, "non-Uint8Array frame");
+    expectThrows(() => r.pushFrame(new Uint8Array(100), 1664, 960), RangeError, "undersized frame");
     r.destroy();
     ensure(r.isDestroyed, "receiver marked destroyed");
     r.free();
     expectThrows(() => r.reset(), Error, "UAF receiver.reset()");
-    expectThrows(() => r.ingestFrame(new Uint8Array(1664 * 960 * 4), 1664, 960), Error, "UAF receiver.ingestFrame()");
+    expectThrows(() => r.pushFrame(new Uint8Array(1664 * 960 * 4), 1664, 960), Error, "UAF receiver.pushFrame()");
     expectThrows(() => r.feedback(), Error, "UAF receiver.feedback()");
     expectThrows(() => r.manifest(), Error, "UAF receiver.manifest()");
     expectThrows(() => r.copyPayload(), Error, "UAF receiver.copyPayload()");
@@ -206,8 +224,8 @@ async function main() {
         let doneSimd = false;
         let doneScal = false;
         if (straddle === 1) {
-          txSimd.renderFrame(0, prevSimd, AirgapPixelFormat.RGBA8);
-          txScal.renderFrame(0, prevScal, AirgapPixelFormat.RGBA8);
+          txSimd.renderFrame(0, prevSimd, AirgapPixelFormat.RGBA32);
+          txScal.renderFrame(0, prevScal, AirgapPixelFormat.RGBA32);
           ensure(Buffer.compare(prevSimd, prevScal) === 0, `${dpName} frame 0 SIMD128 != Scalar`);
         }
 
@@ -215,16 +233,16 @@ async function main() {
           let inSimd = fbSimd;
           let inScal = fbScal;
           if (straddle === 0) {
-            txSimd.renderFrame(pair, fbSimd, AirgapPixelFormat.RGBA8);
-            txScal.renderFrame(pair, fbScal, AirgapPixelFormat.RGBA8);
+            txSimd.renderFrame(pair, fbSimd, AirgapPixelFormat.RGBA32);
+            txScal.renderFrame(pair, fbScal, AirgapPixelFormat.RGBA32);
             ensure(Buffer.compare(fbSimd, fbScal) === 0, `${dpName} frame ${pair} SIMD128 != Scalar`);
           } else {
             const fOdd = pair * 2 + 1;
             const fNextEven = pair * 2 + 2;
-            txSimd.renderFrame(fOdd, prevSimd, AirgapPixelFormat.RGBA8);
-            txScal.renderFrame(fOdd, prevScal, AirgapPixelFormat.RGBA8);
-            txSimd.renderFrame(fNextEven, fbSimd, AirgapPixelFormat.RGBA8);
-            txScal.renderFrame(fNextEven, fbScal, AirgapPixelFormat.RGBA8);
+            txSimd.renderFrame(fOdd, prevSimd, AirgapPixelFormat.RGBA32);
+            txScal.renderFrame(fOdd, prevScal, AirgapPixelFormat.RGBA32);
+            txSimd.renderFrame(fNextEven, fbSimd, AirgapPixelFormat.RGBA32);
+            txScal.renderFrame(fNextEven, fbScal, AirgapPixelFormat.RGBA32);
             ensure(Buffer.compare(prevSimd, prevScal) === 0, `${dpName} odd ${fOdd} SIMD128 != Scalar`);
             ensure(Buffer.compare(fbSimd, fbScal) === 0, `${dpName} even ${fNextEven} SIMD128 != Scalar`);
             for (let i = 0; i < blendSimd.byteLength; i++) {
@@ -235,8 +253,8 @@ async function main() {
             inScal = blendScal;
           }
 
-          const stSimd = rxSimd.ingestFrame(inSimd, AIRGAP_DEFAULT_WIDTH, AIRGAP_DEFAULT_HEIGHT);
-          const stScal = rxScal.ingestFrame(inScal, AIRGAP_DEFAULT_WIDTH, AIRGAP_DEFAULT_HEIGHT);
+          const stSimd = rxSimd.pushFrame(inSimd, AIRGAP_DEFAULT_WIDTH, AIRGAP_DEFAULT_HEIGHT);
+          const stScal = rxScal.pushFrame(inScal, AIRGAP_DEFAULT_WIDTH, AIRGAP_DEFAULT_HEIGHT);
           ensure(stSimd.status === stScal.status, `${dpName}(s=${straddle}): status mismatch at ${pair}`);
           ensure(stSimd.unitsDecodedThisFrame === stScal.unitsDecodedThisFrame,
                  `${dpName}(s=${straddle}): decoded unit count mismatch (${stSimd.unitsDecodedThisFrame} vs ${stScal.unitsDecodedThisFrame})`);
@@ -288,12 +306,12 @@ async function main() {
     try {
       let autoStopped = false;
       for (let f = 0; f < 16 && !autoStopped; f++) {
-        txSimd.renderFrame(f, fbSimd, AirgapPixelFormat.RGBA8);
-        txScal.renderFrame(f, fbScal, AirgapPixelFormat.RGBA8);
+        txSimd.renderFrame(f, fbSimd, AirgapPixelFormat.RGBA32);
+        txScal.renderFrame(f, fbScal, AirgapPixelFormat.RGBA32);
         ensure(Buffer.compare(fbSimd, fbScal) === 0, `Duplex frame ${f} SIMD128 != Scalar`);
 
-        const stS = rxSimd.ingestFrame(fbSimd, AIRGAP_DEFAULT_WIDTH, AIRGAP_DEFAULT_HEIGHT);
-        const stC = rxScal.ingestFrame(fbScal, AIRGAP_DEFAULT_WIDTH, AIRGAP_DEFAULT_HEIGHT);
+        const stS = rxSimd.pushFrame(fbSimd, AIRGAP_DEFAULT_WIDTH, AIRGAP_DEFAULT_HEIGHT);
+        const stC = rxScal.pushFrame(fbScal, AIRGAP_DEFAULT_WIDTH, AIRGAP_DEFAULT_HEIGHT);
         ensure(stS.status === stC.status, `Duplex rx mismatch at f=${f}`);
 
         const bStateS = rxSimd.feedback();
@@ -301,13 +319,13 @@ async function main() {
         ensure(bStateS.sha256Tag === bStateC.sha256Tag && bStateS.ackDone === bStateC.ackDone,
                `Duplex feedback mismatch at f=${f}`);
 
-        modSimd.renderBeacon(bStateS, 640, 320, bcnSimd, AirgapPixelFormat.RGBA8);
-        modScal.renderBeacon(bStateC, 640, 320, bcnScal, AirgapPixelFormat.RGBA8);
+        modSimd.renderBeacon(bStateS, 640, 320, bcnSimd, AirgapPixelFormat.RGBA32);
+        modScal.renderBeacon(bStateC, 640, 320, bcnScal, AirgapPixelFormat.RGBA32);
         ensure(Buffer.compare(bcnSimd, bcnScal) === 0, `Beacon RGBA SIMD128 != Scalar at f=${f}`);
 
-        const fbResS = txSimd.ingestBeacon(bcnSimd, 640, 320, AirgapPixelFormat.RGBA8);
-        const fbResC = txScal.ingestBeacon(bcnScal, 640, 320, AirgapPixelFormat.RGBA8);
-        ensure(JSON.stringify(fbResS) === JSON.stringify(fbResC), `ingestBeacon result SIMD128 != Scalar at f=${f}`);
+        const fbResS = txSimd.pushBeacon(bcnSimd, 640, 320, AirgapPixelFormat.RGBA32);
+        const fbResC = txScal.pushBeacon(bcnScal, 640, 320, AirgapPixelFormat.RGBA32);
+        ensure(JSON.stringify(fbResS) === JSON.stringify(fbResC), `pushBeacon result SIMD128 != Scalar at f=${f}`);
         ensure(fbResS.beaconDetected && fbResS.peerRxLocked, `Expected locked return beacon detected at f=${f}`);
 
         if (fbResS.transferComplete) autoStopped = true;
@@ -373,11 +391,11 @@ async function main() {
       let doneS = false;
       let doneC = false;
       for (let f = 600; f < 616 && (!doneS || !doneC); f++) {
-        txWasm.renderFrame(f, fbSimd, AirgapPixelFormat.RGBA8);
-        txScal.renderFrame(f, fbScal, AirgapPixelFormat.RGBA8);
+        txWasm.renderFrame(f, fbSimd, AirgapPixelFormat.RGBA32);
+        txScal.renderFrame(f, fbScal, AirgapPixelFormat.RGBA32);
         ensure(Buffer.compare(fbSimd, fbScal) === 0, `Cold-join frame ${f} SIMD128 != Scalar`);
-        const stS = rxSimd.ingestFrame(fbSimd, AIRGAP_DEFAULT_WIDTH, AIRGAP_DEFAULT_HEIGHT);
-        const stC = rxScal.ingestFrame(fbScal, AIRGAP_DEFAULT_WIDTH, AIRGAP_DEFAULT_HEIGHT);
+        const stS = rxSimd.pushFrame(fbSimd, AIRGAP_DEFAULT_WIDTH, AIRGAP_DEFAULT_HEIGHT);
+        const stC = rxScal.pushFrame(fbScal, AIRGAP_DEFAULT_WIDTH, AIRGAP_DEFAULT_HEIGHT);
         if (stS.status === AirgapStatus.COMPLETE) doneS = true;
         if (stC.status === AirgapStatus.COMPLETE) doneC = true;
       }
@@ -409,21 +427,21 @@ async function main() {
       const bigBuf = new Uint8Array(9000 * 120 * 4);
       for (const badNum of [NaN, Infinity, -Infinity, -1, 1.5, 0x100000000]) {
         expectThrows(() => txB.renderFrame(badNum), RangeError, `renderFrame(${badNum})`);
-        expectThrows(() => rxB.ingestFrame(bigBuf, badNum, 240), RangeError, `ingestFrame w=${badNum}`);
-        expectThrows(() => rxB.ingestFrame(bigBuf, 320, badNum), RangeError, `ingestFrame h=${badNum}`);
-        expectThrows(() => rxB.ingestFrame(bigBuf, 320, 240, AirgapPixelFormat.RGBA8, badNum), RangeError, `ingestFrame stride=${badNum}`);
-        expectThrows(() => txB.ingestBeacon(bigBuf, badNum, 240), RangeError, `ingestBeacon w=${badNum}`);
+        expectThrows(() => rxB.pushFrame(bigBuf, badNum, 240), RangeError, `pushFrame w=${badNum}`);
+        expectThrows(() => rxB.pushFrame(bigBuf, 320, badNum), RangeError, `pushFrame h=${badNum}`);
+        expectThrows(() => rxB.pushFrame(bigBuf, 320, 240, AirgapPixelFormat.RGBA32, badNum), RangeError, `pushFrame stride=${badNum}`);
+        expectThrows(() => txB.pushBeacon(bigBuf, badNum, 240), RangeError, `pushBeacon w=${badNum}`);
       }
-      expectThrows(() => rxB.ingestFrame(bigBuf, 9000, 120), RangeError, "ingestFrame width > 8192");
-      expectThrows(() => txB.ingestBeacon(bigBuf, 9000, 120), RangeError, "ingestBeacon width > 8192");
-      expectThrows(() => rxB.ingestFrame(bigBuf, 320, 240, AirgapPixelFormat.RGBA8, 320 * 4 - 1), RangeError, "tight strideBytes");
-      expectThrows(() => txB.ingestBeacon(bigBuf, 320, 240, AirgapPixelFormat.RGBA8, 320 * 4 - 1), RangeError, "beacon tight strideBytes");
+      expectThrows(() => rxB.pushFrame(bigBuf, 9000, 120), RangeError, "pushFrame width > 8192");
+      expectThrows(() => txB.pushBeacon(bigBuf, 9000, 120), RangeError, "pushBeacon width > 8192");
+      expectThrows(() => rxB.pushFrame(bigBuf, 320, 240, AirgapPixelFormat.RGBA32, 320 * 4 - 1), RangeError, "tight strideBytes");
+      expectThrows(() => txB.pushBeacon(bigBuf, 320, 240, AirgapPixelFormat.RGBA32, 320 * 4 - 1), RangeError, "beacon tight strideBytes");
 
       const detAb = new ArrayBuffer(64);
       const detU8 = new Uint8Array(detAb);
       structuredClone(detAb, { transfer: [detAb] });
       expectThrows(() => modSimd.createSender(detU8), TypeError, "createSender detached view");
-      expectThrows(() => rxB.ingestFrame(detU8, 160, 120), TypeError, "ingestFrame detached view");
+      expectThrows(() => rxB.pushFrame(detU8, 160, 120), TypeError, "pushFrame detached view");
     } finally {
       rxB.destroy();
       txB.destroy();
@@ -443,7 +461,7 @@ async function main() {
       const disp = new Uint8Array(AIRGAP_DEFAULT_WIDTH * AIRGAP_DEFAULT_HEIGHT * 4);
       const camFrames = [];
       for (let f = 0; f < 16; f++) {
-        tx.renderFrame(65530 + f, disp, AirgapPixelFormat.RGBA8);
+        tx.renderFrame(65530 + f, disp, AirgapPixelFormat.RGBA32);
         const cam = new Uint8Array(camW * camH * 4);
         cam.fill(20);
         for (let cy = 0; cy < camH; cy++) {
@@ -478,7 +496,7 @@ async function main() {
       // Warm V8 TurboFan JIT
       for (let w = 0; w < 2; w++) {
         const rxWarm = modSimd.createReceiver({ maxCameraWidth: camW, maxCameraHeight: camH, maxTransferBytes: 131072 });
-        for (let i = 0; i < 8; i++) rxWarm.ingestFrame(camFrames[i], camW, camH);
+        for (let i = 0; i < 8; i++) rxWarm.pushFrame(camFrames[i], camW, camH);
         rxWarm.destroy();
       }
 
@@ -487,13 +505,13 @@ async function main() {
       let doneS = false, doneC = false;
       for (let i = 0; i < camFrames.length; i++) {
         const t0 = performance.now();
-        const stS = rxSimd.ingestFrame(camFrames[i], camW, camH);
+        const stS = rxSimd.pushFrame(camFrames[i], camW, camH);
         times.push(performance.now() - t0);
         simdLog.push(stS);
         if (stS.status === AirgapStatus.COMPLETE) { doneS = true; break; }
       }
       for (let i = 0; i < simdLog.length; i++) {
-        const stC = rxScal.ingestFrame(camFrames[i], camW, camH);
+        const stC = rxScal.pushFrame(camFrames[i], camW, camH);
         const stS = simdLog[i];
         ensure(stS.status === stC.status && stS.unitsDecodedThisFrame === stC.unitsDecodedThisFrame,
                `1080x768 SIMD128 != Scalar parity mismatch at frameSeq=${65530 + i}`);
@@ -555,8 +573,8 @@ async function main() {
       let doneS = false, doneC = false;
       for (let cap = 0; cap < 48 && (!doneS || !doneC); cap++) {
         const bf = 4088 + Math.floor(cap * 3.315);
-        tx.renderFrame(bf, f0, AirgapPixelFormat.RGBA8);
-        tx.renderFrame(bf + 1, f1, AirgapPixelFormat.RGBA8);
+        tx.renderFrame(bf, f0, AirgapPixelFormat.RGBA32);
+        tx.renderFrame(bf + 1, f1, AirgapPixelFormat.RGBA32);
         for (let i = 0; i < f0.byteLength; i += 4) {
           for (let c = 0; c < 3; c++) {
             const v = (1.0 - 0.342) * f0[i + c] + 0.342 * f1[i + c];
@@ -580,8 +598,8 @@ async function main() {
           renderSubRectToCam(fb, 0, 0, 1664, 960, cam, camW, camH, 68, 203, 944, 545);
         }
 
-        const stS = rxSimd.ingestFrame(cam, camW, camH);
-        const stC = rxScal.ingestFrame(cam, camW, camH);
+        const stS = rxSimd.pushFrame(cam, camW, camH);
+        const stC = rxScal.pushFrame(cam, camW, camH);
         ensure(stS.status === stC.status && stS.anchorsDetected === stC.anchorsDetected &&
                stS.unitsDecodedThisFrame === stC.unitsDecodedThisFrame,
                `Zoom-out/18FPS SIMD128 != Scalar mismatch at cap=${cap}`);
@@ -626,8 +644,8 @@ async function main() {
 
       let done = false;
       for (let f = 0; f < 160 && !done; f++) {
-        txDef.renderFrame(f, fbSimd, AirgapPixelFormat.RGBA8);
-        const st = rxDef.ingestFrame(fbSimd, AIRGAP_DEFAULT_WIDTH, AIRGAP_DEFAULT_HEIGHT);
+        txDef.renderFrame(f, fbSimd, AirgapPixelFormat.RGBA32);
+        const st = rxDef.pushFrame(fbSimd, AIRGAP_DEFAULT_WIDTH, AIRGAP_DEFAULT_HEIGHT);
         ensure(st.status >= 0, `1.1 MiB default transfer error at frame ${f}: ${st.status}`);
         if (st.status === AirgapStatus.COMPLETE) done = true;
       }
@@ -662,19 +680,19 @@ async function main() {
       }, 640, 320);
 
       // Frame 0 (~13.7 KiB < 50 KiB): premature DONE beacon MUST NOT trigger transferComplete!
-      txBcn.renderFrame(0, fbSimd, AirgapPixelFormat.RGBA8);
-      const r0 = txBcn.ingestBeacon(bcnOk, 640, 320);
+      txBcn.renderFrame(0, fbSimd, AirgapPixelFormat.RGBA32);
+      const r0 = txBcn.pushBeacon(bcnOk, 640, 320);
       ensure(r0.beaconDetected && !r0.transferComplete,
              `Unexpected early DONE completion after 1 frame: ${JSON.stringify(r0)}`);
 
-      for (let f = 1; f < 5; f++) txBcn.renderFrame(f, fbSimd, AirgapPixelFormat.RGBA8);
+      for (let f = 1; f < 5; f++) txBcn.renderFrame(f, fbSimd, AirgapPixelFormat.RGBA32);
       // Foreign SHA-256 tag MUST NOT trigger transferComplete even after 5 frames!
-      const rForeign = txBcn.ingestBeacon(bcnForeign, 640, 320);
+      const rForeign = txBcn.pushBeacon(bcnForeign, 640, 320);
       ensure(rForeign.beaconDetected && !rForeign.transferComplete,
              `Foreign tag DONE beacon falsely completed transfer: ${JSON.stringify(rForeign)}`);
 
       // Matching SHA-256 tag after >= 50 KiB emitted MUST complete cleanly!
-      const rDone = txBcn.ingestBeacon(bcnOk, 640, 320);
+      const rDone = txBcn.pushBeacon(bcnOk, 640, 320);
       ensure(rDone.beaconDetected && rDone.transferComplete && rDone.status === AirgapStatus.COMPLETE,
              `Expected DONE completion after 5 frames: ${JSON.stringify(rDone)}`);
     } finally {
@@ -713,11 +731,11 @@ async function main() {
 
       for (const [label, buf] of [["RandomNoise", imgNoise], ["DenseClutter", imgClutter]]) {
         rxUnl.reset();
-        for (let i = 0; i < 6; i++) rxUnl.ingestFrame(buf, W, H, AirgapPixelFormat.RGBA8);
+        for (let i = 0; i < 6; i++) rxUnl.pushFrame(buf, W, H, AirgapPixelFormat.RGBA32);
         const times = [];
         for (let i = 0; i < 18; i++) {
           const t0 = performance.now();
-          const st = rxUnl.ingestFrame(buf, W, H, AirgapPixelFormat.RGBA8);
+          const st = rxUnl.pushFrame(buf, W, H, AirgapPixelFormat.RGBA32);
           times.push(performance.now() - t0);
           ensure(st.anchorsDetected === 0 && st.unitsDecodedThisFrame === 0,
                  `Unexpected false lock/decode on ${label}: ${JSON.stringify(st)}`);
@@ -818,8 +836,8 @@ async function main() {
           }
         }
 
-        const stS = rxSimd.ingestFrame(cam, W, H, AirgapPixelFormat.RGBA8);
-        const stC = rxScal.ingestFrame(cam, W, H, AirgapPixelFormat.RGBA8);
+        const stS = rxSimd.pushFrame(cam, W, H, AirgapPixelFormat.RGBA32);
+        const stC = rxScal.pushFrame(cam, W, H, AirgapPixelFormat.RGBA32);
         ensure(stS.status === stC.status && stS.anchorsDetected === stC.anchorsDetected &&
                stS.unitsDecodedThisFrame === stC.unitsDecodedThisFrame,
                `Tilted 1080x1920 SIMD128 != Scalar at f=${f}: ${JSON.stringify(stS)} vs ${JSON.stringify(stC)}`);
@@ -999,8 +1017,8 @@ async function main() {
             cam768[o] = q; cam768[o + 1] = q; cam768[o + 2] = q; cam768[o + 3] = 255;
           }
         }
-        const stPS = rxPhotoSimd.ingestFrame(cam768, 768, 768, AirgapPixelFormat.RGBA8);
-        const stPC = rxPhotoScal.ingestFrame(cam768, 768, 768, AirgapPixelFormat.RGBA8);
+        const stPS = rxPhotoSimd.pushFrame(cam768, 768, 768, AirgapPixelFormat.RGBA32);
+        const stPC = rxPhotoScal.pushFrame(cam768, 768, 768, AirgapPixelFormat.RGBA32);
         ensure(stPS.status === stPC.status && stPS.anchorsDetected === stPC.anchorsDetected &&
                stPS.uniqueBlocksCollected === stPC.uniqueBlocksCollected,
                `Partial-Crop 768x768 WASM SIMD128 != Scalar at f=${f}`);

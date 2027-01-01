@@ -134,6 +134,11 @@ static inline void dpw_reduce_small_step(
   }
 
   int32_t tu[32], bu[32], tv[32], bv[32];
+#if defined(__aarch64__) && defined(__GNUC__) && !defined(__clang__)
+  // Keep the vectorized interpolation loop rolled. Expanding all four
+  // coordinate tables at once spills a NEON register on GCC 13.
+#pragma GCC unroll 1
+#endif
   for (int k = 0; k < 32; ++k) {
     const int32_t lx = 2 * k + 1;
     const int32_t wx0 = 64 - lx;

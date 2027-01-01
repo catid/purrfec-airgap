@@ -95,6 +95,7 @@ test("running Reset re-arms once, overlay debounce, session changes and versione
     height = 180;
     classList = { add() {}, remove() {}, toggle() {} };
     addEventListener(type, fn) { this[type] = fn; }
+    replaceChildren(...children) { this.children = children; }
     setAttribute() {}
     removeAttribute() {}
     focus() {}
@@ -109,6 +110,9 @@ test("running Reset re-arms once, overlay debounce, session changes and versione
   }
   let now = 100, worker;
   globalThis.performance = { now: () => now };
+  globalThis.Option = class {
+    constructor(label, value) { Object.assign(this, { label, value }); }
+  };
   globalThis.window = new Element();
   globalThis.document = Object.assign(new Element(), { getElementById: el });
   globalThis.requestAnimationFrame = fn => frames.push(fn);
@@ -116,7 +120,7 @@ test("running Reset re-arms once, overlay debounce, session changes and versione
   globalThis.Worker = class extends Element {
     constructor(url) { super(); worker = this; loaded.push(url); }
     postMessage(msg) {
-      sent.push(msg);
+      sent.push(structuredClone(msg));
       if (msg.type === "init") queueMicrotask(() => this.message({ data: { type: "ready" } }));
     }
   };
@@ -188,7 +192,7 @@ test("running Reset re-arms once, overlay debounce, session changes and versione
   frames.shift()();
   assert.equal(sent.filter(m => m.type === "frame").length, 4);
   hook.deregister();
-  for (const name of ["app", "guidance", "qr", "airgap", "rx_worker"]) {
+  for (const name of ["app", "guidance", "qr", "airgap", "rx_worker", "capture", "wasm_loader"]) {
     const urls = loaded.filter(url => url.pathname.endsWith("/" + name + ".mjs"));
     assert.ok(urls.length);
     for (const url of urls) assert.equal(url.search, appUrl.search);
@@ -196,7 +200,7 @@ test("running Reset re-arms once, overlay debounce, session changes and versione
   assert.equal(new URL(sent[0].wasmUrl).search, appUrl.search);
   for (const url of fetched) assert.equal(url.search, appUrl.search);
 
-  // Multi-lens mobile camera constraints, continuous focus, 100ms HAL switch, diagnostics & ROI sub-rect guard
+  // Multi-lens mobile camera constraints, continuous focus, 400ms HAL switch, diagnostics & ROI sub-rect guard
   const gumCalls = [];
   let focusCalls = [];
   let stoppedIds = [];
@@ -230,7 +234,7 @@ test("running Reset re-arms once, overlay debounce, session changes and versione
       mediaDevices: {
         getUserMedia: async constraints => {
           gumCalls.push(constraints);
-          const reqId = constraints?.video?.deviceId?.exact || "rear-wide";
+          const reqId = constraints?.video?.deviceId?.ideal || "rear-wide";
           const lbl = reqId === "rear-tele" ? "camera2 2, facing back" : "camera2 0, facing back";
           const trk = makeTrack(reqId, lbl, true);
           return { getTracks: () => [trk], getVideoTracks: () => [trk] };
@@ -250,19 +254,19 @@ test("running Reset re-arms once, overlay debounce, session changes and versione
   });
 
   await el("camStartBtn").click();
-  assert.deepEqual(gumCalls[0].video.frameRate, { ideal: 30, max: 60 });
+  assert.deepEqual(gumCalls[0].video.frameRate, { ideal: 30 });
   assert.deepEqual(gumCalls[0].video.facingMode, { ideal: "environment" });
   assert.equal(focusCalls.length, 1);
-  assert.deepEqual(focusCalls[0].c, { advanced: [{ focusMode: "continuous" }] });
+  assert.deepEqual(focusCalls[0].c, { advanced: [{ focusMode: "continuous" }, { exposureMode: "continuous" }] });
   assert.equal(el("camLensBtn").disabled, false);
 
-  // Switch lens: stops active track, waits >= 100ms, opens rear-tele without resetting worker blocks
+  // Switch lens: stops active track, waits >= 400ms, opens rear-tele without resetting worker blocks
   const resetsBeforeSwitch = sent.filter(m => m.type === "reset").length;
   await el("camLensBtn").click();
   assert.ok(stoppedIds.includes("rear-wide"));
   assert.equal(gumCalls.length, 2);
-  assert.deepEqual(gumCalls[1].video.deviceId, { exact: "rear-tele" });
-  assert.deepEqual(gumCalls[1].video.frameRate, { ideal: 30, max: 60 });
+  assert.deepEqual(gumCalls[1].video.deviceId, { ideal: "rear-tele" });
+  assert.deepEqual(gumCalls[1].video.frameRate, { ideal: 30 });
   assert.equal(focusCalls.length, 2);
   assert.equal(focusCalls[1].id, "rear-tele");
   assert.equal(sent.filter(m => m.type === "reset").length, resetsBeforeSwitch);
@@ -391,10 +395,24 @@ test("Worker resets a corrupt mixed stream and verifies the replacement file", a
   const a = mod.createSender(photo);
   const bytes = Uint8Array.from(photo, x => x ^ 0xff);
   const b = mod.createSender(bytes);
-  const frame = (tx, n) => send({ type: "frame", gen: 7, width: 1664, height: 960,
-    buf: tx.renderFrame(n).buffer });
+  const frame = (tx, n) => {
+    const pixels = tx.renderFrame(n);
+    // Prefix an entire row of padding to verify the worker honors the offset.
+    const byteOffset = 1664 * 4;
+    const padded = new Uint8Array(pixels.byteLength + byteOffset);
+    padded.set(pixels, byteOffset);
+    return send({ type: "frame", gen: 7, width: 1664, height: 960,
+      discontinuity: n === 0, buf: padded.buffer, byteOffset });
+  };
   try {
-    assert.equal((await frame(a, 0)).type, "frameResult");
+    const first = await frame(a, 0);
+    assert.equal(first.type, "frameResult");
+    assert.equal(typeof first.st.manifestReady, "boolean");
+    assert.ok(Number.isInteger(first.st.guidanceFlags));
+    assert.ok(first.st.uniqueBlocksCollected > 0);
+    const short = await send({ type: "frame", gen: 7, width: 1664, height: 960,
+      buf: new ArrayBuffer(1664 * 960 * 4), byteOffset: 1 });
+    assert.equal(short.type, "workerError");
     let msg;
     for (let i = 1; i < 12; ++i) {
       msg = await frame(b, i);

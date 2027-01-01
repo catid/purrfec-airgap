@@ -49,9 +49,9 @@ cmake --build build --parallel
 ctest --test-dir build --output-on-failure
 ```
 
-Use [Bobcat 1.0](https://github.com/catid/bobcat) commit `7203e8f` in `../bobcat` or supply its actual path. Upgrade both optical endpoints together. Matching ABI numbers alone cannot establish wire compatibility. The `airgap_inner` test checks all three 28-byte codewords against fixed vectors.
+Use [Bobcat 1.0](https://github.com/catid/bobcat) commit `d2327a9` in `../bobcat` or supply its actual path. Upgrade both optical endpoints together. Matching ABI numbers alone cannot establish wire compatibility. The `airgap_inner` test checks all three 28-byte codewords against fixed vectors.
 
-[CMake](../CMakeLists.txt) can fetch the pinned sources when the commits are available from their remotes. For an offline build also set `-DAIRGAP_WIREHAIR_DIR=/path/to/wirehair` to [Wirehair](https://github.com/catid/wirehair/tree/7ab139673286f90a646cd171a4025dcf769aa59d). Each directory must contain `CMakeLists.txt`.
+[CMake](../CMakeLists.txt) fetches the pinned sources when no local directories are supplied. For an offline build also set `-DAIRGAP_WIREHAIR_DIR=/path/to/wirehair` to [Wirehair](https://github.com/catid/wirehair/tree/be044d7aea66d21d0a54ae19eb76bfecd6aa483d). Each directory must contain `CMakeLists.txt`.
 
 ### What does the CLI read and write?
 
@@ -160,9 +160,11 @@ Save this as `roundtrip.c`. It uses POSIX `posix_memalign` to give each handle i
 #include <string.h>
 
 int main(void) {
-    airgap_config_t cfg;
-    airgap_config_init(&cfg);
-    cfg.max_transfer_bytes = 4096;
+    airgap_sender_config_t tx_cfg;
+    airgap_receiver_config_t rx_cfg;
+    airgap_sender_config_init(&tx_cfg);
+    airgap_receiver_config_init(&rx_cfg);
+    tx_cfg.max_transfer_bytes = rx_cfg.max_transfer_bytes = 4096;
     const uint32_t w = AIRGAP_DEFAULT_WIDTH, h = AIRGAP_DEFAULT_HEIGHT;
     const size_t stride = 4u * w, bytes = stride * h;
     unsigned char input[4096], output[4096];
@@ -173,9 +175,9 @@ int main(void) {
     airgap_sender_t *tx = NULL;
     airgap_receiver_t *rx = NULL;
     int result = EXIT_FAILURE;
-    airgap_status_t st = airgap_sender_workspace_size(&cfg, sizeof input, &tx_size);
+    airgap_status_t st = airgap_sender_workspace_size(&tx_cfg, sizeof input, &tx_size);
     if (st != AIRGAP_OK) goto finish;
-    st = airgap_receiver_workspace_size(&cfg, &rx_size);
+    st = airgap_receiver_workspace_size(&rx_cfg, &rx_size);
     if (st != AIRGAP_OK) goto finish;
 
     if (posix_memalign(&tx_mem, AIRGAP_WORKSPACE_ALIGN, tx_size) ||
@@ -184,18 +186,21 @@ int main(void) {
         fputs("Allocation failed\n", stderr);
         goto finish;
     }
-    st = airgap_sender_init(&cfg, input, sizeof input, "sample.bin",
+    st = airgap_sender_init(&tx_cfg, input, sizeof input, "sample.bin",
                             tx_mem, tx_size, &tx);
     if (st != AIRGAP_OK) goto finish;
-    st = airgap_receiver_init(&cfg, rx_mem, rx_size, &rx);
+    st = airgap_receiver_init(&rx_cfg, rx_mem, rx_size, &rx);
     if (st != AIRGAP_OK) goto finish;
 
     for (uint32_t seq = 0; seq < 32; ++seq) {
-        st = airgap_sender_render_frame(tx, seq, AIRGAP_PIXFMT_RGBA8,
-                                        frame, stride, bytes);
+        airgap_target_t canvas = { .format = AIRGAP_PIXFMT_RGBA32,
+            .width = w, .height = h, .data = frame, .stride_bytes = stride,
+            .data_bytes = bytes };
+        st = airgap_sender_render_frame(tx, seq, &canvas);
         if (st != AIRGAP_OK) goto finish;
-        st = airgap_receiver_ingest_frame(rx, AIRGAP_PIXFMT_RGBA8,
-                                          frame, w, h, stride, NULL);
+        airgap_image_t view = { .format = AIRGAP_PIXFMT_RGBA32,
+            .width = w, .height = h, .data = frame, .stride_bytes = stride };
+        st = airgap_receiver_push_frame(rx, &view, NULL, NULL);
         if (st == AIRGAP_NEED_MORE) continue;
         if (st != AIRGAP_COMPLETE) goto finish;
         st = airgap_receiver_copy_payload(rx, output, sizeof output, &written);
@@ -226,42 +231,59 @@ The loop limit bounds this example. On a display, advance `frame_seq` for each n
 
 ### What lives in each buffer?
 
-Call `airgap_config_init` before setting options. Query both sizes again whenever you change the configuration or sender payload length.
+Call `airgap_sender_config_init` or `airgap_receiver_config_init` before setting options. Query both sizes again whenever you change the configuration or sender payload length.
 
 The encoder copies the file and name on successful initialization. Both handles live inside their arenas, so keep the arenas at fixed addresses until the last call and then free them yourself.
 
 | Configuration field | C default | Accepted values and effects |
 | --- | --- | --- |
-| `canvas_width`, `canvas_height` | 1664, 960 | Fixed sender dimensions |
 | `max_camera_width`, `max_camera_height` | 1920, 1080 | Width 160–8192, height 120–8192. Set both explicitly for portrait input. |
 | `max_transfer_bytes` | 1 MiB | 1–33,554,432. Files can be empty. The limit excludes the 64-byte manifest. |
-| `display_profile` | `AIRGAP_DISPLAY_UNIVERSAL` | The other value is `AIRGAP_DISPLAY_FAST_IPS_OLED`. The receiver validates the field and learns the actual setting from the sender. |
+| `display_profile` | `AIRGAP_DISPLAY_UNIVERSAL` | The other value is `AIRGAP_DISPLAY_FAST_IPS_OLED`. Only the sender configures this field. The receiver learns the setting from the display. |
 | `backend` | `AIRGAP_BACKEND_AUTO` | Choose an available [kernel implementation](../simd_details.md) or let the library choose. |
 | `flags` | `AIRGAP_FLAG_NONE` | Enable `AIRGAP_FLAG_ENABLE_BEACON_RX` before sizing a sender that needs a camera. |
 | `modulation_depth` | 0.40 | Finite 0.10–0.46. The renderer caps the swing at the 0.40 setting. |
 
 Each camera frame must be at least 160 × 120 and fit both configured maxima. For a 1080 × 1920 portrait camera, set `max_camera_width = 1080` and `max_camera_height = 1920` before querying the receiver workspace.
 
-The receiver reserves space for the largest allowed camera image and transfer. For example, a 1080 × 768 receiver with a 65,472-byte file limit needs **4,846,400 bytes** in the measured native build. Your camera buffers are separate.
+The receiver reserves space for the largest allowed camera image and transfer. Query the required bytes with the configuration you plan to use. Your camera buffers are separate.
 
 <details>
 <summary>How are sessions distinguished?</summary>
 
-The default `session_seed` is `0x50555252`. If you explicitly set it to zero on the sender, the sender reads the first four SHA-256 bytes as a little-endian integer and sets its low bit. The receiver accepts any advertised seed with zero or the default, and otherwise requires a match.
+The sender defaults to `session_seed = 0x50555252` and the receiver defaults to zero. If you explicitly set it to zero on the sender, the sender reads the first four SHA-256 bytes as a little-endian integer and sets its low bit. The receiver accepts any advertised seed with zero or the default, and otherwise requires a match.
 
 The sender's `session_epoch` ranges from 0 to 255 and defaults to zero. The receiver learns the epoch from an accepted bootstrap descriptor and rejects later mismatches.
 
 Setting the receiver field alone doesn't pin the first descriptor. Use `airgap_receiver_reset` before changing files or display profiles, even if the filename and size match.
 
-Leave `abi_version`, `struct_size` and `reserved0` as initialized. The [C header](../include/airgap/airgap.h) fixes the configuration at 64 bytes, the public manifest at 72, frame statistics at 136 and diagnostics at 256. The [64-byte wire manifest](../codec_details.md#what-goes-into-the-fountain) has its own layout.
+Leave `abi_version`, `struct_size` and `reserved0` as initialized. The [C header](../include/airgap/airgap.h) fixes the sender and receiver configurations at 56 and 40 bytes, the public manifest at 72, frame statistics at 144 and diagnostics at 256. The [64-byte wire manifest](../codec_details.md#what-goes-into-the-fountain) has its own layout.
 
 </details>
 
-For `AIRGAP_PIXFMT_RGBA8` and `AIRGAP_PIXFMT_BGRA8` use four bytes per pixel. `AIRGAP_PIXFMT_RGB8` uses three and `AIRGAP_PIXFMT_GRAY8` uses one. The optical frame is grayscale, and the decoder ignores alpha.
+For `AIRGAP_PIXFMT_RGBA32` and `AIRGAP_PIXFMT_BGRA32` use four bytes per pixel. `AIRGAP_PIXFMT_RGB24` and `AIRGAP_PIXFMT_BGR24` use three and `AIRGAP_PIXFMT_GRAY8` uses one. The optical frame is grayscale, and the decoder ignores alpha.
 
 Use a byte stride of at least `width × bytes_per_pixel`. For odd sizes or padded rows, the required span is `(height − 1) × stride + width × bytes_per_pixel`.
 
 The C ingest functions take no buffer length, so the caller must provide that many readable bytes. Keep inputs, outputs, handle pointers and workspaces disjoint.
+
+For NV12, NV21 or I420 set even dimensions and put luma in `data`. Use `uv_data` for interleaved UV, interleaved VU or planar U, respectively. I420 also needs `v_data`. Set a byte stride for each plane. Render targets also require the available byte counts and receive neutral chroma. The main canvas is 1664 × 960. Use a separate target of the desired dimensions for `airgap_beacon_render`.
+
+```c
+#include <airgap/airgap.h>
+airgap_status_t capture(airgap_receiver_t *rx, const uint8_t *y, const uint8_t *uv,
+                        size_t pitch_y, size_t pitch_uv, int resumed,
+                        airgap_frame_stats_t *stats) {
+    airgap_image_t view = { .format = AIRGAP_PIXFMT_NV12, .width = 1280,
+        .height = 720, .data = y, .stride_bytes = pitch_y,
+        .uv_data = uv, .uv_stride_bytes = pitch_uv };
+    airgap_frame_meta_t meta = {0};
+    if (resumed) meta.flags = AIRGAP_FRAME_DISCONTINUITY;
+    return airgap_receiver_push_frame(rx, &view, &meta, stats);
+}
+```
+
+Use a discontinuity after a camera interruption. It discards transient optical evidence and waits for a fresh sender descriptor while preserving verified transfer progress. `timestamp_us` is informational. `airgap_receiver_reset` starts another transfer. Use `guidance_flags` to suggest framing changes and `manifest_ready` to check availability.
 
 ### When should I retry?
 
@@ -277,18 +299,18 @@ The C ingest functions take no buffer length, so the caller must provide that ma
 For an empty file, a null payload pointer and zero bytes are valid on input and output. Always pass a real `out_bytes` pointer. For nonempty files use the manifest to size the output, since a null destination returns `AIRGAP_ERR_INVALID_ARG`.
 
 <details>
-<summary>Where are the 22 C functions declared?</summary>
+<summary>Where are the 23 C functions declared?</summary>
 
 The [public header](../include/airgap/airgap.h) and [ELF version script](../src/airgap.map) describe the `AIRGAP_1.0` ABI. Both `airgap_abi_version()` and the header's `AIRGAP_ABI_VERSION` give `1u`. The separate diagnostic call `airgap_version_string()` returns `"1.0.0"`.
 
 | Purpose | Functions |
 | --- | --- |
-| Identify and configure | `airgap_abi_version`, `airgap_version_string`, `airgap_status_string`, `airgap_config_init` |
+| Identify and configure | `airgap_abi_version`, `airgap_version_string`, `airgap_status_string`, `airgap_sender_config_init` or `airgap_receiver_config_init` |
 | Choose kernels | `airgap_available_backends`, `airgap_backend_available`, `airgap_active_backend`, `airgap_backend_name` |
 | Send | `airgap_sender_workspace_size`, `airgap_sender_init`, `airgap_sender_manifest`, `airgap_sender_render_frame` |
-| Receive | `airgap_receiver_workspace_size`, `airgap_receiver_init`, `airgap_receiver_ingest_frame`, `airgap_receiver_reset` |
+| Receive | `airgap_receiver_workspace_size`, `airgap_receiver_init`, `airgap_receiver_push_frame`, `airgap_receiver_reset` |
 | Inspect and extract | `airgap_receiver_diagnostics`, `airgap_receiver_manifest`, `airgap_receiver_copy_payload` |
-| Acknowledge | `airgap_receiver_feedback`, `airgap_beacon_render`, `airgap_sender_ingest_beacon` |
+| Acknowledge | `airgap_receiver_feedback`, `airgap_beacon_render`, `airgap_sender_push_beacon` |
 
 </details>
 
@@ -305,17 +327,17 @@ airgap_status_t start_sender(airgap::SenderView& tx,
                              std::span<const uint8_t> file,
                              std::span<uint8_t> arena,
                              std::span<uint8_t> rgba) {
-    auto cfg = airgap::default_config();
+    auto cfg = airgap::sender_config();
     auto size = airgap::sender_workspace_bytes(cfg, file.size());
     if (!size) return size.status;
     if (arena.size() < size.value) return AIRGAP_ERR_BUFFER_TOO_SMALL;
     auto st = tx.init(cfg, file, "sample.bin", arena);
     if (st != AIRGAP_OK) return st;
-    return tx.render_frame(0, AIRGAP_PIXFMT_RGBA8, rgba, AIRGAP_DEFAULT_WIDTH * 4u);
+    return tx.render_frame(0, airgap::canvas(AIRGAP_PIXFMT_RGBA32, rgba, AIRGAP_DEFAULT_WIDTH * 4u));
 }
 ```
 
-Use `receiver_workspace_bytes(cfg)` and `ReceiverView::init` for the other end. `ingest_frame` accepts a pixel pointer, width, height, byte stride and optional statistics pointer after the format. It returns the same statuses as the C function.
+Use `receiver_workspace_bytes(airgap::receiver_config())` and `ReceiverView::init` for the other end. `push_frame(view, &stats, &meta)` accepts an `airgap_image_t` and optional statistics and metadata pointers. It returns the same statuses as the C function.
 
 ## Build the browser app
 
@@ -323,7 +345,7 @@ The [build script](../scripts/build_wasm.sh) needs Bash, Clang and Clang++ with 
 
 The script looks for Wirehair in `AIRGAP_WIREHAIR_DIR`, `../wirehair`, or `build/_deps/wirehair-src`, and looks for Bobcat in `AIRGAP_BOBCAT_DIR`, `../bobcat`, or `build/_deps/bobcat-src`. A CMake cache variable won't set the shell variables, while a normal FetchContent configure in `build` populates both `build/_deps/*-src` paths.
 
-AirGap builds only the tail-biting regime of Bobcat for native and browser use. The differential test compares the C99 plan API with the general encoder and decoder for the same profiles. Use the same compiler, sysroot and Bobcat checkout for both scripts. The field tests use Node.js 22.15 or newer.
+All three AirGap profiles use tail-biting convolutional coding. Standalone shared and browser builds omit LDPC. Native static libraries and CMake subprojects also enable LDPC so a linked Caracal reader can decode 64-byte tags. The differential test compares the C99 plan API with the general encoder and decoder for the same profiles. Use the same compiler, sysroot and Bobcat checkout for both scripts. The field tests use Node.js 22.15 or newer.
 
 ```bash
 export AIRGAP_BOBCAT_DIR=../bobcat
@@ -361,7 +383,7 @@ try {
   const rgba = new Uint8Array(tx.width * tx.height * 4);
   for (let seq = 0; seq < 32; ++seq) {
     tx.renderFrame(seq, rgba);
-    const stats = rx.ingestFrame(rgba, tx.width, tx.height);
+    const stats = rx.pushFrame(rgba, tx.width, tx.height);
     if (stats.status === AirgapStatus.COMPLETE) {
       deepStrictEqual(rx.copyPayload(), photo);
       console.log(rx.manifest().sha256Hex);
@@ -375,7 +397,7 @@ try {
 }
 ```
 
-The [TypeScript declarations](../bindings/wasm/airgap.d.ts) describe the options and return types. The wrapper defaults to tightly packed RGBA8 rows and throws on negative C statuses. Use `Uint8Array` views and call `destroy()` or `free()` when finished.
+The [TypeScript declarations](../bindings/wasm/airgap.d.ts) describe the options and return types. The wrapper defaults to tightly packed RGBA32 rows and throws on negative C statuses. For NV12 or NV21 supply contiguous Y and chroma with the same stride. For I420 use an even Y stride and half that stride for each chroma plane. Pass `true` as the sixth `pushFrame` argument on resume. Use `Uint8Array` views and call `destroy()` or `free()` when finished.
 
 The JavaScript sender defaults to at least 1 MiB of transfer capacity and expands to fit the input up to 32 MiB. The JavaScript receiver defaults to **32 MiB**. Lower `maxTransferBytes` when the upper bound is known.
 
@@ -383,7 +405,7 @@ Use `purrfec_airgap_scalar.wasm` on a runtime without SIMD128. The browser app [
 
 ## Why isn't the block count moving?
 
-Pass an `airgap_frame_stats_t` pointer as the last argument to `airgap_receiver_ingest_frame` for the current capture. Call `airgap_receiver_diagnostics` for the detailed snapshot. When lock is lost, the snapshot clears per-frame grid, refresh timing, SNR and decoded fields while retaining cumulative counters.
+Pass an `airgap_frame_stats_t` pointer as the last argument to `airgap_receiver_push_frame` for the current capture. Call `airgap_receiver_diagnostics` for the detailed snapshot. When lock is lost, the snapshot clears per-frame grid, refresh timing, SNR and decoded fields while retaining cumulative counters.
 
 | Observation | What to check |
 | --- | --- |
@@ -400,7 +422,7 @@ Pass an `airgap_frame_stats_t` pointer as the last argument to `airgap_receiver_
 - `frames_ingested` counts accepted camera calls. `frames_locked` counts captures with both geometry and timing. `corner_mask` marks ten screen regions and `reproj_rms_px` describes the registration fit.
 - `hdr_phases_valid` uses bit 0 for even refreshes and bit 1 for odd. Read only the corresponding `hdr_phase0_fseq` and `hdr_phase1_fseq`. `fseq_delta` subtracts successive dominant 12-bit indices, so it can jump at wraparound.
 - `level_decoded_frame`, `level_decoded_total` and `level_snr_db` use indices 0–4 for `S-1`, `Sfar`, `S0`, `S1` and `S2`. The sixth entry is unused.
-- `level_snr_db` reports an exponential moving average in dB for each shell. The first sample sets the estimate. Later updates use 35% of the new estimate and 65% of the previous one. An active shell with no new samples keeps its prior value. An inactive shell resets to zero. A single refresh uses either `Sfar` or `S0`, while a camera exposure straddling refreshes can include both. All four `band_snr_db` entries report the same collar estimate.
+- `level_snr_db` reports an exponential moving average in dB for each shell. The first sample sets the estimate. Later updates use 35% of the new estimate and 65% of the previous one. An active shell with no new samples keeps its previous value. An inactive shell resets to zero. A single refresh uses either `Sfar` or `S0`, while a camera exposure straddling refreshes can include both. All four `band_snr_db` entries report the same collar estimate.
 - `level_rejected_total[0]` accumulates rejections across **all shells**, including units with an unconfirmed epoch or incompatible timing. Entries `1..5` give the corresponding per-shell totals for `S-1`, `Sfar`, `S0`, `S1` and `S2`. Several candidate tag checks can lead to one rejection. `units_mac_rejected` gives the corresponding count for the current frame.
 - `units_decoded_this_frame` counts inner units, including bootstrap information. `unique_blocks_collected` counts fountain packets that pass the [duplicate filter](../codec_details.md#when-is-the-transfer-complete). One unit can carry two slices, and a large packet needs several slices.
 - Native stage times use microseconds and the WASM build leaves them zero. In the app, **Copy Diagnostics** includes `cam.grabMs`, `cam.wasmMs`, `cam.lockedWasmMs`, `cam.unlockedWasmMs`, `cam.roi`, `worker.active` and `worker.droppedBusyFrames`. The separate moving averages split at four detected anchors. The busy count records newly arrived camera frames skipped while the worker was decoding, and resets when starting the camera or resetting the fountain.
@@ -416,7 +438,7 @@ To add a return signal to the default one-way transfer, face two laptops toward 
 | Reserve sender camera space before initialization | Set `AIRGAP_FLAG_ENABLE_BEACON_RX` in `flags` | `flags: AirgapFlags.ENABLE_BEACON_RX` |
 | Get the receiver's current state | `airgap_receiver_feedback` | `rx.feedback()` |
 | Draw the card, for example at 640 × 320 | `airgap_beacon_render` | `codec.renderBeacon(state)` |
-| Check the sender's camera image | `airgap_sender_ingest_beacon` | `tx.ingestBeacon(pixels, w, h)` |
+| Check the sender's camera image | `airgap_sender_push_beacon` | `tx.pushBeacon(pixels, w, h)` |
 
 The card needs an output buffer of at least 180 × 96 pixels. The camera input to the beacon decoder must be at least 160 × 96 and fit the configured maxima. The [64-bit card](../codec_details.md#when-is-the-transfer-complete) carries a 32-bit status word and a 32-bit `SipHash-2-4` check.
 

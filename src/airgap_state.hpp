@@ -33,7 +33,7 @@ bool push_verified_fountain_packets(
 struct alignas(64) airgap_sender_t {
   uint64_t magic;
   size_t   ws_bytes;
-  airgap_config_t cfg;
+  airgap_sender_config_t cfg;
   airgap_backend_t active_backend;
   uint32_t display_profile;
   bool     beacon_rx_enabled;
@@ -62,7 +62,7 @@ struct alignas(64) airgap_sender_t {
 struct alignas(64) airgap_receiver_t {
   uint64_t magic;
   size_t   ws_bytes;
-  airgap_config_t cfg;
+  airgap_receiver_config_t cfg;
   airgap_backend_t active_backend;
   const airgap::kernels::KernelTable *kt;
 

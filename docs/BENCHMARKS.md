@@ -309,7 +309,7 @@ At 45° it also compares status, anchor count and decoded unit count with the sc
 
 ## 5. What does one frame cost?
 
-[`test_node.mjs`](../bindings/wasm/test_node.mjs#L437) times `ingestFrame` on precomputed RGBA images. The interval includes copying into WebAssembly and reading frame statistics. It excludes the camera, canvas readback, worker messaging and rendering the source image.
+[`test_node.mjs`](../bindings/wasm/test_node.mjs#L437) times `pushFrame` on precomputed RGBA images. The interval includes copying into WebAssembly and reading frame statistics. It excludes the camera, canvas readback, worker messaging and rendering the source image.
 
 These are **reference means** on x86-64 Zen 5, Node.js 24.8.0 with V8 and WASM SIMD128, pinned to one quiet physical core. Machine load, CPU placement and the JavaScript engine affect the result.
 
@@ -323,9 +323,9 @@ On native C++20 builds (`GCC 13.3.0 -O3`, single pinned core), steady-state send
 
 | Workload | x86-64 Zen 5 AVX-512BW (`mean` · `p50 / p95`) | ARMv8.0-A NEON (`mean` · `p50 / p95`) |
 | --- | ---: | ---: |
-| Sender `1664 × 960` RGBA8 render (`Universal`) | **4.59 ms** · `4.66 / 4.67 ms` | **4.48 ms** · `4.53 / 4.57 ms` |
-| Sender `1664 × 960` RGBA8 render (`Fast IPS / OLED`) | **4.64 ms** · `4.71 / 4.72 ms` | **4.53 ms** · `4.58 / 4.61 ms` |
-| Receiver locked `1080 × 768` RGBA8 (`796 × 460` centered) | **2.10 ms** · `2.14 / 2.72 ms` (`reg 0.38, res 0.55, FEC 1.18 ms`) | **2.74 ms** · `2.78 / 3.89 ms` (`reg 0.62, res 0.56, FEC 1.56 ms`) |
+| Sender `1664 × 960` RGBA32 render (`Universal`) | **4.59 ms** · `4.66 / 4.67 ms` | **4.48 ms** · `4.53 / 4.57 ms` |
+| Sender `1664 × 960` RGBA32 render (`Fast IPS / OLED`) | **4.64 ms** · `4.71 / 4.72 ms` | **4.53 ms** · `4.58 / 4.61 ms` |
+| Receiver locked `1080 × 768` RGBA32 (`796 × 460` centered) | **2.10 ms** · `2.14 / 2.72 ms` (`reg 0.38, res 0.55, FEC 1.18 ms`) | **2.74 ms** · `2.78 / 3.89 ms` (`reg 0.62, res 0.56, FEC 1.56 ms`) |
 | Receiver locked `1080 × 1920` clean portrait (`Universal`) | **1.75 ms** · `1.80 / 1.82 ms` | **2.10 ms** · `2.17 / 2.23 ms` |
 | Receiver locked `1080 × 1920` clean portrait (`Fast IPS / OLED`) | **1.76 ms** · `1.80 / 1.82 ms` | **2.11 ms** · `2.16 / 2.28 ms` |
 | Receiver unlocked `1080 × 1920` random noise (3-slot mean) | **3.66 ms** (`4.43, 2.65, 3.89 ms`) | **4.53 ms** (`5.45, 3.37, 4.78 ms`) |
@@ -359,25 +359,26 @@ This arena excludes the application's input pixels, output copy and runtime over
 
 ### Native library
 
-Native shared builds export all 22 [`AIRGAP_1.0` C functions](../src/airgap.map) (`0` leaked internal or dependency symbols). The audited AirGap objects have zero bytes of mutable `.bss`. Use the [static test build](#7-how-can-i-check-my-build) to check for zero heap allocations on the hot path.
+Native shared builds export all 23 [`AIRGAP_1.0` C functions](../src/airgap.map) (`0` leaked internal or dependency symbols). The audited AirGap objects have zero bytes of mutable `.bss`. Use the [static test build](#7-how-can-i-check-my-build) to check for zero heap allocations on the hot path.
 
 | Release compiler & target | Largest reported stack frame | Function |
 | --- | ---: | --- |
-| GCC 13.3.0, `-O3` (x86-64) | 4,112 B | `ingest_continuous_frame` |
-| GCC 13.3.0, `-O3` (ARMv8.0-A) | 4,064 B | `ingest_continuous_frame` |
+| GCC 13.3.0, `-O3` (x86-64) | 4,624 B | `ingest_continuous_frame` |
+| GCC 13.3.0, `-O3` (ARMv8.0-A) | 4,592 B | `ingest_continuous_frame` |
 
 The audit limits each reported function to 12,288 bytes. Nested calls can use more stack in total.
 
 ### WebAssembly
 
-Both freestanding modules have **zero imports** and zero bytes of mutable `.bss`. Each exports 24 functions (the 22 C functions, `malloc` and `free`) plus linear memory. The [loader](../bindings/wasm/airgap.mjs) needs just one of the two.
+All three freestanding modules have **zero imports**. Each exports 25 functions (the 23 C functions, `malloc` and `free`) plus linear memory. The [browser loader](../web/wasm_loader.mjs) selects one compatible module. Build the optional relaxed SIMD128 variant with `WASM_RELAXED_SIMD=ON`.
 
 | Module | Raw size | Brotli quality 11 |
 | --- | ---: | ---: |
-| `purrfec_airgap_simd128.wasm` | 689,467 B (673.3 KiB) | 175,990 B (171.9 KiB) |
-| `purrfec_airgap_scalar.wasm` | 617,070 B (602.6 KiB) | 157,891 B (154.2 KiB) |
+| `purrfec_airgap_simd128.wasm` | 771,788 B (753.7 KiB) | 208,815 B (203.9 KiB) |
+| `purrfec_airgap_scalar.wasm` | 658,735 B (643.3 KiB) | 182,558 B (178.3 KiB) |
+| `purrfec_airgap_relaxed_simd128.wasm` | 773,438 B (755.3 KiB) | 209,881 B (205.0 KiB) |
 
-These are direct WASI SDK 25 / Clang 19.1.5 builds with Bobcat commit `7203e8f`. The compiler, optional `WASM_OPT` step and compressor can change the exact sizes. Download size says little about how much memory a running receiver needs.
+These are direct WASI SDK 25 / Clang 19.1.5 builds with Bobcat commit `d2327a9`. The compiler, optional `WASM_OPT` step and compressor can change the exact sizes. Download size says little about how much memory a running receiver needs.
 
 ## 7. How can I check my build?
 
