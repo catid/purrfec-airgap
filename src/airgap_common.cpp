@@ -6,7 +6,6 @@
 
 #include "airgap_internal.hpp"
 #include <algorithm>
-#include <array>
 
 namespace airgap::internal {
 namespace {

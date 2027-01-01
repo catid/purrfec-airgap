@@ -88,7 +88,7 @@ At 1080 × 1920, the eighth-size plane has just 135 × 240 centers to consider b
 
 ### How can one pass test several ring sizes?
 
-A [bullseye search](src/airgap_continuous.cpp#L969) looks for a dark center, a brighter middle ring and a dark outer ring. The detector approximates the circles with nested squares.
+A [bullseye search](src/airgap_continuous.cpp#L962) looks for a dark center, a brighter middle ring and a dark outer ring. The detector approximates the circles with nested squares.
 
 In an integral image, each entry is the sum of the rectangle above and to its left. Four entries give the sum inside any box.
 
@@ -129,7 +129,7 @@ This spreads the cost of searching an empty room. A faint display that needs a s
 
 The receiver checks eight rays through each candidate. When opposite radii and diagonal measurements support an ellipse, the normal contrast checks can accept six good inner transitions and six good outer transitions. Additional checks on the major axis help distinguish an ellipse from a streak.
 
-[Grid assembly](src/airgap_continuous.cpp#L1873) uses a local breadth-first search. It follows one-hub steps up to three positions from the seed along either axis, updating the spacing as it goes. The search can step over gaps in a sparse group and skip repeatedly unsuccessful seeds in periodic clutter.
+[Grid assembly](src/airgap_continuous.cpp#L1866) uses a local breadth-first search. It follows one-hub steps up to three positions from the seed along either axis, updating the spacing as it goes. The search can step over gaps in a sparse group and skip repeatedly unsuccessful seeds in periodic clutter.
 
 The projective fit can then complete the grid without assuming a constant pixel pitch from the bottom to the top of a tilted display. [Tilt and acquisition measurements](docs/BENCHMARKS.md) show what this costs and when it works.
 
@@ -145,7 +145,7 @@ Only 56 of the tile's 64 cells carry data. The receiver chooses the sampling wor
 | 21 to below 42.5 | 224 | The same values also feed the `S1` diagonal differences |
 | 42.5 or more | `56 × 4 × 4 = 896` | Four patch centers per quadrant, quadrant means and the `S2` transform |
 
-The diagnostic `active_resample_grid` reports 16, 32 or 64 for these ranges. It describes the operating range. The initial fine pass samples 896 locations for a 4,096-entry transform buffer. At 60 px/tile or more, [selected noisy close-ups](src/airgap_continuous.cpp#L5083-L5090) can trigger four extra offset samples per retained patch.
+The diagnostic `active_resample_grid` reports 16, 32 or 64 for these ranges. It describes the operating range. The initial fine pass samples 896 locations for a 4,096-entry transform buffer. At 60 px/tile or more, [selected noisy close-ups](src/airgap_continuous.cpp#L5065-L5072) can trigger four extra offset samples per retained patch.
 
 ### Why does WASM have a special resampler?
 
@@ -215,7 +215,7 @@ All three [profiles](math.md#5-how-does-tail-biting-inner-coding-work) select th
 <details>
 <summary>What keeps a noisy frame from triggering Stage-2 list search everywhere?</summary>
 
-Stage 1 (`BOBCAT_FLAG_GREEDY_ONLY`) costs **0 escalation tokens**. Stage 2 (`BOBCAT_EFFORT_FAST`, `B = 8`) spends **20 tokens** from the shell's per-capture escalation pool ([`src/airgap_continuous.cpp#L4166-L4178`](src/airgap_continuous.cpp#L4166-L4178)) and refunds **10 tokens** whenever Stage 2 verifies on its first candidate (`bdiag.verify_calls ≤ 1`, [`#L4371-L4373`](src/airgap_continuous.cpp#L4371-L4373)).
+Stage 1 (`BOBCAT_FLAG_GREEDY_ONLY`) costs **0 escalation tokens**. Stage 2 (`BOBCAT_EFFORT_FAST`, `B = 8`) spends **20 tokens** from the shell's per-capture escalation pool ([`src/airgap_continuous.cpp#L4166-L4178`](src/airgap_continuous.cpp#L4148-L4160)) and refunds **10 tokens** whenever Stage 2 verifies on its first candidate (`bdiag.verify_calls ≤ 1`, [`#L4371-L4373`](src/airgap_continuous.cpp#L4353-L4355)).
 
 | Shell group | Per-capture Stage-2 token pool | Net token cost (1st-candidate hit / deeper list or fail) |
 | --- | ---: | ---: |
@@ -223,7 +223,7 @@ Stage 1 (`BOBCAT_FLAG_GREEDY_ONLY`) costs **0 escalation tokens**. Stage 2 (`BOB
 | `S1` | 12,000 with `S2`, otherwise 4,500 (+ up to 4,800 unused coarse tokens) | 10 / 20 |
 | `S2` (`≥ 42.5 px/tile` only) | 36,000 | 10 / 20 |
 
-When `S2` is inactive (`< 42.5 px/tile`), up to `4,800` unspent tokens from the coarse pool roll over into `S1` ([`src/airgap_continuous.cpp#L4898`](src/airgap_continuous.cpp#L4898)). Units whose total `L1` accumulator energy falls below `64` (`48` on `S2`) skip both stages immediately.
+When `S2` is inactive (`< 42.5 px/tile`), up to `4,800` unspent tokens from the coarse pool roll over into `S1` ([`src/airgap_continuous.cpp#L4898`](src/airgap_continuous.cpp#L4880)). Units whose total `L1` accumulator energy falls below `64` (`48` on `S2`) skip both stages immediately.
 
 </details>
 
@@ -245,7 +245,7 @@ Each history entry has 12 bytes of bookkeeping, 28 bytes for 224 re-encoded sign
 
 That is 1,011,104 bytes for these arrays. [Capture stamps](src/airgap_video.inl#L36-L54) expire undecoded slots after a gap of more than one capture and decoded slots or bootstrap halves after more than eight. The receiver also stores earlier tile samples, bootstrap data and other state. For `S-1` the history follows the four-frame groups.
 
-For `S-1`, `Sfar` and `S0`, the [accumulator](src/airgap_continuous.cpp#L2722-L2743) rounds `16 × weight × observation`. It clips the update to ±8192 and the sum to ±30,000. [`S1`](src/airgap_continuous.cpp#L4943-L4975) uses the same limits but folds the scaling into an integer multiplier with ten fractional bits.
+For `S-1`, `Sfar` and `S0`, the [accumulator](src/airgap_continuous.cpp#L2704-L2725) rounds `16 × weight × observation`. It clips the update to ±8192 and the sum to ±30,000. [`S1`](src/airgap_continuous.cpp#L4925-L4957) uses the same limits but folds the scaling into an integer multiplier with ten fractional bits.
 
 For `S2`, the receiver rounds `6 × min(weight, 180) × observation` and clips the update to ±60 and the sum to ±127. A successful unit leaves packed signs for interference cancellation. See [how the weight depends on the shell](math.md#4-how-do-we-weight-a-noisy-observation).
 

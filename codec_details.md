@@ -20,11 +20,11 @@ flowchart LR
 
 | Subsystem | Mathematical / Algorithmic Mechanism | Memory & Complexity | Primary Source Anchors |
 | :--- | :--- | :--- | :--- |
-| **1. Find the grid** | Locate 91 interior bullseyes on a 26 × 15 grid of 64 × 64 tiles. Fit a projective map and reject outliers. | A 1080 × 768 receiver with a 65,472-byte file limit uses 4.62 MiB in the [reference build](docs/BENCHMARKS.md#6-how-much-space-does-it-take). | [Detection](src/airgap_continuous.cpp#L969), [fit](src/airgap_continuous.cpp#L1491), [indexing](src/airgap_continuous.cpp#L1873), [defocus](src/airgap_continuous.cpp#L3269) |
-| **2. Estimate timing** | Correlate eight collar cells per hub, then estimate how much of each of three refreshes reached the camera. | 15 groups in the tracking window, 512 in a full search | [Timing](src/airgap_continuous.cpp#L2436-L2568), [renderer](src/airgap_continuous.cpp#L2940) |
-| **3. Combine captures** | Weight each observation by signal strength and noise. Subtract known signs from overlapping exposures. | 1,011,104 bytes of [score and sign history](simd_details.md) | [Weights](src/airgap_continuous.cpp#L2716), [video history](src/airgap_video.inl) |
-| **4. Decode inner words** | Check one hard decision, then try up to eight candidates on a soft retry. | 32 KiB of shared scratch for `B8`, `Boot142` and `H16` | [Bobcat integration](src/airgap_inner_fec.hpp), [receiver](src/airgap_continuous.cpp#L4302-L4538) |
-| **5. Assemble the file** | Combine eight-byte slices into fountain packets, discard duplicates and check the file digest. A return card can signal completion. | At most 32,776 source blocks | [Slice addresses](src/airgap_inner_fec.hpp#L820), [packet filter](src/airgap_receiver.cpp#L221-L279), [beacon](src/airgap_common.cpp#L545) |
+| **1. Find the grid** | Locate 91 interior bullseyes on a 26 × 15 grid of 64 × 64 tiles. Fit a projective map and reject outliers. | A 1080 × 768 receiver with a 65,472-byte file limit uses 4.62 MiB in the [reference build](docs/BENCHMARKS.md#6-how-much-space-does-it-take). | [Detection](src/airgap_continuous.cpp#L962), [fit](src/airgap_continuous.cpp#L1484), [indexing](src/airgap_continuous.cpp#L1866), [defocus](src/airgap_continuous.cpp#L3251) |
+| **2. Estimate timing** | Correlate eight collar cells per hub, then estimate how much of each of three refreshes reached the camera. | 15 groups in the tracking window, 512 in a full search | [Timing](src/airgap_continuous.cpp#L2429-L2561), [renderer](src/airgap_continuous.cpp#L2922) |
+| **3. Combine captures** | Weight each observation by signal strength and noise. Subtract known signs from overlapping exposures. | 1,011,104 bytes of [score and sign history](simd_details.md) | [Weights](src/airgap_continuous.cpp#L2698), [video history](src/airgap_video.inl) |
+| **4. Decode inner words** | Check one hard decision, then try up to eight candidates on a soft retry. | 32 KiB of shared scratch for `B8`, `Boot142` and `H16` | [Bobcat integration](src/airgap_inner_fec.hpp), [receiver](src/airgap_continuous.cpp#L4284-L4520) |
+| **5. Assemble the file** | Combine eight-byte slices into fountain packets, discard duplicates and check the file digest. A return card can signal completion. | At most 32,776 source blocks | [Slice addresses](src/airgap_inner_fec.hpp#L820), [packet filter](src/airgap_receiver.cpp#L221-L279), [beacon](src/airgap_common.cpp#L544) |
 
 ---
 
@@ -163,7 +163,7 @@ For each tile, the receiver takes timing from a nearby reliable hub and estimate
 <details>
 <summary>Why might a 75% / 25% exposure read as 76% / 24%?</summary>
 
-The [local timing estimator](src/airgap_continuous.cpp#L2568) gives the hub itself twice the weight of each of its eight immediate neighbors. Imagine all nine see the same noiseless blend. The signed scores in receiver units are `0.96 × 0.75 = 0.72` and `0.96 × 0.25 = 0.24`.
+The [local timing estimator](src/airgap_continuous.cpp#L2561) gives the hub itself twice the weight of each of its eight immediate neighbors. Imagine all nine see the same noiseless blend. The signed scores in receiver units are `0.96 × 0.75 = 0.72` and `0.96 × 0.25 = 0.24`.
 
 The receiver estimates noise from the five rows outside the main frame and its two neighbors. It uses a minimum noise estimate of 0.035 and subtracts 45% of that estimate from each neighboring frame's score, stopping at zero. This discourages a small fluctuation from looking like a second exposure.
 
@@ -339,7 +339,7 @@ If each wrong candidate's tag is uniform over 40 bits relative to the expected t
 
 </details>
 
-[Inner framing and slice tables](src/airgap_inner_fec.hpp) · [Two-stage decoding and SIC](src/airgap_continuous.cpp#L4302-L4538)
+[Inner framing and slice tables](src/airgap_inner_fec.hpp) · [Two-stage decoding and SIC](src/airgap_continuous.cpp#L4284-L4520)
 
 ## 7. How can you start in the middle?
 
@@ -475,7 +475,7 @@ AirGap checks the reconstructed manifest, length, profile and session epoch, the
 <details>
 <summary>What does the sender see when the photo arrives?</summary>
 
-The receiver can draw a [return card](src/airgap_common.cpp#L545) with two bullseyes and an 8 × 8 array of bits between them. Each bit is a pair of patches. A brighter left patch means one, a brighter right patch means zero.
+The receiver can draw a [return card](src/airgap_common.cpp#L544) with two bullseyes and an 8 × 8 array of bits between them. Each bit is a pair of patches. A brighter left patch means one, a brighter right patch means zero.
 
 Start at the top left and read across each row, least significant bit first. The first four rows form a status word. For the sample JPEG with Universal and the default seed, the word changes from `0x5252a511` while locked and receiving to `0x2daaa531` on completion.
 
@@ -487,7 +487,7 @@ Start at the top left and read across each row, least significant bit first. The
 | 8–15 | Fixed marker | `0xa5` |
 | 16–31 | Short identifier | First two digest bytes `2d aa` |
 
-Before completion the identifier is zero until the fountain starts, then the low 16 bits of the seed. The last four rows hold a 32-bit `SipHash-2-4` check of the status word (`"AG1BCNRETURNMAC!"`). The [reader](src/airgap_common.cpp#L197-L465) can try all 16 assignments to the four least certain bits.
+Before completion the identifier is zero until the fountain starts, then the low 16 bits of the seed. The last four rows hold a 32-bit `SipHash-2-4` check of the status word (`"AG1BCNRETURNMAC!"`). The [reader](src/airgap_common.cpp#L196-L464) can try all 16 assignments to the four least certain bits.
 
 The file receiver checks the full digest. The sender sees only the short identifier, so the return card is a stop signal with limited protection against a mistaken match.
 

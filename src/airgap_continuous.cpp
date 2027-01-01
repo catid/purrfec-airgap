@@ -50,13 +50,6 @@ consteval uint64_t splitmix64_ce(uint64_t x) noexcept {
   return x ^ (x >> 31u);
 }
 
-[[maybe_unused]] static inline uint64_t splitmix64_rt(uint64_t x) noexcept {
-  x += 0x9E3779B97F4A7C15ULL;
-  x = (x ^ (x >> 30u)) * 0xBF58476D1CE4E5B9ULL;
-  x = (x ^ (x >> 27u)) * 0x94D049BB133111EBULL;
-  return x ^ (x >> 31u);
-}
-
 consteval double sqrt_ce(double x) noexcept {
   if (x <= 0.0) return 0.0;
   double r = (x >= 1.0) ? x * 0.5 : 1.0;
@@ -2696,17 +2689,6 @@ static bool decode_hub_beacons_and_fseq(
     }
   }
   return out_vis_tiles > 0u;
-}
-
-[[maybe_unused]] static inline int8_t float_to_q5_i8(float v) noexcept {
-  int32_t q = fast_round_i32(v * 32.0f);
-  if (q > 127) q = 127;
-  if (q < -127) q = -127;
-  return static_cast<int8_t>(q);
-}
-
-[[maybe_unused]] static inline float q5_i8_to_float(int8_t q) noexcept {
-  return static_cast<float>(q) * (1.0f / 32.0f);
 }
 
 static inline float q7_i8_to_float(int8_t q) noexcept {

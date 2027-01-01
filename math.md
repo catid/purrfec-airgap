@@ -61,7 +61,7 @@ z=\frac{C_{e_*r_*}}{\sqrt{10^{-6}+\sum_h P_{hr_*}^2}}
 
 With 16 equal, aligned responses, $`z`$ approaches 4. With one nonzero response it is at most 1, even if that response is enormous.
 
-With confirmed timing and $`n\ge4`$, the [tracker](src/airgap_continuous.cpp#L2436-L2548) searches 15 groups from $`e_{\rm last}-2`$ to $`e_{\rm last}+12`$ modulo 512. It requires $`z\ge\min(4.35,0.70\sqrt n)`$. For 4–11 collars it favors a positive peak at offsets −1 through +2 unless another peak in the window exceeds it by more than 12%.
+With confirmed timing and $`n\ge4`$, the [tracker](src/airgap_continuous.cpp#L2429-L2541) searches 15 groups from $`e_{\rm last}-2`$ to $`e_{\rm last}+12`$ modulo 512. It requires $`z\ge\min(4.35,0.70\sqrt n)`$. For 4–11 collars it favors a positive peak at offsets −1 through +2 unless another peak in the window exceeds it by more than 12%.
 
 #### What other tests does the winner have to pass?
 
@@ -81,7 +81,7 @@ The diagnostic `fseq_delta` reports a direct subtraction of indices, so it can j
 
 ### How do three scores become exposure weights?
 
-For each possible local frame $`q`$, [the receiver](src/airgap_continuous.cpp#L2568) averages $`E_{eh}P_{hr}`$ over the usable hubs in a 3 × 3 neighborhood, with double weight at the center. Call this average $`c(q)`$. Pick the best local frame $`q_m`$ among the global winner and its two neighbors.
+For each possible local frame $`q`$, [the receiver](src/airgap_continuous.cpp#L2561) averages $`E_{eh}P_{hr}`$ over the usable hubs in a 3 × 3 neighborhood, with double weight at the center. Call this average $`c(q)`$. Pick the best local frame $`q_m`$ among the global winner and its two neighbors.
 
 Let $`J_h`$ be the five rows outside the local triplet. Use the hub's own row scores to estimate noise and the smoothed scores for the weights.
 
@@ -144,7 +144,7 @@ AirGap approximates $`V`$ by $`\max(10^{-4},\sigma^2+(Ai)^2)`$, where $`w`$ is t
 <details>
 <summary>Which amplitudes and noise scales enter the Wiener weight?</summary>
 
-Let $`\nu`$ be the tile noise after [adjusting for saturation](src/airgap_continuous.cpp#L2842-L2847). For 1–400 saturated samples the receiver multiplies the interpolated estimate by $`(1+s/180)[0.35/h]_{1}^{2}`$, where $`s`$ counts individual saturated fine samples or four per flagged coarse quadrant and $`h`$ is half the local reference contrast floored at 0.02. More than 400 removes the tile. The [decoder](src/airgap_continuous.cpp#L4644) uses these empirical scales for the main observation.
+Let $`\nu`$ be the tile noise after [adjusting for saturation](src/airgap_continuous.cpp#L2824-L2829). For 1–400 saturated samples the receiver multiplies the interpolated estimate by $`(1+s/180)[0.35/h]_{1}^{2}`$, where $`s`$ counts individual saturated fine samples or four per flagged coarse quadrant and $`h`$ is half the local reference contrast floored at 0.02. More than 400 removes the tile. The [decoder](src/airgap_continuous.cpp#L4626) uses these empirical scales for the main observation.
 
 | Shell | $`A`$ | $`\sigma`$ |
 | --- | ---: | ---: |
@@ -212,7 +212,7 @@ Suppose each wrong candidate tested has a uniformly random tag relative to the e
 \le L\,2^{-40}.
 ```
 
-For **one Stage-2 list of at most eight checks**, the uniform 40-bit tag assumption gives $`8 \cdot 2^{-40} = 2^{-37}`$ as an upper bound. To bound a longer run, count every wrong candidate checked across Stage-1 greedy probes, Stage-2 list escalations, additional timing hypotheses and later captures in $`L`$. The [decoder](src/airgap_continuous.cpp#L4317) instantiates a fresh `ValidationBudget` (capped at 64 checks) per decode attempt, so 64 bounds a single instance rather than an entire session.
+For **one Stage-2 list of at most eight checks**, the uniform 40-bit tag assumption gives $`8 \cdot 2^{-40} = 2^{-37}`$ as an upper bound. To bound a longer run, count every wrong candidate checked across Stage-1 greedy probes, Stage-2 list escalations, additional timing hypotheses and later captures in $`L`$. The [decoder](src/airgap_continuous.cpp#L4299) instantiates a fresh `ValidationBudget` (capped at 64 checks) per decode attempt, so 64 bounds a single instance rather than an entire session.
 
 The keys ship with the codec and the file's SHA-256 digest travels with the file. These checks address random errors and do not establish the sender's identity.
 
