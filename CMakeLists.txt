@@ -30,9 +30,9 @@ option(AIRGAP_ANDROID_16K_PAGES "Align ELF PT_LOAD segments to >= 16 KiB (64 KiB
 option(AIRGAP_ENABLE_ZERO_ALLOC_WRAP "Enable Linux --wrap=malloc zero-allocation enforcement in airgap_tests" ON)
 
 set(AIRGAP_WIREHAIR_DIR "" CACHE PATH "Optional local source path to catid/wirehair")
-set(AIRGAP_WIREHAIR_TAG "be044d7aea66d21d0a54ae19eb76bfecd6aa483d" CACHE STRING "Git revision for the bundled Wirehair dependency")
+set(AIRGAP_WIREHAIR_TAG "4d0fdcdfd2974c676aa8d959fb4ee4ee9bd0cebe" CACHE STRING "Git revision for the bundled Wirehair dependency")
 set(AIRGAP_BOBCAT_DIR "" CACHE PATH "Optional local source path to catid/bobcat")
-set(AIRGAP_BOBCAT_TAG "d2327a945f41dac63ca23947509178a24bbe0af5" CACHE STRING "Git revision for the bundled Bobcat dependency")
+set(AIRGAP_BOBCAT_TAG "af0def745952f8d78749e7dffb184d1efdc423eb" CACHE STRING "Git revision for the bundled Bobcat dependency")
 
 if(_airgap_top_level AND AIRGAP_BUILD_TESTS)
   include(CTest)

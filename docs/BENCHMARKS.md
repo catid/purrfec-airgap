@@ -374,9 +374,9 @@ All three freestanding modules have **zero imports**. Each exports 25 functions 
 
 | Module | Raw size | Brotli quality 11 |
 | --- | ---: | ---: |
-| `purrfec_airgap_simd128.wasm` | 771,788 B (753.7 KiB) | 208,815 B (203.9 KiB) |
-| `purrfec_airgap_scalar.wasm` | 658,735 B (643.3 KiB) | 182,558 B (178.3 KiB) |
-| `purrfec_airgap_relaxed_simd128.wasm` | 773,438 B (755.3 KiB) | 209,881 B (205.0 KiB) |
+| `purrfec_airgap_simd128.wasm` | 774,396 B (756.2 KiB) | 209,346 B (204.4 KiB) |
+| `purrfec_airgap_scalar.wasm` | 658,631 B (643.2 KiB) | 182,376 B (178.1 KiB) |
+| `purrfec_airgap_relaxed_simd128.wasm` | 776,046 B (757.9 KiB) | 210,883 B (205.9 KiB) |
 
 These are direct WASI SDK 25 / Clang 19.1.5 builds with the [pinned Bobcat dependency](../CMakeLists.txt). The compiler, optional `WASM_OPT` step and compressor can change the exact sizes. Download size says little about how much memory a running receiver needs.
 

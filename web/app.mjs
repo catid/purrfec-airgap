@@ -50,7 +50,7 @@ const REGION_LABELS = ["TL", "TR", "BR", "BL", "CL", "CR", "CT", "CB", "QL", "QR
 const SHELL_KEYS = ["Sm1", "Sfar", "S0", "S1", "S2"];
 
 let airgapMod = null;
-const PAGE_BUILD = "20270101-camera2-api-d2327a9";
+const PAGE_BUILD = "20270101-camera2-api-af0def7";
 let resolvedWasmUrl;
 let sender = null;
 let receiver = null;
