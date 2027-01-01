@@ -60,7 +60,7 @@ The first command in the pipeline selects the theorem names directly from [Solut
 
 ## Which statements are checked?
 
-A **parity class** specifies whether each center reflection, horizontal or vertical, preserves or negates a pattern. For example, $`V_{1,0}`$ changes sign in the horizontal coordinate and remains unchanged in the vertical coordinate. $`V_{0,0}`$ can include nonconstant, mirror-symmetric glare.
+A **parity class** specifies whether each center reflection, horizontal or vertical, preserves or negates a pattern. For example, `V₁,₀` changes sign in the horizontal coordinate and remains unchanged in the vertical coordinate. `V₀,₀` can include nonconstant, mirror-symmetric glare.
 
 | ID | Theorem in `AirgapBounds` | What follows under its hypotheses |
 | --- | --- | --- |
@@ -99,52 +99,51 @@ For 06, start at [the challenge statement](Challenge.lean#L178). Follow [the sol
 
 ### Why does a projection have a factor of four?
 
-Reflect an eight-sample row by replacing $`x`$ with $`7-x`$. This complements all three index bits. For the Sylvester Walsh row $`w_u(x)=(-1)^{\mathrm{popcount}(u\mathbin{\&}x)}`$, the sign change is $`(-1)^{\mathrm{popcount}(u)}`$.
+Reflect an eight-sample row by replacing `x` with `7 − x`. This complements all three index bits. For the Sylvester Walsh row `w_u(x) = (−1)^popcount(u & x)`, the sign change is `(−1)^popcount(u)`.
 
 Rows 0, 3, 5 and 6 are even under reflection. Rows 1, 2, 4 and 7 are odd.
 
-For signs $`s_x,s_y\in\{-1,1\}`$, the integer projection adds four reflected copies with signs.
+For signs `s_x, s_y ∈ {−1, 1}`, the integer projection adds four reflected copies with signs:
 
-```math
-P_s f=f+s_xR_xf+s_yR_yf+s_xs_yR_xR_yf,
-\qquad \sum_s P_s f=4f.
+```text
+P_s f = f + s_x R_x f + s_y R_y f + s_x s_y R_x R_y f,    ∑_s P_s f = 4f
 ```
 
 An input already in the chosen class gives four copies of itself. This avoids division in the integer model. A blur that commutes with the reflections leaves this reasoning intact, although it may attenuate the desired signal.
 
 #### Which nonlinear terms disappear in theorem 03?
 
-Take $`u\in V_{1,0}`$ and $`v\in V_{0,1}`$. Squaring either one makes it even in both coordinates. Their product changes sign in both. In
+Take `u ∈ V₁,₀` and `v ∈ V₀,₁`. Squaring either one makes it even in both coordinates. Their product changes sign in both. In
 
-```math
-c_0+c_1(au+bv)+c_2(a^2u^2+2abuv+b^2v^2)
+```text
+c₀ + c₁(au + bv) + c₂(a²u² + 2abuv + b²v²)
 ```
 
 only the linear terms contribute to the original two classes after a reflection-commuting linear blur. The third term can still contribute to other classes. An arbitrary camera response, a shifted crop or general clipping falls outside this identity.
 
 ### Does a safe split always create detail?
 
-No. In theorem 06, use $`0\le m\le4096`$, $`0\le g\le1024`$ and
+No. In theorem 06, use `0 ≤ m ≤ 4096`, `0 ≤ g ≤ 1024`, and
 
-```math
-d=\left\lfloor\frac{4gm(4096-m)}{4096^2}\right\rfloor .
+```text
+d = ⌊4gm(4096 − m) / 4096²⌋
 ```
 
-With $`m=2048`$ and $`g=1024`$, we get $`d=1024`$. The children 1024 and 3072 average to 2048. At either endpoint, or with zero gain, $`d=0`$ is allowed.
+With `m = 2048` and `g = 1024`, we get `d = 1024`. The children 1024 and 3072 average to 2048. At either endpoint, or with zero gain, `d = 0` is allowed.
 
-In theorem 07, $`0\lt\gamma\lt4096`$ is a bound on the coarse signal magnitude, distinct from a display's power-law exponent.
+In theorem 07, `0 < γ < 4096` is a bound on the coarse signal magnitude, distinct from a display's power-law exponent.
 
 In theorem 05 the block-sum identity uses `dpwStepScaledQ12`, a constant parent across the block and zero-sum detail. The range and parity results cover both that scaled expression and `dpwStepTdivQ12`, which divides toward zero.
 
 ### How do 4095 modes fit a 64 × 64 tile?
 
-The six levels have $`1+4+16+64+256+1024=1365`$ squares. Each contributes a horizontal difference in the top half, another in the bottom half and one vertical difference. Their squared norms for a square of side $`2p`$ are $`2p^2,2p^2,4p^2`$.
+The six levels have `1 + 4 + 16 + 64 + 256 + 1024 = 1365` squares. Each contributes a horizontal difference in the top half, another in the bottom half and one vertical difference. Their squared norms for a square of side `2p` are `2p²`, `2p²`, and `4p²`.
 
 Those 4095 zero-mean patterns plus one constant account for 4096 dimensions. The row-weighted statement in 08 assumes opposite horizontal parities, so the cancellation works row by row just as in the opening example. It does not extend to arbitrary pixel weights or every pair of distinct modes under row weighting.
 
 ### What does this say about a camera transfer?
 
-Theorems 04 and 09 isolate specific ways of separating blended patterns. In 09 the two margins are proportional to $`5120\alpha A`$ and $`5120(S-\alpha)A`$. The sign claim needs $`A\gt0`$ and $`0\lt\alpha\lt S`$ because a contribution with zero exposure has zero margin.
+Theorems 04 and 09 isolate specific ways of separating blended patterns. In 09 the two margins are proportional to `5120 α A` and `5120 (S − α) A`. The sign claim needs `A > 0` and `0 < α < S` because a contribution with zero exposure has zero margin.
 
 The running receiver uses eight dynamic collar cells per hub to find timing and estimates the interference it subtracts. Theorem 11 assumes the preceding term and coefficient are available exactly, and its five-knot inverse assumes strictly increasing input knots. AirGap's pixel conversion uses a power-law table.
 
