@@ -10,7 +10,7 @@ Send a file from an offline display to a phone using its camera, with no network
 
 - **Join late.** The phone can recover the entire sample photo from a centered 15% view with all four corners hidden.
 - **Run in a browser.** The decoder needs no host imports. The scalar module downloads in 178.1 KiB with Brotli compression.
-- **Embed it.** Native frame processing uses caller-owned memory with no heap allocation. Eleven Lean theorems cover parts of the optical model.
+- **Verify the model.** Eleven Lean theorems cover parts of the optical model.
 - **Use it under BSD-3-Clause.** The author includes a royalty-free grant for covered patent claims.
 
 ## Try a photo
@@ -80,7 +80,7 @@ The receiver learns the setting from the pattern. Both profiles use the same 166
 
 Keep one receiver per stream. Pass each capture as an `airgap_image_t` to `airgap_receiver_push_frame` with optional frame metadata. The descriptor supports eight formats in up to three planes. You can pass full-range luma directly as `GRAY8`.
 
-The native library exposes 23 C99 functions under `AIRGAP_1.0` and a header-only C++20 wrapper. Each handle uses a caller-owned, 64-byte-aligned workspace.
+The native library exposes 23 C99 functions under `AIRGAP_1.0` and a header-only C++20 wrapper. Each handle reuses a caller-owned, 64-byte-aligned workspace so native frame processing makes no heap allocations.
 
 [Camera integration](docs/INTEGRATION.md) · [Codec design](codec_details.md) · [SIMD kernels](simd_details.md) · [Mathematical model](math.md) · [11 Lean theorems](proofs/airgap_bounds/README.md) · [PurrFEC](https://purrfec.com)
 
