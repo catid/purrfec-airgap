@@ -1,4 +1,4 @@
-# AirGap 1.0.0 patent grant and non-assertion pledge
+# AirGap 1.1.0 patent grant and non-assertion pledge
 
 Copyright (c) 2026 Christopher A. Taylor (`catid`, `<mrcatid@gmail.com>`).
 

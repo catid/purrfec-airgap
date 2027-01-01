@@ -133,7 +133,7 @@ static uint64_t next_rng(uint64_t &s) noexcept {
 static void test_abi_and_hostile_contracts() {
   CHECK(airgap_abi_version() == 1u);
   CHECK(airgap_abi_version() == AIRGAP_ABI_VERSION);
-  CHECK(std::strcmp(airgap_version_string(), "1.0.0") == 0);
+  CHECK(std::strcmp(airgap_version_string(), "1.1.0") == 0);
   airgap_sender_config_init(nullptr); // Safe no-op on nullptr
 
   const uint32_t mask = airgap_available_backends();

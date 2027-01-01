@@ -1,4 +1,4 @@
-# AirGap 1.0.0 · SIMD implementation and camera pipeline
+# AirGap 1.1.0 · SIMD implementation and camera pipeline
 
 ## SIMD architecture and kernel design
 

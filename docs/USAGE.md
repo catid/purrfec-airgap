@@ -305,7 +305,7 @@ For an empty file, a null payload pointer and zero bytes are valid on input and 
 <details>
 <summary>Where are the 23 C functions declared?</summary>
 
-The [public header](../include/airgap/airgap.h) and [ELF version script](../src/airgap.map) describe the `AIRGAP_1.0` ABI. Both `airgap_abi_version()` and the header's `AIRGAP_ABI_VERSION` give `1u`. The separate diagnostic call `airgap_version_string()` returns `"1.0.0"`.
+The [public header](../include/airgap/airgap.h) and [ELF version script](../src/airgap.map) describe the `AIRGAP_1.0` ABI. Both `airgap_abi_version()` and the header's `AIRGAP_ABI_VERSION` give `1u`. The separate diagnostic call `airgap_version_string()` returns `"1.1.0"`.
 
 | Purpose | Functions |
 | --- | --- |

@@ -1,4 +1,4 @@
-# AirGap 1.0.0 · Optical modem architecture and worked examples
+# AirGap 1.1.0 · Optical modem architecture and worked examples
 
 ## Architecture and core innovations
 

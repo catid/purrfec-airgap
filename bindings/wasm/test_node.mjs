@@ -112,8 +112,8 @@ async function main() {
   ensure(AIRGAP_MAX_TRANSFER_BYTES === 33554432, "AIRGAP_MAX_TRANSFER_BYTES != 32 MiB");
   ensure(modSimd.abiVersion() === AIRGAP_ABI_VERSION, "SIMD ABI version mismatch");
   ensure(modScal.abiVersion() === AIRGAP_ABI_VERSION, "Scalar ABI version mismatch");
-  ensure(modSimd.versionString() === "1.0.0", `Version string mismatch: ${modSimd.versionString()}`);
-  ensure(modScal.versionString() === "1.0.0", `Scalar version string mismatch: ${modScal.versionString()}`);
+  ensure(modSimd.versionString() === "1.1.0", `Version string mismatch: ${modSimd.versionString()}`);
+  ensure(modScal.versionString() === "1.1.0", `Scalar version string mismatch: ${modScal.versionString()}`);
   ensure(modSimd.activeBackend(AirgapBackend.AUTO) === AirgapBackend.WASM_SIMD128, "Expected WASM_SIMD128 active");
   ensure(modScal.activeBackend(AirgapBackend.AUTO) === AirgapBackend.SCALAR, "Expected SCALAR active");
   ensure(modSimd.backendAvailable(AirgapBackend.WASM_SIMD128) === true, "Expected SIMD128 available");

@@ -11,7 +11,7 @@
 #include <stdint.h>
 
 #define AIRGAP_VERSION_MAJOR        1
-#define AIRGAP_VERSION_MINOR        0
+#define AIRGAP_VERSION_MINOR        1
 #define AIRGAP_VERSION_PATCH        0
 #define AIRGAP_ABI_VERSION          1u
 #define AIRGAP_WORKSPACE_ALIGN      64u
