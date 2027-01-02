@@ -137,11 +137,19 @@ __attribute__((weak)) int32_t __imported_wasi_snapshot_preview1_poll_oneoff(
 }
 STUBEOF
 
+# Use the same optimization level for every object when benchmarking.
+common_opt=-Oz
+scalar_opt=-Os
+if [[ "${AIRGAP_WASM_O3:-OFF}" == ON ]]; then
+  common_opt=-O3
+  scalar_opt=-O3
+fi
+
 COMMON_FLAGS=(
   --target=wasm32-wasi
   "--sysroot=${WASI_SYSROOT}"
   ${RES_ARGS[@]+"${RES_ARGS[@]}"}
-  -Oz
+  "$common_opt"
   -fstack-usage
   -DNDEBUG
   -fno-exceptions
@@ -189,8 +197,7 @@ build_variant() {
   local airgap_defs=(-DAIRGAP_STATIC)
   local airgap_inc=(-I"${REPO_ROOT}/include" -I"${REPO_ROOT}/src" -I"${WIREHAIR_DIR}/include" -I"${BOBCAT_DIR}/include")
   local bobcat_defs=(-DBOBCAT_BUILDING -DBOBCAT_STATIC -DBOBCAT_HAS_WASM32=1 -DBOBCAT_HAS_TU_TARGET_FLAGS=1
-                     -DBOBCAT_ENABLE_REGIME_SHORT=0 -DBOBCAT_ENABLE_REGIME_TBCC=1
-                     -DBOBCAT_ENABLE_REGIME_LDPC=0
+                     -DBOBCAT_MAX_BLOCK=256
                      -fno-strict-aliasing -fno-vectorize -fno-slp-vectorize)
   local bc_kernel="${BOBCAT_DIR}/src/fec/bobcat_fec_scalar.cpp"
   local bc_api_defs=()
@@ -229,7 +236,7 @@ build_variant() {
       -c "${WIREHAIR_DIR}/codec/v3/kernels/wh3_kernels_wasm_simd128.cpp" -o "${objdir}/wh3_simd128.o"
   fi
 
-  # 3. Bobcat 1.0 tail-biting inner FEC.
+  # 3. Bobcat 2.0.0 tail-biting inner FEC.
   run_bg "${CLANGXX_BIN}" "${HOT_FLAGS[@]}" -std=c++20 -fno-rtti -mno-simd128 \
     "${bobcat_defs[@]}" -I"${BOBCAT_DIR}/include" -I"${BOBCAT_DIR}/src/fec" \
     "${bc_api_defs[@]}" -c "${BOBCAT_DIR}/src/fec/api.cpp" -o "${objdir}/bc_api.o"
@@ -239,7 +246,7 @@ build_variant() {
       -x c++ -c "${bc_kernel}" -o "${objdir}/bc_simd128.o"
   else
     # Limit inlining in the scalar decoder to keep the fallback below 180 KiB.
-    run_bg "${CLANGXX_BIN}" "${HOT_FLAGS[@]}" -Os -std=c++20 -fno-rtti -mno-simd128 \
+    run_bg "${CLANGXX_BIN}" "${HOT_FLAGS[@]}" "$scalar_opt" -std=c++20 -fno-rtti -mno-simd128 \
       "${bobcat_defs[@]}" -I"${BOBCAT_DIR}/include" -I"${BOBCAT_DIR}/src/fec" \
       -c "${bc_kernel}" -o "${objdir}/bc_scalar.o"
   fi
@@ -274,7 +281,7 @@ build_variant() {
   done
 
   "${CLANGXX_BIN}" --target=wasm32-wasi "--sysroot=${WASI_SYSROOT}" ${RES_ARGS[@]+"${RES_ARGS[@]}"} \
-    -Oz -fno-exceptions -fno-rtti -nostartfiles \
+    "$common_opt" -fno-exceptions -fno-rtti -nostartfiles \
     -Wl,--no-entry -Wl,--gc-sections -Wl,--strip-all -Wl,--compress-relocations \
     -Wl,--stack-first -Wl,-z,stack-size=262144 \
     "${EXPORT_FLAGS[@]}" \

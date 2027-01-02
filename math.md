@@ -30,6 +30,8 @@ L &= \left[2048+\left\lfloor p_s D /4096\right\rfloor\right]_{48}^{3994}.
 
 The gray byte approximates $`255(L/4096)^{1/2.2}`$ rounded to the nearest integer. For each input byte $`c`$ the receiver tabulates $`Q(c)\simeq4096(c/255)^{2.2}`$ and combines RGB as $`\lfloor(Q(R)+2Q(G)+Q(B)+2)/4\rfloor`$. A real display and camera can have different response curves.
 
+For a floating-point bilinear sample in a $`W\times H`$ image, clamp the coordinates to the image first. Use $`x_0=\min(\lfloor u\rfloor,W-2)`$ and $`y_0=\min(\lfloor v\rfloor,H-2)`$. Compute the fractions from these indices. At $`u=W-1`$ the horizontal fraction is one, so the [sampler](src/airgap_continuous.cpp#L672-L688) reads the final column without indexing past it.
+
 ## 2. How do the collars tell time?
 
 Hub $`h=13v+u`$ is at $`(64+128u,64+128v)`$ for $`0\le u\lt13`$, $`0\le v\lt7`$. The receiver fits a homography to indexed centers and adds a bilinearly interpolated displacement on this lattice. Eight static cells per hub supply joint placement evidence and reference levels $`l_+,l_-`$.
@@ -61,7 +63,7 @@ z=\frac{C_{e_*r_*}}{\sqrt{10^{-6}+\sum_h P_{hr_*}^2}}
 
 With 16 equal, aligned responses, $`z`$ approaches 4. With one nonzero response it is at most 1, even if that response is enormous.
 
-With confirmed timing and $`n\ge4`$, the [tracker](src/airgap_continuous.cpp#L2429-L2541) searches 15 groups from $`e_{\rm last}-2`$ to $`e_{\rm last}+12`$ modulo 512. It requires $`z\ge\min(4.35,0.70\sqrt n)`$. For 4–11 collars it favors a positive peak at offsets −1 through +2 unless another peak in the window exceeds it by more than 12%.
+With confirmed timing and $`n\ge4`$, the [tracker](src/airgap_continuous.cpp#L2456-L2568) searches 15 groups from $`e_{\rm last}-2`$ to $`e_{\rm last}+12`$ modulo 512. It requires $`z\ge\min(4.35,0.70\sqrt n)`$. For 4–11 collars it favors a positive peak at offsets −1 through +2 unless another peak in the window exceeds it by more than 12%.
 
 #### What other tests does the winner have to pass?
 
@@ -81,7 +83,7 @@ The diagnostic `fseq_delta` reports a direct subtraction of indices, so it can j
 
 ### How do three scores become exposure weights?
 
-For each possible local frame $`q`$, [the receiver](src/airgap_continuous.cpp#L2561) averages $`E_{eh}P_{hr}`$ over the usable hubs in a 3 × 3 neighborhood, with double weight at the center. Call this average $`c(q)`$. Pick the best local frame $`q_m`$ among the global winner and its two neighbors.
+For each possible local frame $`q`$, [the receiver](src/airgap_continuous.cpp#L2586) averages $`E_{eh}P_{hr}`$ over the usable hubs in a 3 × 3 neighborhood, with double weight at the center. Call this average $`c(q)`$. Pick the best local frame $`q_m`$ among the global winner and its two neighbors.
 
 Let $`J_h`$ be the five rows outside the local triplet. Use the hub's own row scores to estimate noise and the smoothed scores for the weights.
 
@@ -98,7 +100,7 @@ The nearest usable hub supplies a tile's timing if it lies within 180 display pi
 
 ## 3. Which differences cancel?
 
-Take four equal-area patches in reading order. Use the following three vectors and the all-ones vector $`\mathbf{1}`$.
+Take four equal-area squares in reading order. Use the following three vectors and the all-ones vector $`\mathbf{1}`$.
 
 ```math
 D_0=(1,1,-1,-1),\quad D_1=(1,-1,1,-1),\quad C=(1,-1,-1,1).
@@ -144,7 +146,7 @@ AirGap approximates $`V`$ by $`\max(10^{-4},\sigma^2+(Ai)^2)`$, where $`w`$ is t
 <details>
 <summary>Which amplitudes and noise scales enter the Wiener weight?</summary>
 
-Let $`\nu`$ be the tile noise after [adjusting for saturation](src/airgap_continuous.cpp#L2824-L2829). For 1–400 saturated samples the receiver multiplies the interpolated estimate by $`(1+s/180)[0.35/h]_{1}^{2}`$, where $`s`$ counts individual saturated fine samples or four per flagged coarse quadrant and $`h`$ is half the local reference contrast floored at 0.02. More than 400 removes the tile. The [decoder](src/airgap_continuous.cpp#L4626) uses these empirical scales for the main observation.
+Let $`\nu`$ be the tile noise after [adjusting for saturation](src/airgap_continuous.cpp#L2858-L2864). For 1–400 saturated samples the receiver multiplies the interpolated estimate by $`(1+s/180)[0.35/h]_{1}^{2}`$, where $`s`$ counts individual saturated fine samples or four per flagged coarse quadrant and $`h`$ is half the local reference contrast floored at 0.02. More than 400 removes the tile. The [decoder](src/airgap_continuous.cpp#L4614) uses these empirical scales for the main observation.
 
 | Shell | $`A`$ | $`\sigma`$ |
 | --- | ---: | ---: |
@@ -177,25 +179,21 @@ L'_j=\mathrm{sgn}(L_j)
 q_j=\left[\left\lfloor\frac{5L'_j}{8}\right\rfloor\right]_{-127}^{127}.
 ```
 
-The numerator uses the original magnitude. Truncating before restoring the sign makes the scaling sign-symmetric, and the arithmetic shift $`\lfloor 5L'_j/8\rfloor`$ maps the calibrated scores into signed 8-bit `Q4` inputs for [`Bobcat 1.0`](src/airgap_inner_fec.hpp#L224-L291).
+The numerator uses the original magnitude. Truncating before restoring the sign makes the scaling sign-symmetric, and the arithmetic shift $`\lfloor 5L'_j/8\rfloor`$ maps the calibrated scores into signed 8-bit `Q4` inputs for [`Bobcat 2.0.0`](src/airgap_inner_fec.hpp#L224-L291).
 
 For combined `S2` observations the [video path](src/airgap_video.inl#L16-L32) instead scales each score by $`5/4`$, truncates toward zero and compresses magnitudes above 96 toward 127.
 
 ## 5. How does tail-biting inner coding work?
 
-The [inner encoder](src/airgap_inner_fec.hpp) passes the whitened payload and 40-bit tag to Bobcat 1.0. The trellis starts in the state determined by the last input bits and ends in that same state. This closure costs no extra tail steps. Each row emits 224 signs, including each of the two independent codewords on an `S2` tile.
+The [inner encoder](src/airgap_inner_fec.hpp) passes the whitened payload and 40-bit tag to Bobcat 2.0.0. The trellis starts in the state determined by the last input bits and ends in that same state. This closure costs no extra tail steps. Each row emits 224 signs, including each of the two independent codewords on an `S2` tile.
 
 | Profile | Information bits | Extra check bits | Trellis steps | States | Output legs before puncturing |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `B8` | 104 | 0 | 104 | 2,048 | 3 |
-| `Boot142` | 142 | 0 | 142 | 2,048 | 2 |
-| `H16` | 168 | 2 | 170 | 1,024 | 2 |
+| `B8` | 104 | 0 | 104 | 4,096 | 3 |
+| `Boot142` | 142 | 0 | 142 | 4,096 | 2 |
+| `H16` | 168 | 2 | 170 | 4,096 | 2 |
 
-The encoder distributes the retained bits with a stride of 139. Since 139 and 224 are coprime, each position receives exactly one bit.
-
-```math
-p(j)=139j\bmod224,\qquad x_{p(j)}=(-1)^{c_j}.
-```
+Bobcat packs the retained bits in trellis order. For bit $`c_j`$ the corresponding transmitted sign is $`x_j=(-1)^{c_j}`$.
 
 The receiver first checks the hard signs for exact agreement and permits one tag check. An erasure or disagreement prevents this shortcut. If the shell has enough tokens, the receiver calibrates the soft observations and permits up to eight candidate checks in the low-memory decoder. Both stages reuse a 64-byte-aligned scratch region of 32,768 bytes.
 
@@ -212,7 +210,7 @@ Suppose each wrong candidate tested has a uniformly random tag relative to the e
 \le L\,2^{-40}.
 ```
 
-For **one Stage-2 list of at most eight checks**, the uniform 40-bit tag assumption gives $`8 \cdot 2^{-40} = 2^{-37}`$ as an upper bound. To bound a longer run, count every wrong candidate checked across Stage-1 greedy probes, Stage-2 list escalations, additional timing hypotheses and later captures in $`L`$. The [decoder](src/airgap_continuous.cpp#L4299) instantiates a fresh `ValidationBudget` (capped at 64 checks) per decode attempt, so 64 bounds a single instance rather than an entire session.
+For **one Stage-2 list of at most eight checks**, the uniform 40-bit tag assumption gives $`8 \cdot 2^{-40} = 2^{-37}`$ as an upper bound. To bound a longer run, count every wrong candidate checked across Stage-1 greedy probes, Stage-2 list escalations, additional timing hypotheses and later captures in $`L`$. The [decoder](src/airgap_continuous.cpp#L4287) creates a fresh `ValidationBudget` per decode attempt. Its 64-check cap applies only to that instance.
 
 The keys ship with the codec and the file's SHA-256 digest travels with the file. These checks address random errors and do not establish the sender's identity.
 
@@ -224,7 +222,13 @@ For a file of $`F`$ bytes, take the smallest $`B\in\{8,16,32,64,128,256,512,1024
 K=\left\lceil\frac{F+64}{B}\right\rceil\le32776.
 ```
 
-A fresh eight-byte slice at offset $`o`$ has address $`I=2048(t\bmod2^{21})+o`$. A repeated `S-1` word uses the start of its four-frame group. With $`M=B/8`$, the Wirehair packet and within-packet slice are $`(\lfloor I/M\rfloor,I\bmod M)`$.
+For an eight-byte slice at offset $`o`$, use the frame number $`t`$ or the start of the four-frame group for a held `S-1` word. [Both endpoints](src/airgap_inner_fec.hpp#L648-L652) wrap each slice separately before dividing it into packet number and position.
+
+```math
+I=\bigl(2048(t\bmod 2^{21})+o\bigr)\bmod(2^{32}-32),\qquad M=B/8.
+```
+
+The packet number is $`\lfloor I/M\rfloor`$ and the slice position is $`I\bmod M`$.
 
 With $`F=59437`$ the result is $`B=8`$, $`K=7438`$. Packets below $`K`$ are systematic and later ones are repairs. The frame ranges can skip packet numbers.
 

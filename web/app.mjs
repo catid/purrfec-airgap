@@ -50,7 +50,7 @@ const REGION_LABELS = ["TL", "TR", "BR", "BL", "CL", "CR", "CT", "CB", "QL", "QR
 const SHELL_KEYS = ["Sm1", "Sfar", "S0", "S1", "S2"];
 
 let airgapMod = null;
-const PAGE_BUILD = "20270101-camera2-api-af0def7";
+const PAGE_BUILD = "20270102-camera3-8a5f8cc";
 let resolvedWasmUrl;
 let sender = null;
 let receiver = null;
@@ -96,7 +96,6 @@ let txStartSeq = 0;
 let txNextTickMs = 0;
 let txStartMs = 0;
 let txImageData = null;
-let txRgbaView = null;
 let txActiveProfile = AirgapDisplayProfile.UNIVERSAL;
 
 let txBeaconStream = null;
@@ -940,9 +939,10 @@ async function initRxWorker(wasmBytes) {
           return;
         }
         if (msg.gen !== rxCamGen) return;
-        if (msg.type === "useImageData") {
+        if (msg.type === "useImageData" || msg.type === "frameDropped") {
           rxDiscontinuity = true;
-          transferVideoFrames = rxWorkerBusy = false;
+          if (msg.type === "useImageData") transferVideoFrames = false;
+          rxWorkerBusy = false;
           rxBusySince = null;
           return;
         }
@@ -985,7 +985,8 @@ async function initWasm() {
   const badge = el("wasmBadge");
   let wasmBytes;
   try {
-    const loaded = await loadBrowserDecoder(assetUrl, loadAirgapWasm);
+    const relaxed = document.documentElement?.dataset.relaxedSimd === "true";
+    const loaded = await loadBrowserDecoder(assetUrl, loadAirgapWasm, { relaxed });
     airgapMod = loaded.module;
     resolvedWasmUrl = loaded.url;
     wasmBytes = loaded.bytes;
@@ -1126,7 +1127,7 @@ function forgetSender() {
   pauseTxFountain();
   resetBeaconStatus();
   sender?.destroy();
-  sender = currentPayload = null;
+  sender = currentPayload = txImageData = null;
   txFrameSeq = 0;
   el("txFrameSeq").textContent = "0";
   el("txToggleBtn").disabled = true;
@@ -1194,10 +1195,7 @@ function loadPayloadBytes(bytes, filename) {
   updateTxModeHud();
 
   const ctx = el("txCanvas").getContext("2d");
-  if (!txImageData) {
-    txImageData = ctx.createImageData(AIRGAP_DEFAULT_WIDTH, AIRGAP_DEFAULT_HEIGHT);
-    txRgbaView = new Uint8Array(txImageData.data.buffer, txImageData.data.byteOffset, txImageData.data.byteLength);
-  }
+  txImageData = null;
   ctx.clearRect(0, 0, AIRGAP_DEFAULT_WIDTH, AIRGAP_DEFAULT_HEIGHT);
   syncTxRunUi();
 }
@@ -1253,7 +1251,10 @@ function txLoop(nowMs) {
   }
   const ctx = el("txCanvas").getContext("2d");
   const q = txFrameSeq >>> 0;
-  sender.renderFrame(q, txRgbaView, AirgapPixelFormat.RGBA32);
+  const rgba = sender.renderFrameView(q);
+  if (txImageData?.data.buffer !== rgba.buffer || txImageData.data.byteOffset !== rgba.byteOffset) {
+    txImageData = new ImageData(rgba, AIRGAP_DEFAULT_WIDTH, AIRGAP_DEFAULT_HEIGHT);
+  }
   ctx.putImageData(txImageData, 0, 0);
   txLastDrawMs = performance.now();
   ++txFrameSeq;
@@ -1971,6 +1972,11 @@ function activateTab(mode, { primed = false } = {}) {
   rxViewIntent = null;
   const isSend = mode !== "recv";
   if (isSend && activeMode === "recv" && !el("camStopBtn").disabled) stopCamera();
+  if (!isSend && activeMode === "send") {
+    if (txRunning) pauseTxFountain();
+    // Invalidate pending getUserMedia and play requests as well as live tracks.
+    closeBeaconCamera();
+  }
   activeMode = isSend ? "send" : "recv";
   const sendBtn = el("tabSendBtn");
   const recvBtn = el("tabRecvBtn");

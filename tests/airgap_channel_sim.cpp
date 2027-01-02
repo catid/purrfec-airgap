@@ -960,8 +960,10 @@ static void run_scenario_11_continuous_fade_valcd_and_h0() {
   }
 }
 
-static void run_scenario_12_continuous_64_condition_blind_matrix() {
-  uint64_t rng = 0x3634434F4E444450ULL;
+static void run_scenario_12_continuous_64_condition_blind_matrix(bool replay = false) {
+  // Freeze the exact gamma/veil exposure that caused a 4096-frame
+  // misaddress. The matrix RNG otherwise depends on earlier completion times.
+  uint64_t rng = replay ? 3303307509969107080ULL : 0x3634434F4E444450ULL;
   uint32_t passed = 0u;
   double min_mbps = 1e9, max_mbps = 0.0;
 
@@ -973,9 +975,11 @@ static void run_scenario_12_continuous_64_condition_blind_matrix() {
   };
 
   for (uint32_t mode = 0u; mode < 4u; ++mode) {
+    if (replay && mode != 1u) continue;
     uint32_t mode_pass = 0u;
     double mode_min_mbps = 1e9, mode_max_mbps = 0.0;
     for (uint32_t si = 0u; si < 16u; ++si) {
+      if (replay && si != 1u) continue;
       const double scale = 0.19 * std::pow(2.0 / 0.19, static_cast<double>(si) / 15.0);
       const double tilt = (mode == 3u) ? 45.0 : 4.0;
       const double geom_pad = (mode == 3u) ? 1.66 : 1.15;
@@ -1039,6 +1043,7 @@ static void run_scenario_12_continuous_64_condition_blind_matrix() {
         render_camera_from_display_rad(
             pair_rad.data(), warp, psf, veil, ctr, cam_g, 1.1, rng, sensor_lin, psf_tmp, cam_rgb);
         const airgap_status_t st = receiver.push_frame(airgap::image(AIRGAP_PIXFMT_RGB24, cam_rgb.data(), cam_w, cam_h, cam_w * 3u));
+        CHECK(st == AIRGAP_NEED_MORE || st == AIRGAP_COMPLETE);
         pairs_used = cap + 1u;
         if (st == AIRGAP_COMPLETE) {
           ok = true;
@@ -1050,6 +1055,10 @@ static void run_scenario_12_continuous_64_condition_blind_matrix() {
         size_t out_n = 0u;
         CHECK(receiver.copy_payload(rec, out_n) == AIRGAP_OK && out_n == payload.size());
         CHECK(std::memcmp(rec.data(), payload.data(), out_n) == 0);
+        if (replay) {
+          std::printf("  Verified frame reference replay passed in %u captures\n", pairs_used);
+          return;
+        }
         ++passed;
         ++mode_pass;
         const double mbps = (static_cast<double>(file_bytes) / (static_cast<double>(pairs_used) / 30.0)) / 1e6;
@@ -1058,6 +1067,7 @@ static void run_scenario_12_continuous_64_condition_blind_matrix() {
         mode_min_mbps = std::min(mode_min_mbps, mbps);
         mode_max_mbps = std::max(mode_max_mbps, mbps);
       } else {
+        CHECK(!replay);
         std::fprintf(stderr, "  [FAIL] Scenario-12 mode=%u scale_idx=%u (scale=%.3fx cam=%ux%u)\n",
                      mode, si, scale, cam_w, cam_h);
       }
@@ -1122,6 +1132,7 @@ int main() {
   run_scenario_9_720p_long_range();
   run_scenario_10_two_laptop_duplex_handshake();
   run_scenario_11_continuous_fade_valcd_and_h0();
+  run_scenario_12_continuous_64_condition_blind_matrix(true);
   run_scenario_12_continuous_64_condition_blind_matrix();
   std::printf("=== ALL 12 ADVERSARIAL OPTICAL SCENARIOS (INCL. 64/64 BLIND + VA-LCD + 1,500 H0) PASSED 100%% ===\n");
   return 0;

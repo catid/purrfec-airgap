@@ -49,7 +49,8 @@ extern "C" int check_inner() {
       auto opts = bobcat_decode_opts_default();
       opts.flags = BOBCAT_FLAG_LOW_RAM_32K | (strict ? BOBCAT_FLAG_GREEDY_ONLY : 0u);
       opts.effort = strict ? BOBCAT_EFFORT_ULTRA_FAST : BOBCAT_EFFORT_FAST;
-      opts.max_verify_calls = strict ? 1 : 8;
+      // Force budget exhaustion on rejected clean words as well as noisy trials.
+      opts.max_verify_calls = strict ? 1 : (frame < 3 ? 2 : 8);
       opts.verify_cb = Transcript::check;
       Transcript a{}, b{};
       a.accept = b.accept = (frame >= 12 && frame < 15) ? 1 : (frame / 3) % 4;
@@ -67,7 +68,8 @@ extern "C" int check_inner() {
       if (std::memcmp(&da, &db, sizeof(da))) return __LINE__;
       strict_ok |= strict && ok;
       late |= ok && a.calls > 1;
-      exhausted |= !ok && a.calls == 8;
+      exhausted |= !strict && !ok && a.calls == opts.max_verify_calls &&
+                   da.verify_calls == opts.max_verify_calls;
     }
   }
   return strict_ok && late && exhausted ? 0 : __LINE__;

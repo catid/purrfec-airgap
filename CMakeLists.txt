@@ -32,7 +32,7 @@ option(AIRGAP_ENABLE_ZERO_ALLOC_WRAP "Enable Linux --wrap=malloc zero-allocation
 set(AIRGAP_WIREHAIR_DIR "" CACHE PATH "Optional local source path to catid/wirehair")
 set(AIRGAP_WIREHAIR_TAG "4d0fdcdfd2974c676aa8d959fb4ee4ee9bd0cebe" CACHE STRING "Git revision for the bundled Wirehair dependency")
 set(AIRGAP_BOBCAT_DIR "" CACHE PATH "Optional local source path to catid/bobcat")
-set(AIRGAP_BOBCAT_TAG "af0def745952f8d78749e7dffb184d1efdc423eb" CACHE STRING "Git revision for the bundled Bobcat dependency")
+set(AIRGAP_BOBCAT_TAG "8a5f8ccc7208289f8b54ed353759292c1b8ce47e" CACHE STRING "Git revision for the bundled Bobcat dependency")
 
 if(_airgap_top_level AND AIRGAP_BUILD_TESTS)
   include(CTest)
@@ -56,7 +56,7 @@ if(NOT _airgap_is_wasm)
   set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 endif()
 
-# Resolve embedded PIC static dependencies: Wirehair V3 (outer rateless fountain) & Bobcat 1.0 (inner soft FEC)
+# Resolve embedded PIC static dependencies: Wirehair V3 (outer rateless fountain) & Bobcat 2.0.0 (inner soft FEC)
 set(_airgap_saved_shared "${BUILD_SHARED_LIBS}")
 set(BUILD_SHARED_LIBS OFF)
 
@@ -84,14 +84,12 @@ if(NOT TARGET wirehair::wirehair)
 endif()
 
 if(NOT TARGET bobcat::bobcat)
-  set(BOBCAT_ENABLE_REGIME_SHORT OFF)
-  set(BOBCAT_ENABLE_REGIME_TBCC ON)
   # A shared Bobcat target or installed archive must also serve Caracal
   # DATA tags regardless of subdirectory or static link order.
   if(_airgap_top_level AND (_airgap_saved_shared OR _airgap_is_wasm))
-    set(BOBCAT_ENABLE_REGIME_LDPC OFF)
+    set(BOBCAT_MAX_BLOCK 256)
   else()
-    set(BOBCAT_ENABLE_REGIME_LDPC ON)
+    set(BOBCAT_MAX_BLOCK 2048)
   endif()
   set(BOBCAT_BUILD_SHARED OFF)
   set(BOBCAT_BUILD_SOFT_DECISION OFF)
@@ -129,7 +127,7 @@ set(BUILD_SHARED_LIBS "${_airgap_saved_shared}")
 set(AIRGAP_WARN_FLAGS -Wall -Wextra -Wpedantic $<$<BOOL:${AIRGAP_WERROR}>:-Werror>)
 set(AIRGAP_BASE_CXX_FLAGS
     ${AIRGAP_WARN_FLAGS}
-    -fno-exceptions -fno-rtti -fno-lto -fno-math-errno -fstack-usage)
+    -fno-exceptions -fno-rtti -fno-lto -fno-math-errno -ffp-contract=off -fstack-usage)
 
 set(AIRGAP_BASELINE_ISA_FLAGS "")
 if(_airgap_is_x86_64)
@@ -164,7 +162,7 @@ target_include_directories(airgap_core_obj
 target_link_libraries(airgap_core_obj PRIVATE wirehair::wirehair bobcat::bobcat)
 target_compile_options(airgap_core_obj PRIVATE
     $<$<COMPILE_LANGUAGE:C>:${AIRGAP_WARN_FLAGS} -Wpadded -fno-lto -fstack-usage ${AIRGAP_BASELINE_ISA_FLAGS}>
-    $<$<COMPILE_LANGUAGE:CXX>:${AIRGAP_BASE_CXX_FLAGS} ${AIRGAP_BASELINE_ISA_FLAGS}>
+    $<$<COMPILE_LANGUAGE:CXX>:${AIRGAP_BASE_CXX_FLAGS} -Wunused-function -Wunused-const-variable ${AIRGAP_BASELINE_ISA_FLAGS}>
 )
 
 set(AIRGAP_OBJ_LIST $<TARGET_OBJECTS:airgap_core_obj>)
@@ -282,6 +280,21 @@ endif()
 if(AIRGAP_BUILD_TOOLS AND NOT _airgap_is_wasm)
   add_executable(airgap_cli tools/airgap_cli.cpp)
   target_link_libraries(airgap_cli PRIVATE airgap)
+  if(_airgap_top_level AND CMAKE_SYSTEM_NAME STREQUAL "Linux"
+      AND NOT IS_ABSOLUTE "${CMAKE_INSTALL_BINDIR}"
+      AND NOT IS_ABSOLUTE "${CMAKE_INSTALL_LIBDIR}"
+      AND NOT DEFINED CMAKE_INSTALL_RPATH
+      AND NOT CMAKE_SKIP_RPATH AND NOT CMAKE_SKIP_INSTALL_RPATH)
+    if(BUILD_SHARED_LIBS)
+      file(RELATIVE_PATH _airgap_lib_from_bin "/${CMAKE_INSTALL_BINDIR}" "/${CMAKE_INSTALL_LIBDIR}")
+      set_property(TARGET airgap_cli PROPERTY INSTALL_RPATH "$ORIGIN/${_airgap_lib_from_bin}")
+    endif()
+    if(AIRGAP_BUILD_TESTS AND NOT CMAKE_CROSSCOMPILING)
+      add_test(NAME airgap_installed_cli COMMAND "${CMAKE_COMMAND}"
+          "-Dbindir=${CMAKE_INSTALL_BINDIR}" "-Dlibdir=${CMAKE_INSTALL_LIBDIR}"
+          "-Dconfig=$<CONFIG>" -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/installed_cli.cmake")
+    endif()
+  endif()
   target_compile_options(airgap_cli PRIVATE ${AIRGAP_WARN_FLAGS} -fno-lto)
   if(AIRGAP_PAGE_LINK_OPTS)
     target_link_options(airgap_cli PRIVATE ${AIRGAP_PAGE_LINK_OPTS})
@@ -299,6 +312,7 @@ if(AIRGAP_BUILD_TESTS AND NOT _airgap_is_wasm)
   list(REMOVE_ITEM video_test_sources src/airgap_continuous.cpp)
   add_executable(airgap_video_tests tests/video.cpp ${video_test_sources})
   target_include_directories(airgap_video_tests PRIVATE include src)
+  target_compile_options(airgap_video_tests PRIVATE -ffp-contract=off)
   target_link_libraries(airgap_video_tests PRIVATE wirehair::wirehair bobcat::bobcat)
   add_test(NAME airgap_video_tests COMMAND airgap_video_tests)
 
@@ -324,6 +338,11 @@ if(AIRGAP_BUILD_TESTS AND NOT _airgap_is_wasm)
     target_link_options(airgap_tests PRIVATE ${AIRGAP_PAGE_LINK_OPTS})
   endif()
   add_test(NAME airgap_tests COMMAND airgap_tests)
+
+  add_executable(airgap_resample tests/resample.cpp ${AIRGAP_OBJ_LIST})
+  target_include_directories(airgap_resample PRIVATE include src)
+  target_link_libraries(airgap_resample PRIVATE wirehair::wirehair bobcat::bobcat)
+  add_test(NAME airgap_resample COMMAND airgap_resample)
 
   add_executable(airgap_inner tests/airgap_inner.cpp)
   target_link_libraries(airgap_inner PRIVATE bobcat::bobcat)

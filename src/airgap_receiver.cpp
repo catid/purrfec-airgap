@@ -47,6 +47,9 @@ static bool query_max_receiver_wh_arena(
     if (wirehair_v3_decoder_requirements(&desc, &dopt, &req) != WirehairV3_Success) {
       return false;
     }
+    if (req.arena_bytes > static_cast<uint64_t>(SIZE_MAX) - 64ULL) {
+      return false;
+    }
     if (req.arena_bytes > max_arena) {
       max_arena = static_cast<size_t>(req.arena_bytes);
     }
@@ -105,33 +108,41 @@ static bool compute_receiver_layout(const airgap_receiver_config_t *cfg, Receive
 
   const bool large_cont =
       (static_cast<uint64_t>(AIRGAP_MANIFEST_WIRE_BYTES) + cfg->max_transfer_bytes) > 262208ULL;
-  const size_t lin_plane_bytes =
-      static_cast<size_t>(cfg->max_camera_width) *
-      static_cast<size_t>(cfg->max_camera_height) * sizeof(uint16_t);
+  const uint64_t lin_plane_u64 =
+      static_cast<uint64_t>(cfg->max_camera_width) *
+      static_cast<uint64_t>(cfg->max_camera_height) * sizeof(uint16_t);
+  if (lin_plane_u64 > static_cast<uint64_t>(SIZE_MAX) - 64ULL) return false;
+  const size_t lin_plane_bytes = static_cast<size_t>(lin_plane_u64);
 
   L->off_lin = cur;
   L->lin_bytes = align_up_64(lin_plane_bytes);
-  cur += L->lin_bytes;
+  if (!add_size_checked(cur, L->lin_bytes, cur)) return false;
 
   if (!query_max_receiver_wh_arena(cfg->max_transfer_bytes, &L->wh_bytes)) {
     return false;
   }
   L->off_wh = cur;
-  cur += L->wh_bytes;
+  if (!add_size_checked(cur, L->wh_bytes, cur)) return false;
 
   L->off_payload = cur;
   const size_t id_bytes = sizeof(uint32_t) * high_pid_slots(max_receiver_blocks(cfg->max_transfer_bytes));
-  L->payload_bytes = align_up_64(std::max(id_bytes, static_cast<size_t>(cfg->max_transfer_bytes)));
-  cur += L->payload_bytes;
+  const size_t pay_raw = std::max(id_bytes, static_cast<size_t>(cfg->max_transfer_bytes));
+  if (pay_raw > SIZE_MAX - 64u) return false;
+  L->payload_bytes = align_up_64(pay_raw);
+  if (!add_size_checked(cur, L->payload_bytes, cur)) return false;
 
+  const size_t raw_transient = continuous_rx_transient_bytes(
+      cfg->max_camera_width, cfg->max_camera_height);
+  if (raw_transient == 0u || raw_transient > SIZE_MAX - 64u) return false;
   L->off_transient = cur;
-  L->transient_bytes = align_up_64(continuous_rx_transient_bytes(
-      cfg->max_camera_width, cfg->max_camera_height));
-  cur += L->transient_bytes;
+  L->transient_bytes = align_up_64(raw_transient);
+  if (!add_size_checked(cur, L->transient_bytes, cur)) return false;
 
+  const size_t raw_persistent = continuous_rx_persistent_bytes(large_cont);
+  if (raw_persistent == 0u || raw_persistent > SIZE_MAX - 64u) return false;
   L->off_persistent = cur;
-  L->persistent_bytes = align_up_64(continuous_rx_persistent_bytes(large_cont));
-  cur += L->persistent_bytes;
+  L->persistent_bytes = align_up_64(raw_persistent);
+  if (!add_size_checked(cur, L->persistent_bytes, cur)) return false;
 
   L->total_bytes = cur;
   return true;
@@ -177,7 +188,6 @@ bool ensure_receiver_fountain(
   }
 
   if (r->cfg.session_seed != 0u &&
-      r->cfg.session_seed != kDefaultSessionSeed &&
       seed != r->cfg.session_seed) {
     return false;
   }
@@ -245,8 +255,10 @@ bool push_verified_fountain_packets(
       uint32_t i = static_cast<uint32_t>((static_cast<uint64_t>(hash) * count) >> 32u);
       for (uint32_t probes = 0u; ; ++probes) {
         if (probes == count) {
-          r->corrupt_payload = true;
-          return false;
+          // Table full of previously seen high packet IDs: drop cleanly rather
+          // than permanently poisoning the session with corrupt_payload.
+          is_new_pkt = false;
+          break;
         }
         uint8_t *slot = r->completed_payload + sizeof(uint32_t) * i;
         uint32_t key = 0u;

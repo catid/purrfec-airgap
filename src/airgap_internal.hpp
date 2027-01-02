@@ -17,13 +17,33 @@
 #include <cstdint>
 #include <cstring>
 
+#if defined(_MSC_VER) && !defined(__clang__)
+#  define AIRGAP_RESTRICT __restrict
+#  ifndef AIRGAP_NOINLINE
+#    define AIRGAP_NOINLINE __declspec(noinline)
+#  endif
+#  define AIRGAP_TRAP() __fastfail(7)
+#else
+#  define AIRGAP_RESTRICT __restrict__
+#  ifndef AIRGAP_NOINLINE
+#    define AIRGAP_NOINLINE __attribute__((noinline))
+#  endif
+#  define AIRGAP_TRAP() __builtin_trap()
+#endif
+
 namespace airgap::internal {
 
-static constexpr uint32_t kDefaultSessionSeed = 0x50555252u;
-static constexpr uint32_t kBeaconMaxCands     = 48u;
+inline constexpr uint32_t kDefaultSessionSeed = 0x50555252u;
+inline constexpr uint32_t kBeaconMaxCands     = 48u;
 
 [[maybe_unused]] static inline size_t align_up_64(size_t n) noexcept {
   return (n + 63u) & ~size_t{63u};
+}
+
+[[maybe_unused]] static inline bool add_size_checked(size_t a, size_t b, size_t &out) noexcept {
+  if (b > SIZE_MAX - a) return false;
+  out = a + b;
+  return true;
 }
 
 [[maybe_unused]] static inline bool is_aligned_64(const void *p) noexcept {

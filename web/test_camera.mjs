@@ -94,6 +94,9 @@ test("validate before instantiate, skip unsupported features and recover after c
   const identity = x => x;
   const first = await loadBrowserDecoder(identity, loadAirgapWasm);
   assert.match(first.url, /simd128/);
+  assert.deepEqual(seen, ["./wasm/purrfec_airgap_simd128.wasm"]);
+  seen.length = 0;
+  await loadBrowserDecoder(identity, loadAirgapWasm, { relaxed: true });
   if (seen.some(path => path.includes("relaxed"))) {
     assert.deepEqual(seen, ["./wasm/purrfec_airgap_relaxed_simd128.wasm", "./wasm/purrfec_airgap_simd128.wasm"]);
   }
@@ -154,3 +157,100 @@ for (const variant of variants) {
     }
   });
 }
+
+test("borrowed RGBA frames match copied frames and completion reuses camera storage", async () => {
+  const mod = await loadAirgapWasm(read("simd128"));
+  const payload = Uint8Array.from({ length: 98331 }, (_, i) => i * 43 + Math.floor(i / 239));
+  const tx = mod.createSender(payload);
+  const worker = await loadAirgapWasm(read("simd128"));
+  const rx = worker.createReceiver({ maxCameraWidth: 1920, maxCameraHeight: 1920 });
+  try {
+    const expected = tx.renderFrame(0);
+    const view = tx.renderFrameView(0);
+    assert.ok(view.buffer === mod.exports.memory.buffer);
+    assert.ok(expected.every((v, i) => v === view[i]));
+    // Force detachment and verify that the sender takes a fresh view.
+    mod.exports.memory.grow(1);
+    assert.equal(view.byteLength, 0);
+    const refreshed = tx.renderFrameView(0);
+    assert.ok(expected.every((v, i) => v === refreshed[i]));
+    const frame = new Uint8Array(expected.length);
+    let memory;
+    for (let i = 0; i < 24; ++i) {
+      frame.set(tx.renderFrameView(0x1ffffc + i));
+      const stats = rx.pushFrame(frame, 1664, 960);
+      if (!i) {
+        assert.equal(stats.tilesVisible, 390, "edge-to-edge sender must keep the perimeter");
+        memory = worker.exports.memory.buffer;
+      }
+      assert.ok(worker.exports.memory.buffer === memory, "receiver memory grew");
+      if (stats.status === AirgapStatus.COMPLETE) break;
+    }
+    for (let i = 0; i < 2; ++i) {
+      assert.deepEqual(rx.copyPayload(), payload);
+      assert.ok(worker.exports.memory.buffer === memory, "receiver memory grew");
+    }
+  } finally {
+    tx.destroy();
+    rx.destroy();
+  }
+  assert.throws(() => tx.renderFrameView(0), /destroyed/);
+});
+
+test("rx_worker preserves live fountain on 4K ensure growth unless forceReset", async () => {
+  const posted = [];
+  let listener = null;
+  const origSelf = globalThis.self;
+  globalThis.self = {
+    location: { href: new URL("./rx_worker.mjs", import.meta.url).href },
+    addEventListener(type, fn) { if (type === "message") listener = fn; },
+    postMessage(msg) { posted.push(msg); },
+  };
+  try {
+    await import("./rx_worker.mjs?test-ensure=" + Date.now());
+    assert.ok(typeof listener === "function");
+    const wasmBytes = read("simd128");
+    const mod = await loadAirgapWasm(wasmBytes);
+    const payload = Uint8Array.from({ length: 131072 }, (_, i) => (i * 53 + (i >>> 5)) & 255);
+    const tx = mod.createSender(payload, { filename: "ensure4k.bin" });
+    try {
+      await listener({ data: { type: "init", wasmBytes, maxW: 1920, maxH: 1080, maxTransferBytes: 262144 } });
+      assert.equal(posted.at(-1).type, "ready");
+      // Push 1 partial frame so uniqueBlocksCollected > 0 (not complete)
+      const f0 = tx.renderFrame(0).slice();
+      await listener({ data: { type: "frame", gen: 1, width: 1664, height: 960, buf: f0.buffer, byteOffset: 0, discontinuity: true } });
+      const r0 = posted.at(-1);
+      assert.equal(r0.type, "frameResult");
+      assert.ok(r0.st.uniqueBlocksCollected > 0 && !r0.st.transferComplete);
+      const blocksBefore = r0.st.uniqueBlocksCollected;
+
+      // Request 4K ensure without forceReset -> MUST preserve live fountain!
+      await listener({ data: { type: "ensure", gen: 1, maxW: 3840, maxH: 2160 } });
+      const e1 = posted.at(-1);
+      assert.equal(e1.type, "ensured");
+      assert.equal(e1.preserved, true);
+      assert.equal(e1.capW, 1920);
+
+      // Next frame still accumulates onto preserved blocks
+      const f1 = tx.renderFrame(1).slice();
+      await listener({ data: { type: "frame", gen: 1, width: 1664, height: 960, buf: f1.buffer, byteOffset: 0 } });
+      const r1 = posted.at(-1);
+      assert.equal(r1.type, "frameResult");
+      assert.ok(r1.st.uniqueBlocksCollected > blocksBefore);
+
+      // Explicit forceReset ensure to 4K -> posts sessionReset before ensured, then grows to 3840x2160
+      posted.length = 0;
+      await listener({ data: { type: "ensure", gen: 1, maxW: 3840, maxH: 2160, forceReset: true } });
+      assert.equal(posted.length, 2);
+      assert.equal(posted[0].type, "sessionReset");
+      assert.equal(posted[1].type, "ensured");
+      assert.equal(posted[1].preserved, false);
+      assert.equal(posted[1].capW, 3840);
+      assert.equal(posted[1].capH, 2160);
+    } finally {
+      tx.destroy();
+    }
+  } finally {
+    globalThis.self = origSelf;
+  }
+});

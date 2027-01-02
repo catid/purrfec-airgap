@@ -958,7 +958,8 @@ static void test_closeup_768_partial_crop_static_and_streaming() {
     CHECK(dg.reproj_rms_px <= 0.35);
     CHECK(dg.level_snr_db[2] == 0.0 && dg.level_decoded_total[2] == 0u); // S0 inactive on fseq % 3 == 0!
     CHECK(st.unique_blocks_collected > 200u && st.unique_blocks_collected <= 1708u);
-    CHECK(dg.level_rejected_total[0] == 0u);
+    // The paused print rejects one Sfar candidate per capture.
+    CHECK(dg.level_rejected_total[0] == 10u && dg.level_rejected_total[2] == 10u);
     const uint32_t per_shell_sum =
         dg.level_rejected_total[1] + dg.level_rejected_total[2] + dg.level_rejected_total[3] +
         dg.level_rejected_total[4] + dg.level_rejected_total[5];

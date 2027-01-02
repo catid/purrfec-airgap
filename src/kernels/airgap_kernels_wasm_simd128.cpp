@@ -7,7 +7,10 @@
 #include "airgap_kernels.hpp"
 
 #if defined(AIRGAP_HAS_WASM_SIMD128)
+#include <cstring>
 #include <wasm_simd128.h>
+
+#include "resample_simd.hpp"
 
 namespace airgap::kernels {
 namespace {
@@ -95,7 +98,7 @@ static void dpw_tree64_batch_wasm(
   }
 }
 
-[[maybe_unused]] static void pyr_down2x_q12_wasm(
+static void pyr_down2x_q12_wasm(
     const uint16_t *src, uint32_t src_w, uint16_t *dst, uint32_t dst_w, uint32_t dst_h) noexcept {
   const v128_t v_two = wasm_i16x8_splat(2);
   for (uint32_t y = 0u; y < dst_h; ++y) {
@@ -108,12 +111,12 @@ static void dpw_tree64_batch_wasm(
       const v128_t a1 = wasm_v128_load(r0 + 2u * x + 8u);
       const v128_t b0 = wasm_v128_load(r1 + 2u * x);
       const v128_t b1 = wasm_v128_load(r1 + 2u * x + 8u);
-      const v128_t r0_ev = wasm_i16x8_shuffle(a0, a1, 0, 2, 4, 6, 8, 10, 12, 14);
-      const v128_t r0_od = wasm_i16x8_shuffle(a0, a1, 1, 3, 5, 7, 9, 11, 13, 15);
-      const v128_t r1_ev = wasm_i16x8_shuffle(b0, b1, 0, 2, 4, 6, 8, 10, 12, 14);
-      const v128_t r1_od = wasm_i16x8_shuffle(b0, b1, 1, 3, 5, 7, 9, 11, 13, 15);
-      const v128_t sum = wasm_i16x8_add(wasm_i16x8_add(r0_ev, r0_od),
-                                        wasm_i16x8_add(wasm_i16x8_add(r1_ev, r1_od), v_two));
+      // Reduce vertically before deinterleaving. Round only after all four taps.
+      const v128_t lo = wasm_i16x8_add(a0, b0);
+      const v128_t hi = wasm_i16x8_add(a1, b1);
+      const v128_t even = wasm_i16x8_shuffle(lo, hi, 0, 2, 4, 6, 8, 10, 12, 14);
+      const v128_t odd = wasm_i16x8_shuffle(lo, hi, 1, 3, 5, 7, 9, 11, 13, 15);
+      const v128_t sum = wasm_i16x8_add(wasm_i16x8_add(even, odd), v_two);
       wasm_v128_store(d + x, wasm_u16x8_shr(sum, 2));
     }
     for (; x < dst_w; ++x) {
@@ -130,7 +133,7 @@ static void dpw_tree64_batch_wasm(
     const uint8_t cell_cx[56], const uint8_t cell_cy[56],
     int8_t out_q4_q5[224], int16_t *out_dpw4096) noexcept {
   if (out_dpw4096 != nullptr) {
-    return resample_tile56_q12_common(
+    return resample_simd<true>(
         lin_q12, w, h, uv_corners_q8, mid_q12, inv_amp_q10, glare_q12,
         cell_cx, cell_cy, out_q4_q5, out_dpw4096);
   }
@@ -189,10 +192,12 @@ static void dpw_tree64_batch_wasm(
     const v128_t vfx = wasm_v128_and(cu, v_255);
     const v128_t vfy = wasm_v128_and(cv, v_255);
 
-    const size_t off0 = static_cast<size_t>(wasm_u32x4_extract_lane(vy0, 0)) * w + wasm_u32x4_extract_lane(vx0, 0);
-    const size_t off1 = static_cast<size_t>(wasm_u32x4_extract_lane(vy0, 1)) * w + wasm_u32x4_extract_lane(vx0, 1);
-    const size_t off2 = static_cast<size_t>(wasm_u32x4_extract_lane(vy0, 2)) * w + wasm_u32x4_extract_lane(vx0, 2);
-    const size_t off3 = static_cast<size_t>(wasm_u32x4_extract_lane(vy0, 3)) * w + wasm_u32x4_extract_lane(vx0, 3);
+    // Camera axes are bounded by 8192. All four row offsets fit in i32.
+    const v128_t offset = wasm_i32x4_add(wasm_i32x4_mul(vy0, wasm_i32x4_splat(w)), vx0);
+    const size_t off0 = wasm_u32x4_extract_lane(offset, 0);
+    const size_t off1 = wasm_u32x4_extract_lane(offset, 1);
+    const size_t off2 = wasm_u32x4_extract_lane(offset, 2);
+    const size_t off3 = wasm_u32x4_extract_lane(offset, 3);
 
     v128_t vr0 = wasm_v128_load32_zero(lin_q12 + off0);
     vr0 = wasm_v128_load32_lane(lin_q12 + off1, vr0, 1);
@@ -219,7 +224,7 @@ static void dpw_tree64_batch_wasm(
     const v128_t diff = wasm_i32x4_sub(raw_q12, v_mid);
     const v128_t prod = wasm_i32x4_mul(diff, v_inv);
     const v128_t sgn = wasm_i32x4_shr(prod, 31);
-    const v128_t abs_p = wasm_i32x4_sub(wasm_v128_xor(prod, sgn), sgn);
+    const v128_t abs_p = wasm_i32x4_abs(prod);
     const v128_t abs_q5 = wasm_i32x4_min(wasm_i32x4_shr(wasm_i32x4_add(abs_p, v_65536), 17), v_70);
     const v128_t q5_raw = wasm_i32x4_sub(wasm_v128_xor(abs_q5, sgn), sgn);
     const v128_t q5 = wasm_v128_andnot(q5_raw, is_sat);
@@ -235,12 +240,77 @@ static void dpw_tree64_batch_wasm(
   return sat_quads * 4u;
 }
 
+static void linearize_rgba_q12_wasm(
+    const uint8_t *src, ptrdiff_t src_stride, uint16_t *dst,
+    uint32_t width, uint32_t height, const uint16_t lut[256]) noexcept {
+  const v128_t mask_rg_gb = wasm_i32x4_splat(0x0000FFFF);
+  for (uint32_t y = 0u; y < height; ++y) {
+    const uint8_t *s = src + static_cast<ptrdiff_t>(y) * src_stride;
+    uint16_t *d = dst + static_cast<size_t>(y) * width;
+    uint32_t x = 0u;
+    for (; x + 16u <= width; x += 16u) {
+      const uint8_t *p = s + static_cast<size_t>(x) * 4u;
+      const v128_t v0 = wasm_v128_load(p);
+      const v128_t v1 = wasm_v128_load(p + 16);
+      const v128_t v2 = wasm_v128_load(p + 32);
+      const v128_t v3 = wasm_v128_load(p + 48);
+      const v128_t first = wasm_v128_load32_splat(p);
+      const v128_t udiff = wasm_v128_or(
+          wasm_v128_or(wasm_v128_xor(v0, first), wasm_v128_xor(v1, first)),
+          wasm_v128_or(wasm_v128_xor(v2, first), wasm_v128_xor(v3, first)));
+      if (!wasm_v128_any_true(udiff)) {
+        const uint16_t luma = static_cast<uint16_t>(
+            (static_cast<uint32_t>(lut[p[0]]) + 2u * static_cast<uint32_t>(lut[p[1]]) +
+             static_cast<uint32_t>(lut[p[2]]) + 2u) >> 2u);
+        const v128_t fill = wasm_i16x8_splat(static_cast<int16_t>(luma));
+        wasm_v128_store(d + x, fill);
+        wasm_v128_store(d + x + 8u, fill);
+        continue;
+      }
+      const v128_t d0 = wasm_v128_xor(v0, wasm_u32x4_shr(v0, 8));
+      const v128_t d1 = wasm_v128_xor(v1, wasm_u32x4_shr(v1, 8));
+      const v128_t d2 = wasm_v128_xor(v2, wasm_u32x4_shr(v2, 8));
+      const v128_t d3 = wasm_v128_xor(v3, wasm_u32x4_shr(v3, 8));
+      const v128_t adiff = wasm_v128_and(wasm_v128_or(wasm_v128_or(d0, d1), wasm_v128_or(d2, d3)), mask_rg_gb);
+      if (!wasm_v128_any_true(adiff)) {
+        for (uint32_t j = 0u; j < 16u; j += 2u) {
+          const uint32_t pair = static_cast<uint32_t>(lut[p[4u * j]]) |
+                                (static_cast<uint32_t>(lut[p[4u * j + 4u]]) << 16u);
+          std::memcpy(d + x + j, &pair, 4);
+        }
+        continue;
+      }
+      for (uint32_t j = 0u; j < 16u; j += 4u) {
+        const uint8_t *q = p + j * 4u;
+        d[x + j + 0u] = static_cast<uint16_t>((static_cast<uint32_t>(lut[q[0]])  + 2u * static_cast<uint32_t>(lut[q[1]])  + static_cast<uint32_t>(lut[q[2]])  + 2u) >> 2u);
+        d[x + j + 1u] = static_cast<uint16_t>((static_cast<uint32_t>(lut[q[4]])  + 2u * static_cast<uint32_t>(lut[q[5]])  + static_cast<uint32_t>(lut[q[6]])  + 2u) >> 2u);
+        d[x + j + 2u] = static_cast<uint16_t>((static_cast<uint32_t>(lut[q[8]])  + 2u * static_cast<uint32_t>(lut[q[9]])  + static_cast<uint32_t>(lut[q[10]]) + 2u) >> 2u);
+        d[x + j + 3u] = static_cast<uint16_t>((static_cast<uint32_t>(lut[q[12]]) + 2u * static_cast<uint32_t>(lut[q[13]]) + static_cast<uint32_t>(lut[q[14]]) + 2u) >> 2u);
+      }
+    }
+    for (; x < width; ++x) {
+      const uint8_t *p = s + static_cast<size_t>(x) * 4u;
+      d[x] = static_cast<uint16_t>(
+          (static_cast<uint32_t>(lut[p[0]]) + 2u * static_cast<uint32_t>(lut[p[1]]) +
+           static_cast<uint32_t>(lut[p[2]]) + 2u) >> 2u);
+    }
+  }
+}
+
+static void fine_tap_batch_2x2_q12_wasm(
+    const uint16_t *lin_q12, uint32_t w, uint32_t h,
+    const float a4[4], const float b4[4], float delta, float out_v4[4]) noexcept {
+  fine_tap_batch_2x2_q12_common(lin_q12, w, h, a4, b4, delta, out_v4);
+}
+
 static const KernelTable kWasmTable = {
     AIRGAP_BACKEND_WASM_SIMD128,
     &dpw_tree64_wasm,
     &dpw_tree64_batch_wasm,
     &pyr_down2x_q12_wasm,
     &resample_tile56_q12_wasm,
+    &linearize_rgba_q12_wasm,
+    &fine_tap_batch_2x2_q12_wasm,
 };
 
 } // namespace

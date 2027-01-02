@@ -7,7 +7,10 @@
 #include "airgap_kernels.hpp"
 
 #if defined(AIRGAP_HAS_AVX512BW)
+#include <cstring>
 #include <immintrin.h>
+
+#include "resample_simd.hpp"
 
 namespace airgap::kernels {
 namespace {
@@ -147,7 +150,7 @@ static uint32_t resample_tile56_q12_avx512(
   // Low-resolution receiver path. Each lane gathers a pair of horizontal
   // neighbours, as in the SIMD128 dot product. Camera dimensions are capped
   // at 8192, so the pixel offsets fit signed 32-bit gather indices.
-  if (!out_dpw4096 && w <= 8192u && h <= 8192u) {
+  if (!out_dpw4096) {
     const auto splat = [](int x) { return _mm512_set1_epi32(x); };
     const __m512i lx = _mm512_setr_epi32(2,6,10,14,18,22,26,30,34,38,42,46,50,54,58,62);
     // Preserve both Q6 rounding steps. The corner differences fit 25 bits.
@@ -201,9 +204,195 @@ static uint32_t resample_tile56_q12_avx512(
     }
     return 4u * static_cast<uint32_t>(_mm512_reduce_add_epi32(sat));
   }
-  return resample_tile56_q12_common(
-      lin_q12, w, h, uv_corners_q8, mid_q12, inv_amp_q10, glare_q12,
-      cell_cx, cell_cy, out_q4_q5, out_dpw4096);
+  return resample_simd<true>(lin_q12, w, h, uv_corners_q8, mid_q12, inv_amp_q10, glare_q12,
+                             cell_cx, cell_cy, out_q4_q5, out_dpw4096);
+}
+
+static inline __m512i lut32_u16_avx512(
+    __m512i idx,
+    __m512i t0, __m512i t1, __m512i t2, __m512i t3,
+    __m512i t4, __m512i t5, __m512i t6, __m512i t7) noexcept {
+  const __m512i q0 = _mm512_permutex2var_epi16(t0, idx, t1);
+  const __m512i q1 = _mm512_permutex2var_epi16(t2, idx, t3);
+  const __m512i q2 = _mm512_permutex2var_epi16(t4, idx, t5);
+  const __m512i q3 = _mm512_permutex2var_epi16(t6, idx, t7);
+  const __mmask32 m6 = _mm512_test_epi16_mask(idx, _mm512_set1_epi16(64));
+  const __mmask32 m7 = _mm512_test_epi16_mask(idx, _mm512_set1_epi16(128));
+  const __m512i lo = _mm512_mask_mov_epi16(q0, m6, q1);
+  const __m512i hi = _mm512_mask_mov_epi16(q2, m6, q3);
+  return _mm512_mask_mov_epi16(lo, m7, hi);
+}
+
+static inline __m512i pack_chan32_u16_avx512(__m512i px0, __m512i px1, __m512i mask_ff) noexcept {
+  const __m256i lo = _mm512_cvtepi32_epi16(_mm512_and_si512(px0, mask_ff));
+  const __m256i hi = _mm512_cvtepi32_epi16(_mm512_and_si512(px1, mask_ff));
+  return _mm512_inserti64x4(_mm512_castsi256_si512(lo), hi, 1);
+}
+
+static void linearize_rgba_q12_avx512(
+    const uint8_t *src, ptrdiff_t src_stride, uint16_t *dst,
+    uint32_t width, uint32_t height, const uint16_t lut[256]) noexcept {
+  // Keep the entire 256x16b gamma LUT in 8 ZMM registers (0 gathers, 0 spills).
+  const __m512i t0 = _mm512_loadu_si512(lut +   0u);
+  const __m512i t1 = _mm512_loadu_si512(lut +  32u);
+  const __m512i t2 = _mm512_loadu_si512(lut +  64u);
+  const __m512i t3 = _mm512_loadu_si512(lut +  96u);
+  const __m512i t4 = _mm512_loadu_si512(lut + 128u);
+  const __m512i t5 = _mm512_loadu_si512(lut + 160u);
+  const __m512i t6 = _mm512_loadu_si512(lut + 192u);
+  const __m512i t7 = _mm512_loadu_si512(lut + 224u);
+  const __m512i mask_rg_gb = _mm512_set1_epi32(0x0000FFFF);
+  const __m512i mask_ff = _mm512_set1_epi32(0xFF);
+  const __m512i v_two16 = _mm512_set1_epi16(2);
+
+  for (uint32_t y = 0u; y < height; ++y) {
+    const uint8_t *s = src + static_cast<ptrdiff_t>(y) * src_stride;
+    uint16_t *d = dst + static_cast<size_t>(y) * width;
+    uint32_t x = 0u;
+    for (; x + 32u <= width; x += 32u) {
+      const uint8_t *p = s + static_cast<size_t>(x) * 4u;
+      const __m512i px0 = _mm512_loadu_si512(p);
+      const __m512i px1 = _mm512_loadu_si512(p + 64);
+      const __m512i diff = _mm512_or_si512(
+          _mm512_xor_si512(px0, _mm512_srli_epi32(px0, 8)),
+          _mm512_xor_si512(px1, _mm512_srli_epi32(px1, 8)));
+      if (_mm512_test_epi32_mask(diff, mask_rg_gb) == 0u) {
+        int32_t first_px = 0;
+        std::memcpy(&first_px, p, 4);
+        const __m512i first = _mm512_set1_epi32(first_px);
+        if ((_mm512_cmpeq_epi32_mask(px0, first) & _mm512_cmpeq_epi32_mask(px1, first)) == 0xFFFFu) {
+          _mm512_storeu_si512(d + x, _mm512_set1_epi16(static_cast<short>(lut[p[0]])));
+          continue;
+        }
+        const __m512i r = pack_chan32_u16_avx512(px0, px1, mask_ff);
+        _mm512_storeu_si512(d + x, lut32_u16_avx512(r, t0, t1, t2, t3, t4, t5, t6, t7));
+        continue;
+      }
+      uint64_t a;
+      std::memcpy(&a, p, 8);
+      if (static_cast<uint32_t>(a) == static_cast<uint32_t>(a >> 32)) {
+        const __m512i first = _mm512_set1_epi32(static_cast<int32_t>(a));
+        if ((_mm512_cmpeq_epi32_mask(px0, first) & _mm512_cmpeq_epi32_mask(px1, first)) == 0xFFFFu) {
+          const uint16_t luma = static_cast<uint16_t>(
+              (static_cast<uint32_t>(lut[p[0]]) + 2u * static_cast<uint32_t>(lut[p[1]]) +
+               static_cast<uint32_t>(lut[p[2]]) + 2u) >> 2u);
+          _mm512_storeu_si512(d + x, _mm512_set1_epi16(static_cast<short>(luma)));
+          continue;
+        }
+      }
+      const __m512i lr = lut32_u16_avx512(pack_chan32_u16_avx512(px0, px1, mask_ff),
+                                          t0, t1, t2, t3, t4, t5, t6, t7);
+      const __m512i lg = lut32_u16_avx512(
+          pack_chan32_u16_avx512(_mm512_srli_epi32(px0, 8), _mm512_srli_epi32(px1, 8), mask_ff),
+          t0, t1, t2, t3, t4, t5, t6, t7);
+      const __m512i lb = lut32_u16_avx512(
+          pack_chan32_u16_avx512(_mm512_srli_epi32(px0, 16), _mm512_srli_epi32(px1, 16), mask_ff),
+          t0, t1, t2, t3, t4, t5, t6, t7);
+      // lut values are in [0, 4096], so lr + 2*lg + lb + 2 <= 16386 fits uint16_t cleanly.
+      const __m512i sum = _mm512_add_epi16(
+          _mm512_add_epi16(lr, lb),
+          _mm512_add_epi16(_mm512_add_epi16(lg, lg), v_two16));
+      _mm512_storeu_si512(d + x, _mm512_srli_epi16(sum, 2));
+    }
+    for (; x + 16u <= width; x += 16u) {
+      const uint8_t *p = s + static_cast<size_t>(x) * 4u;
+      const __m512i px = _mm512_loadu_si512(p);
+      const __m512i diff = _mm512_xor_si512(px, _mm512_srli_epi32(px, 8));
+      if (_mm512_test_epi32_mask(diff, mask_rg_gb) == 0u) {
+        const __m512i r = _mm512_castsi256_si512(_mm512_cvtepi32_epi16(_mm512_and_si512(px, mask_ff)));
+        const __m512i res = lut32_u16_avx512(r, t0, t1, t2, t3, t4, t5, t6, t7);
+        _mm256_storeu_si256(reinterpret_cast<__m256i *>(d + x), _mm512_castsi512_si256(res));
+        continue;
+      }
+      for (uint32_t k = 0u; k < 16u; ++k) {
+        const uint8_t *q = p + k * 4u;
+        d[x + k] = static_cast<uint16_t>(
+            (static_cast<uint32_t>(lut[q[0]]) + 2u * static_cast<uint32_t>(lut[q[1]]) +
+             static_cast<uint32_t>(lut[q[2]]) + 2u) >> 2u);
+      }
+    }
+    for (; x < width; ++x) {
+      const uint8_t *p = s + static_cast<size_t>(x) * 4u;
+      d[x] = static_cast<uint16_t>(
+          (static_cast<uint32_t>(lut[p[0]]) + 2u * static_cast<uint32_t>(lut[p[1]]) +
+           static_cast<uint32_t>(lut[p[2]]) + 2u) >> 2u);
+    }
+  }
+}
+
+static inline int32_t load_u16_pair_i32(const uint16_t *p) noexcept {
+  int32_t v;
+  std::memcpy(&v, p, 4);
+  return v;
+}
+
+static void fine_tap_batch_2x2_q12_avx512(
+    const uint16_t *lin_q12, uint32_t w, uint32_t h,
+    const float a4[4], const float b4[4], float delta, float out_v4[4]) noexcept {
+  const __m256 v_max_u = _mm256_set1_ps(static_cast<float>(w - 1u) - 1e-4f);
+  const __m256 v_max_v = _mm256_set1_ps(static_cast<float>(h - 1u) - 1e-4f);
+  const __m256i v_max_x0 = _mm256_set1_epi32(static_cast<int32_t>(w - 2u));
+  const __m256i v_max_y0 = _mm256_set1_epi32(static_cast<int32_t>(h - 2u));
+  const __m256 du = _mm256_setr_ps(-delta, delta, -delta, delta, -delta, delta, -delta, delta);
+  const __m256 dv = _mm256_setr_ps(-delta, -delta, delta, delta, -delta, -delta, delta, delta);
+
+  for (unsigned half = 0u; half < 2u; ++half) {
+    const unsigned j0 = half * 2u;
+    const __m256 a8 = _mm256_setr_ps(a4[j0], a4[j0], a4[j0], a4[j0],
+                                     a4[j0 + 1u], a4[j0 + 1u], a4[j0 + 1u], a4[j0 + 1u]);
+    const __m256 b8 = _mm256_setr_ps(b4[j0], b4[j0], b4[j0], b4[j0],
+                                     b4[j0 + 1u], b4[j0 + 1u], b4[j0 + 1u], b4[j0 + 1u]);
+    const __m256 u = _mm256_min_ps(_mm256_max_ps(_mm256_add_ps(a8, du), _mm256_setzero_ps()), v_max_u);
+    const __m256 v = _mm256_min_ps(_mm256_max_ps(_mm256_add_ps(b8, dv), _mm256_setzero_ps()), v_max_v);
+
+    const __m256i x0 = _mm256_min_epi32(_mm256_cvttps_epi32(u), v_max_x0);
+    const __m256i y0 = _mm256_min_epi32(_mm256_cvttps_epi32(v), v_max_y0);
+    const __m256 fx = _mm256_sub_ps(u, _mm256_cvtepi32_ps(x0));
+    const __m256 fy = _mm256_sub_ps(v, _mm256_cvtepi32_ps(y0));
+    const __m256 wx = _mm256_sub_ps(_mm256_set1_ps(1.0f), fx);
+    const __m256 wy = _mm256_sub_ps(_mm256_set1_ps(1.0f), fy);
+
+    alignas(32) int32_t sx[8], sy[8];
+    _mm256_store_si256(reinterpret_cast<__m256i *>(sx), x0);
+    _mm256_store_si256(reinterpret_cast<__m256i *>(sy), y0);
+
+    const uint16_t *ra0 = lin_q12 + static_cast<size_t>(sy[0]) * w;
+    const uint16_t *rb0 = ra0 + w;
+    const uint16_t *ra2 = lin_q12 + static_cast<size_t>(sy[2]) * w;
+    const uint16_t *rb2 = ra2 + w;
+    const uint16_t *ra4 = lin_q12 + static_cast<size_t>(sy[4]) * w;
+    const uint16_t *rb4 = ra4 + w;
+    const uint16_t *ra6 = lin_q12 + static_cast<size_t>(sy[6]) * w;
+    const uint16_t *rb6 = ra6 + w;
+
+    const __m256i pair0 = _mm256_setr_epi32(
+        load_u16_pair_i32(ra0 + sx[0]), load_u16_pair_i32(ra0 + sx[1]),
+        load_u16_pair_i32(ra2 + sx[0]), load_u16_pair_i32(ra2 + sx[1]),
+        load_u16_pair_i32(ra4 + sx[4]), load_u16_pair_i32(ra4 + sx[5]),
+        load_u16_pair_i32(ra6 + sx[4]), load_u16_pair_i32(ra6 + sx[5]));
+    const __m256i pair1 = _mm256_setr_epi32(
+        load_u16_pair_i32(rb0 + sx[0]), load_u16_pair_i32(rb0 + sx[1]),
+        load_u16_pair_i32(rb2 + sx[0]), load_u16_pair_i32(rb2 + sx[1]),
+        load_u16_pair_i32(rb4 + sx[4]), load_u16_pair_i32(rb4 + sx[5]),
+        load_u16_pair_i32(rb6 + sx[4]), load_u16_pair_i32(rb6 + sx[5]));
+
+    const __m256i mask16 = _mm256_set1_epi32(0xFFFF);
+    const __m256 r00 = _mm256_cvtepi32_ps(_mm256_and_si256(pair0, mask16));
+    const __m256 r10 = _mm256_cvtepi32_ps(_mm256_srli_epi32(pair0, 16));
+    const __m256 r01 = _mm256_cvtepi32_ps(_mm256_and_si256(pair1, mask16));
+    const __m256 r11 = _mm256_cvtepi32_ps(_mm256_srli_epi32(pair1, 16));
+
+    const __m256 row0 = _mm256_add_ps(_mm256_mul_ps(wx, r00), _mm256_mul_ps(fx, r10));
+    const __m256 row1 = _mm256_add_ps(_mm256_mul_ps(wx, r01), _mm256_mul_ps(fx, r11));
+    const __m256 norm = _mm256_mul_ps(
+        _mm256_add_ps(_mm256_mul_ps(wy, row0), _mm256_mul_ps(fy, row1)),
+        _mm256_set1_ps(1.0f / 4096.0f));
+
+    alignas(32) float tmp[8];
+    _mm256_store_ps(tmp, norm);
+    out_v4[j0 + 0u] = ((tmp[0] + tmp[1]) + tmp[2]) + tmp[3];
+    out_v4[j0 + 1u] = ((tmp[4] + tmp[5]) + tmp[6]) + tmp[7];
+  }
 }
 
 static const KernelTable kAvx512Table = {
@@ -212,6 +401,8 @@ static const KernelTable kAvx512Table = {
     &dpw_tree64_batch_avx512,
     &pyr_down2x_q12_avx512,
     &resample_tile56_q12_avx512,
+    &linearize_rgba_q12_avx512,
+    &fine_tap_batch_2x2_q12_avx512,
 };
 
 } // namespace

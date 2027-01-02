@@ -316,6 +316,16 @@ export class AirgapSender {
   }
 
   renderFrame(frameSeq, outBuffer = null, pixfmt = AirgapPixelFormat.RGBA32) {
+    return this.#render(frameSeq, outBuffer, pixfmt, false);
+  }
+
+  // Borrow the RGBA scratch only for immediate, synchronous display. A later
+  // render overwrites it and any WASM allocation may detach its buffer.
+  renderFrameView(frameSeq) {
+    return this.#render(frameSeq, null, AirgapPixelFormat.RGBA32, true);
+  }
+
+  #render(frameSeq, outBuffer, pixfmt, borrow) {
     this.#ensureLive();
     const seq32 = checkUint32Opt(frameSeq, "frameSeq");
     const bpp = bytesPerPixel(pixfmt);
@@ -354,6 +364,7 @@ export class AirgapSender {
     if (st !== AirgapStatus.OK) {
       throw new Error(`airgap_sender_render_frame failed: ${readCString(this.#ex, this.#ex.airgap_status_string(st))}`);
     }
+    if (borrow) return new Uint8ClampedArray(this.#ex.memory.buffer, this.#fbPtr, needed);
     const src = new Uint8Array(this.#ex.memory.buffer, this.#fbPtr, needed);
     return writeOutBufferSafe(this.#ex, src, outBuffer, outWasWasm, outByteOffset, outByteLength, needed);
   }
@@ -638,7 +649,10 @@ export class AirgapReceiver {
     let outPtr = 0;
     let szPtr = 0;
     try {
-      outPtr = wasmAlloc(this.#ex, len === 0 ? 1 : len);
+      // pushFrame consumes its input synchronously. Reuse that scratch for
+      // the verified output whenever the file fits in the camera buffer.
+      outPtr = this.#framePtr && len <= this.#frameCap
+        ? this.#framePtr : wasmAlloc(this.#ex, Math.max(len, 1));
       szPtr = wasmAlloc(this.#ex, 8);
       const st = this.#ex.airgap_receiver_copy_payload(this.#handlePtr, outPtr, len, szPtr);
       if (st !== AirgapStatus.OK) {
@@ -652,7 +666,7 @@ export class AirgapReceiver {
       return res;
     } finally {
       if (szPtr !== 0) this.#ex.free(szPtr);
-      if (outPtr !== 0) this.#ex.free(outPtr);
+      if (outPtr !== 0 && outPtr !== this.#framePtr) this.#ex.free(outPtr);
     }
   }
 

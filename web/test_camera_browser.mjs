@@ -35,6 +35,10 @@ async function receiver({ scalar = false, noFrames = false, rejectCopy = false, 
       if (name === "purrfec_airgap_simd128.wasm" || name === "purrfec_airgap_scalar.wasm") {
         return route.fulfill({ body: await readFile(resolve(dir, name)), contentType: "application/wasm" });
       }
+    } else if (pathname === "/web/index.html" && relaxed) {
+      const html = await readFile(new URL("./index.html", import.meta.url), "utf8");
+      return route.fulfill({ body: html.replace("<html ", '<html data-relaxed-simd="true" '),
+        contentType: "text/html" });
     } else if (pathname === "/web/rx_worker.mjs") {
       const worker = await readFile(new URL("./rx_worker.mjs", import.meta.url), "utf8");
       const instrument = `
@@ -142,12 +146,39 @@ async function receiver({ scalar = false, noFrames = false, rejectCopy = false, 
       return stream;
     };
   }, { noFrames, noRvfc, insecure });
-  await page.goto(origin + "/web/index.html?mode=rx&long=" + "a".repeat(300));
+  await page.goto(origin + "/web/index.html?fbclid=IwY2x&mode=rx&long=" + "a".repeat(300));
   await page.waitForSelector("#camStartBtn:enabled");
   assert.match(await page.textContent("#wasmBadge"), scalar ? /SCALAR.*WORKER/i : /SIMD128.*WORKER/i);
   assert.equal(await page.evaluate(() => window.cameraTest.wasm), scalar ? "purrfec_airgap_scalar.wasm"
     : relaxed ? relaxedFile : "purrfec_airgap_simd128.wasm");
   return page;
+}
+
+async function senderControls() {
+  const page = await receiver();
+  await page.click("#tabSendBtn");
+  await page.setInputFiles("#fileInput", { name: "data.bin", mimeType: "application/octet-stream",
+    buffer: Buffer.alloc(8197, 42) });
+  await page.click("#txToggleBtn");
+  await page.waitForFunction(() => Number(txFrameSeq.textContent) >= 2);
+  await page.click("#tabRecvBtn");
+  assert.match(await page.textContent("#txToggleBtn"), /Start Optical Fountain/);
+  for (const delayed of [false, true]) {
+    await page.click("#tabSendBtn");
+    await page.evaluate(delay => {
+      window.beacon = document.createElement("canvas").captureStream();
+      navigator.mediaDevices.getUserMedia = () => delay
+        ? new Promise(resolve => { window.grant = () => resolve(beacon); })
+        : Promise.resolve(beacon);
+    }, delayed);
+    await page.click("#txBeaconCamBtn");
+    if (!delayed) await page.waitForFunction(() => txBeaconVideo.srcObject !== null);
+    await page.click("#tabRecvBtn");
+    if (delayed) await page.evaluate(() => grant());
+    await page.waitForFunction(() => beacon.getTracks()[0].readyState === "ended");
+    assert.ok(await page.evaluate(() => txBeaconVideo.srcObject === null));
+  }
+  await page.close();
 }
 
 async function decode(shapes, options = {}) {
@@ -269,6 +300,7 @@ async function controls() {
 }
 
 try {
+  await senderControls();
   await controls();
   await decode([portrait]);
   await decode([small], { scalar: true, noFrames: true, noRvfc: true });

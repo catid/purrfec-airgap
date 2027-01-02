@@ -1,12 +1,12 @@
 /*
- * purrfec-airgap (AIRGAP_1.0) — Inner Soft-Decision Bobcat 1.0 + SipHash-2-4 Framing Engine
+ * purrfec-airgap (AIRGAP_1.0) — Inner Soft-Decision Bobcat 2.0.0 + SipHash-2-4 Framing Engine
  * Copyright (c) 2026 Christopher A. Taylor.  All rights reserved.
  * SPDX-License-Identifier: BSD-3-Clause
  *
  * Architecture:
  *   - 40-bit Non-Affine Keyed SipHash-2-4 Integrity + Whitening (RFC KAT 0x726fdb47dd0e0e31)
  *   - Zero-Epoch-Search Bootstrap: Boot142 (S0/S1/S2) & Split BootFar-A/B (Sm1/Sfar)
- *   - Bobcat 1.0 Tail-Biting Inner Profiles (<= 32 KiB L1 scratch, BOBCAT_FLAG_GREEDY_ONLY fast-path):
+ *   - Bobcat 2.0.0 Tail-Biting Inner Profiles (<= 32 KiB L1 scratch, BOBCAT_FLAG_GREEDY_ONLY fast-path):
  *       B8      (224, 104): 64-bit payload + 40-bit SipHash-2-4
  *       Boot142 (224, 142): 102-bit session descriptor + 40-bit SipHash-2-4
  *       H16     (224, 168): 128-bit payload + 40-bit SipHash-2-4
@@ -19,6 +19,8 @@
 #define PURRFEC_AIRGAP_INNER_FEC_HPP
 
 #include "bobcat/bobcat.h"
+
+static_assert(BOBCAT_ABI_VERSION == 0x00020000u, "Bobcat 2.0.0 required");
 
 #include <algorithm>
 #include <cstddef>
@@ -149,7 +151,7 @@ static constexpr uint8_t kDomainBootA   = 0x21u;
 static constexpr uint8_t kDomainBootB   = 0x22u;
 
 // ============================================================================
-// 2. Bobcat 1.0 Inner Profiles, <= 32 KiB L1 Workspace & Winsorized-L1 Q4 LLRs
+// 2. Bobcat 2.0.0 Inner Profiles, <= 32 KiB L1 Workspace & Winsorized-L1 Q4 LLRs
 // ============================================================================
 enum : uint8_t {
   kProfB8      = 0u, // (224, 104):  64-bit payload + 40-bit SipHash-2-4
@@ -171,13 +173,14 @@ inline constexpr InnerProfileSpec kInnerSpecs[3] = {
 
 // One immutable plan per profile, outside the receiver's transient image buffers.
 struct alignas(BOBCAT_WORKSPACE_ALIGN) InnerPlans {
-  static constexpr size_t capacity = 4800;
+  // Covers the shared 2048-bit build as well as the standalone 256-bit build.
+  static constexpr size_t capacity = 6976;
   static_assert(capacity % BOBCAT_WORKSPACE_ALIGN == 0);
   uint8_t data[3][capacity];
 
   bool init() noexcept {
     constexpr uint64_t wire[] = {
-        0x517f441ed195f381ULL, 0x8c2dbc3998bf515cULL, 0xb46088baf40ad301ULL};
+        0xf971c3e9bb165c6fULL, 0x10d5100d2db8acbeULL, 0x06829a4abcd63f53ULL};
     for (unsigned i = 0; i < 3; ++i) {
       const auto &s = kInnerSpecs[i];
       const auto bytes = bobcat_plan_bytes(s.N, s.K_info);
@@ -299,7 +302,15 @@ static inline void encode_bobcat_bpsk224(
   }
 }
 
-[[maybe_unused]] __attribute__((noinline)) static void encode_bobcat_packed_bits28(
+#if !defined(AIRGAP_NOINLINE)
+#  if defined(_MSC_VER) && !defined(__clang__)
+#    define AIRGAP_NOINLINE __declspec(noinline)
+#  else
+#    define AIRGAP_NOINLINE __attribute__((noinline))
+#  endif
+#endif
+
+[[maybe_unused]] AIRGAP_NOINLINE static void encode_bobcat_packed_bits28(
     const InnerPlans &plans, uint8_t profile_id, const uint8_t *info_bytes, uint8_t out_bits28[28]) noexcept {
   std::memset(out_bits28, 0, 28u);
   (void)bobcat_encode_with_plan(plans.data[profile_id], info_bytes, out_bits28);
@@ -634,7 +645,11 @@ constexpr UnitKind classify_unit(
   return (((tidx + r3) & 1u) == 0u) ? UnitKind::Data16B_H16 : UnitKind::Data8B_B8;
 }
 
-static constexpr uint32_t kMaxSlicePktId = 0xFFFFFFE0u;
+inline constexpr uint32_t kMaxSlicePktId = 0xFFFFFFE0u;
+
+static constexpr uint32_t wrap_slice_pid(uint32_t pid) noexcept {
+  return pid % kMaxSlicePktId;
+}
 
 constexpr uint32_t count_mult(uint32_t n, uint32_t a, uint32_t M) noexcept {
   if (n == 0u) return 0u;
@@ -712,7 +727,13 @@ consteval CompactSliceLut build_compact_slice_lut() noexcept {
     cur = static_cast<uint16_t>(cur + 2u * s2_sub1_h16_n);
     C.base_s2_sub1_b8[st] = cur;
     const uint32_t s2_sub1_b8_n = 390u - s2_sub1_h16_n;
-    if (cur + s2_sub1_b8_n > 2047u) __builtin_trap();
+    if (cur + s2_sub1_b8_n > 2047u) {
+#if defined(_MSC_VER) && !defined(__clang__)
+      __fastfail(7);
+#else
+      __builtin_trap();
+#endif
+    }
   }
   return C;
 }

@@ -1,6 +1,6 @@
 # How fast can AirGap transfer a file?
 
-These recorded measurements describe the test builds listed below. Recheck latency and recovery with your exact Bobcat checkout before sizing a receiver.
+AirGap 1.0 uses Bobcat 2.0.0 for inner coding. The camera tests measure file recovery in simulated time. Sections 5 and 6 report processing time and memory on the reference builds.
 
 The [sample photo](../web/secret-photo.jpg) is 59,437 bytes. In one simulated run a 60 FPS camera needed 20 captures of a 60 Hz display to recover it. Work out the rate by hand.
 
@@ -189,7 +189,7 @@ Between trials, pause the sender, select the file and profile, tap **Reset Fount
 <details>
 <summary>Count the fresh eight-byte slices instead</summary>
 
-Count each data unit according to its [assignment](../codec_details.md#which-blocks-lit-the-four-patches). Omit descriptors, include the data part of a mixed `S2` tile, and count the two held `S-1` slices once at the start of each group of four.
+Count each data unit according to its [assignment](../codec_details.md#which-blocks-lit-the-four-squares). Omit descriptors, include the data part of a mixed `S2` tile, and count the two held `S-1` slices once at the start of each group of four.
 
 | Layer | What contributes slices? |
 | --- | --- |
@@ -298,40 +298,26 @@ The x86-64 Release run locked on every capture at 25°, 35°, 45° and 50°. The
 
 The test requires at least 95% lock, at most 0.60 px RMS error per capture and evidence of at least one cropped tile during the run. At the jump it requires `fseq_delta == 202`, at least 40 `S0` units and at least 80 `S1` units. It allows at most 35 cumulative rejections and 16 captures to recover the exact bytes.
 
-At 45° it also compares status, anchor count and decoded unit count with the scalar receiver. The [JavaScript test](../bindings/wasm/test_node.mjs#L704) exercises the two WebAssembly modules at 42°.
+At 45° it also compares status, anchor count and decoded unit count with the scalar receiver. The [JavaScript test](../bindings/wasm/test_node.mjs#L807) exercises the two WebAssembly modules at 42°.
 
 </details>
 
 ## 5. What does one frame cost?
 
-[`test_node.mjs`](../bindings/wasm/test_node.mjs#L452) times `pushFrame` on precomputed RGBA images. The interval includes copying into WebAssembly and reading frame statistics. It excludes the camera, canvas readback, worker messaging and rendering the source image.
+[`test_node.mjs`](../bindings/wasm/test_node.mjs#L501) times `pushFrame` on precomputed RGBA images. The interval includes copying into WebAssembly and reading frame statistics. It excludes the camera, canvas readback, worker messaging and rendering the source image.
 
 These are **reference means** on x86-64 Zen 5, Node.js 24.8.0 with V8 and WASM SIMD128, pinned to one quiet physical core. Machine load, CPU placement and the JavaScript engine affect the result.
 
 | Receiver state | Mean per capture | Three search means | Test limit |
 | --- | ---: | --- | ---: |
-| Locked, 1080 × 768 | **2.55 ms** | — | 2.60 ms |
-| Unlocked, 1080 × 1920 random noise | **4.27 ms** | 5.14, 3.24, 4.43 ms | 6.00 ms |
-| Unlocked, 1080 × 1920 dense clutter | **3.96 ms** | 5.25, 2.72, 3.92 ms | 6.00 ms |
+| Locked, 1080 × 768 | **2.34 ms** | — | 2.60 ms |
+| Unlocked, 1080 × 1920 random noise | **3.66 ms** | 4.85, 2.48, 3.66 ms | 6.00 ms |
+| Unlocked, 1080 × 1920 dense clutter | **3.12 ms** | 4.03, 2.12, 3.20 ms | 6.00 ms |
 
-On native C++20 builds (`GCC 13.3.0 -O3`, single pinned core), steady-state sender and receiver latencies across **x86-64 Zen 5 AVX-512BW** and **ARMv8.0-A Cortex-A53 NEON** are:
-
-| Workload | x86-64 Zen 5 AVX-512BW (`mean` · `p50 / p95`) | ARMv8.0-A NEON (`mean` · `p50 / p95`) |
-| --- | ---: | ---: |
-| Sender `1664 × 960` RGBA32 render (`Universal`) | **4.59 ms** · `4.66 / 4.67 ms` | **4.48 ms** · `4.53 / 4.57 ms` |
-| Sender `1664 × 960` RGBA32 render (`Fast IPS / OLED`) | **4.64 ms** · `4.71 / 4.72 ms` | **4.53 ms** · `4.58 / 4.61 ms` |
-| Receiver locked `1080 × 768` RGBA32 (`796 × 460` centered) | **2.10 ms** · `2.14 / 2.72 ms` (`reg 0.38, res 0.55, FEC 1.18 ms`) | **2.74 ms** · `2.78 / 3.89 ms` (`reg 0.62, res 0.56, FEC 1.56 ms`) |
-| Receiver locked `1080 × 1920` clean portrait (`Universal`) | **1.75 ms** · `1.80 / 1.82 ms` | **2.10 ms** · `2.17 / 2.23 ms` |
-| Receiver locked `1080 × 1920` clean portrait (`Fast IPS / OLED`) | **1.76 ms** · `1.80 / 1.82 ms` | **2.11 ms** · `2.16 / 2.28 ms` |
-| Receiver unlocked `1080 × 1920` random noise (3-slot mean) | **3.66 ms** (`4.43, 2.65, 3.89 ms`) | **4.53 ms** (`5.45, 3.37, 4.78 ms`) |
-| Receiver unlocked `1080 × 1920` dense clutter (3-slot mean) | **2.79 ms** (`3.51, 2.00, 2.87 ms`) | **3.65 ms** (`4.52, 2.67, 3.76 ms`) |
-| `airgap_cli bench` (`128 KiB`, `1664 × 960` TX + RX, `Universal`, 12 frames) | **10.04 ms/frame** | **12.31 ms/frame** |
-| `airgap_cli bench` (`128 KiB`, `1664 × 960` TX + RX, `Fast IPS / OLED`, 11 frames) | **10.12 ms/frame** | **12.44 ms/frame** |
-
-During a [cold search](../simd_details.md#why-does-the-cost-vary-every-three-captures) the receiver rotates some work over three captures. Each of the three means and the overall mean must meet the limit. A single slow call can exceed it.
+During a [cold search](../simd_details.md#why-does-the-cost-vary-every-three-captures) the receiver rotates some work over three captures. Each search mean and the overall mean must meet the limit. A single slow call can exceed it.
 
 <details>
-<summary>How does the test warm up and time the receiver?</summary>
+<summary>How does the Node test warm up and time the receiver?</summary>
 
 - **Locked.** Two warm-up receivers each take eight images of a 796 × 460 display centered in a 1080 × 768 image. A fresh receiver reads a 40 KiB file from up to 16 captures starting at display frame 65,530.
 - **Unlocked.** The test resets the receiver for each of two images, one with random noise and one with a repeating 24 × 24 pattern. It makes six warm-up calls and times 18 calls on that image.
@@ -340,44 +326,56 @@ The locked mean excludes the first call and includes the call that completes the
 
 Check the Node process exit status. A run can recover the payload and still exceed the [2.60 ms timing limit](../bindings/wasm/test_node.mjs).
 
-The [native CLI](../tools/airgap_cli.cpp#L74) answers another question. `airgap_cli bench` times **both** rendering and ingesting 1664 × 960 RGBA frames in memory. It reports average time per frame after initialization for a 128 KiB file on each profile, with a 64-frame limit.
-
 </details>
 
-On your phone, use **Copy Diagnostics** to compare `cam.grabMs` with `cam.lockedWasmMs` and `cam.unlockedWasmMs`. The app splits these averages at four detected anchors. The 70-anchor criterion above belongs to the tilted portrait test.
+On your phone, use **Copy Diagnostics** to compare `cam.grabMs` with `cam.lockedWasmMs` and `cam.unlockedWasmMs`. The app splits these averages at four detected anchors. The [tilted portrait test](../tests/airgap_tests.cpp#L837) counts a lock at 70 anchors.
+
+### Native sender and receiver
+
+[`airgap_cli bench`](../tools/airgap_cli.cpp) times **rendering and ingest together** for a 128 KiB file, using 1664 × 960 RGBA32 frames in memory. Each run used GCC 13.3.0 with `-O3` and one quiet, pinned core. The mean excludes initialization and covers all frames through recovery. The CLI stops after at most 64 frames per profile.
+
+| Display profile | Frames | Zen 5 AVX-512BW | Grace ARMv8.0-A NEON |
+| --- | ---: | ---: | ---: |
+| Universal | 10 | **9.83 ms/frame** | **12.57 ms/frame** |
+| Fast IPS/OLED | 9 | **9.80 ms/frame** | **12.78 ms/frame** |
 
 ## 6. How much space does it take?
 
-For a receiver configured for **1080 × 768 and a 65,472-byte file limit**, the [workspace query](USAGE.md#run-a-c99-round-trip) returns **4,841,728 bytes** (4.62 MiB, including the `32,768 B` L1 inner-FEC scratch). The test budget is 4.80 MiB (`1664 × 960` sender at `128 KiB` uses **6,450,496 B** = 6.15 MiB; `1664 × 960` receiver at `256 KiB` uses **10,215,616 B** = 9.74 MiB). Allocate on a 64-byte boundary and query again when changing the limits.
+The x86-64 [workspace queries](USAGE.md#run-a-c99-round-trip) include the per-handle Bobcat plans and, for the receiver, 32 KiB of reusable decoder scratch.
 
-This arena excludes the application's input pixels, output copy and runtime overhead. A single tightly packed RGBA frame at `1080 × 768` costs another `1080 × 768 × 4 = 3,317,760` bytes.
+| Handle | Image dimensions | File size or receiver limit | Workspace |
+| --- | ---: | ---: | ---: |
+| Receiver | 1080 × 768 | 65,472 B | 4,848,256 B (4.62 MiB) |
+| Sender | 1664 × 960 | 128 KiB | 6,457,024 B (6.16 MiB) |
+| Receiver | 1664 × 960 | 256 KiB | 10,222,144 B (9.75 MiB) |
+
+The 1080 × 768 receiver has a 4.80 MiB test budget. Allocate on a 64-byte boundary and query again when changing the limits. Allow separate space for application buffers and runtime overhead. One tightly packed 1080 × 768 RGBA frame adds 3,317,760 bytes.
 
 ### Native library
 
-Native shared builds export all 23 [`AIRGAP_1.0` C functions](../src/airgap.map) (`0` leaked internal or dependency symbols). The audited AirGap objects have zero bytes of mutable `.bss`. Use the [static test build](#7-how-can-i-check-my-build) to check for zero heap allocations on the hot path.
+Both shared builds export exactly the 23 [`AIRGAP_1.0` C functions](../src/airgap.map). The AirGap objects have 0 B of mutable `.bss`.
 
 | Release compiler & target | Largest reported stack frame | Function |
 | --- | ---: | --- |
-| GCC 13.3.0, `-O3` (x86-64) | 4,624 B | `ingest_continuous_frame` |
+| GCC 13.3.0, `-O3` (x86-64) | 4,608 B | `ingest_continuous_frame` |
 | GCC 13.3.0, `-O3` (ARMv8.0-A) | 4,592 B | `ingest_continuous_frame` |
 
-The audit limits each reported function to 12,288 bytes. Nested calls can use more stack in total.
+The stack check limits each reported function to 12,288 bytes. Nested calls can use more stack in total.
 
 ### WebAssembly
 
-All three freestanding modules have **zero imports**. Each exports 25 functions (the 23 C functions, `malloc` and `free`) plus linear memory. The [browser loader](../web/wasm_loader.mjs) selects one compatible module. Build the optional relaxed SIMD128 variant with `WASM_RELAXED_SIMD=ON`.
+Both standard freestanding modules have **zero imports**. Each exports 25 functions (the 23 C functions, `malloc` and `free`) plus linear memory. The [browser loader](../web/wasm_loader.mjs) selects one compatible module. Build the optional relaxed SIMD128 variant with `WASM_RELAXED_SIMD=ON`.
 
 | Module | Raw size | Brotli quality 11 |
 | --- | ---: | ---: |
-| `purrfec_airgap_simd128.wasm` | 774,396 B (756.2 KiB) | 209,346 B (204.4 KiB) |
-| `purrfec_airgap_scalar.wasm` | 658,631 B (643.2 KiB) | 182,376 B (178.1 KiB) |
-| `purrfec_airgap_relaxed_simd128.wasm` | 776,046 B (757.9 KiB) | 210,883 B (205.9 KiB) |
+| `purrfec_airgap_simd128.wasm` | 699,477 B (683.1 KiB) | 186,528 B (182.2 KiB) |
+| `purrfec_airgap_scalar.wasm` | 603,279 B (589.1 KiB) | 164,929 B (161.1 KiB) |
 
-These are the [browser demo](https://purrfec.com/airgap/) modules built with WASI SDK 25 / Clang 19.1.5 and the [pinned Bobcat dependency](../CMakeLists.txt). For byte-identical SIMD builds, link `airgap_kernels_airgap_kernels_scalar.o` before `airgap_k_wasm_simd128.o`. Shell locale affects wildcard ordering. The compiler, optional `WASM_OPT` step and compressor can change the exact sizes. Download size says little about how much memory a running receiver needs.
+These measurements use the [default distribution flags](../scripts/build_wasm.sh), WASI SDK 27 / Clang 20.1.8, Node.js 24.8.0 and [Bobcat 2.0.0](../CMakeLists.txt). Toolchain, link order and optional `WASM_OPT` processing can affect the byte counts.
 
 ## 7. How can I check my build?
 
-From the repository root, follow the [build prerequisites](USAGE.md#build-and-link-the-library). On Linux, build a shared library so the binary audit can inspect the exported symbols.
+From the repository root, follow the [build prerequisites](USAGE.md#build-and-link-the-library). On Linux, build a shared library to check the exported symbols.
 
 ```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON
@@ -403,9 +401,9 @@ ctest --test-dir build-static --output-on-failure -R '^airgap_tests'
 These counts describe the tested inputs. See the [mathematical model](../math.md) for the assumptions behind a 40-bit tag and the effect of testing several candidates.
 
 <details>
-<summary>Build all three WebAssembly variants and audit the two standard modules</summary>
+<summary>Build all three WebAssembly variants and check the two standard modules</summary>
 
-Set up the [WASI toolchain, Bobcat 1.0 and Wirehair checkouts](USAGE.md#build-the-browser-app). The binary checks need LLVM tools capable of disassembling WebAssembly. The last two commands use Node.js and the TypeScript compiler.
+Set up the [WASI toolchain, Bobcat 2.0.0 and Wirehair checkouts](USAGE.md#build-the-browser-app). The binary checks need LLVM tools capable of disassembling WebAssembly. The last two commands use Node.js and the TypeScript compiler.
 
 ```bash
 WASM_RELAXED_SIMD=ON bash scripts/build_wasm.sh build/wasm
@@ -443,7 +441,7 @@ Browser support describes what you can run on a phone without installing an app.
 
 | Design | Pattern on the screen | Landmarks needed | Error correction and recovery |
 | --- | --- | --- | --- |
-| AirGap 1.0 | 1664×960 canvas with 64×64 Haar tiles | Local matches among 91 interior bullseyes with H8 timing collars. No outer corners needed | Two-stage soft-decision [Bobcat 1.0](https://github.com/catid/bobcat) tail-biting trellis (`B8`/`Boot142`/`H16`, `32 KiB` L1), 40-bit `SipHash-2-4` checks, two-exposure Turbo-SIC and [Wirehair](https://github.com/catid/wirehair) |
+| AirGap 1.0 | 1664×960 canvas with 64×64 Haar tiles | Local matches among 91 interior bullseyes with H8 timing collars. No outer corners needed | [Bobcat 2.0.0](https://github.com/catid/bobcat) tail-biting trellis with a hard decision and soft retry (`B8`/`Boot142`/`H16`, 32 KiB scratch), 40-bit `SipHash-2-4` checks, two-exposure Turbo-SIC and [Wirehair](https://github.com/catid/wirehair) |
 | libcimbar | 1024×1024 matrix of 8×8 icons, 4 bits per icon and 2 per color | 3+1 outer corner anchors | Reed–Solomon `RS(155, 125)` leaves 7,500 B/frame. Wirehair and zstd recover the file |
 | omd | 2D-OFDM with a 256×256 FFT per tile, QPSK/BPSK and 3×3 pilot color equalization | Top ID strip and outer ArUco markers. The layout has 4 markers for a single tile or 6 for the wide pair. A subset can suffice for alignment | Reed–Solomon with 48 parity bytes per block and a Soliton LT fountain. The 1880×994 wide format carries 1,400–1,634 B/frame |
 | txqr | Animated Level M QR with a `block/chunkLen/total` header and Base64 data | All 3 QR finder patterns | QR error correction and a Soliton LT fountain via `gofountain` |
@@ -543,7 +541,7 @@ The reader matters for QR. On clean frames, `zxing-cpp` took **3.56 ms** for bin
 
 - **CPU and OS.** AMD Ryzen Threadripper PRO 9985WX (Zen 5), Linux `6.8.0-155-generic` x86_64. Each run used one quiet pinned physical core (1T), `cv::setNumThreads(1)`, `OMP_NUM_THREADS=1` and `OPENBLAS_NUM_THREADS=1`.
 - **Native receivers.** GCC 13.3.0 with `-O3`, C++20 AVX-512BW for AirGap 1.0 and C++17 with OpenCV 4.6.0 for libcimbar.
-- **Browser module.** Node.js v24.8.0 with V8 ran the freestanding WASM SIMD128 receiver (`purrfec_airgap_simd128.wasm`, WASI SDK 25 / Clang 19.1.5) on simulated camera frames. These timings exclude phone camera capture and browser rendering.
+- **Browser module.** Node.js v24.8.0 with V8 ran the freestanding WASM SIMD128 receiver (`purrfec_airgap_simd128.wasm`) on simulated camera frames. These timings exclude phone camera capture and browser rendering.
 - **Other receivers.** Python 3.12.11, OpenCV 4.13.0 and NumPy ran omd. The QR readers used `zxing-cpp` or OpenCV's `QRCodeDetector`.
 - **Timing.** Each run timed at least 64 active decode attempts in memory. The timed loop excluded optical simulation and disk image I/O.
 

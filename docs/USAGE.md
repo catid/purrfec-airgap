@@ -10,7 +10,7 @@ Suppose the receiver reports 520 blocks for a 4 KiB file. Is it safe to save the
 
 Open the [sender page](https://purrfec.com/airgap/) and select **Choose File…**, drop a file on the canvas or try **Load Secret Photo**. The app loads the sample automatically and shows a **PAUSED** cover until you start sending. Check the filename and size under **Payload** before clicking **Start Optical Fountain** (or tapping the cover directly). If the sample photo fails to load, the app substitutes a 64 KiB test file named `selftest.bin`.
 
-On the other device, scan the QR code or open [Camera Receiver](https://purrfec.com/airgap/?mode=rx). Press **Start Camera**, grant access and point the camera at the pattern. The [QR generator](../web/app.mjs#L1912-L1917) keeps the page origin and path, drops the fragment and sets the entire query to `?mode=rx`. Sender query parameters stay on the sender.
+On the other device, scan the QR code or open [Camera Receiver](https://purrfec.com/airgap/?mode=rx). Press **Start Camera**, grant access and point the camera at the pattern. The [QR generator](../web/app.mjs#L1913-L1918) keeps the page origin and path, drops the fragment and sets the entire query to `?mode=rx`. Sender query parameters stay on the sender.
 
 On a phone such as a Samsung Galaxy S25, start with the rear camera. The [WebRTC camera code](../web/guidance.mjs) requests 1920 × 1080 at 30 FPS on mobile and 60 FPS on desktop as preferences. The browser chooses the actual resolution and rate.
 
@@ -22,11 +22,11 @@ When a selected lens cannot deliver the requested format, the app can retry with
 | Target rate | **30 FPS** | Try 10 for blur, 20 for slower capture or 60 in bright light. Reserve 120 for high-speed cameras. |
 | View | Most of the pattern in focus | Use **Fullscreen Canvas** to increase the number of camera pixels per tile |
 
-Keep the sender tab visible because the app pauses rendering in a hidden tab. **Raw Goodput** estimates the [sender's rendering rate](BENCHMARKS.md#2-how-many-bytes-fit-in-a-refresh) in decimal MB/s. It updates every eight rendered frames using the frames and elapsed time since the latest start or resume. Receiver progress depends on which blocks the camera can read.
+Keep the sender tab visible. Hiding it pauses rendering. Switching to the receiver in the same tab pauses the fountain and closes the sender’s return camera. **Raw Goodput** estimates the [sender's rendering rate](BENCHMARKS.md#2-how-many-bytes-fit-in-a-refresh) in decimal MB/s. It updates every eight rendered frames using the frames and elapsed time since the latest start or resume. Receiver progress depends on which blocks the camera can read.
 
 **Switching files or display profiles?** Pause the fountain, make the change, tap **Reset Fountain** on the receiver and restart the sender. The camera can stay on. Each sender reload advances an eight-bit session epoch, including when the file size stays the same. A receiver ignores a different epoch until reset. If the final payload check fails, the app resets automatically and keeps scanning.
 
-Selecting a file over 32 MiB pauses the sender and shows an error. Any file already loaded stays selected. Choose a file within the limit and confirm its name and size before resuming.
+Selecting a file over 32 MiB stops transmission, clears the loaded file and shows an error. Choose a file within the limit to enable the sender again.
 
 The receiver viewfinder draws a 26:15 screen map showing which part of the sender display is currently in view, along with aim cues when zoomed in off-center. Hold steady while the block count climbs — you can recover the entire file from a partial crop without panning across every area. If the frame number stays unchanged for two seconds while locked, the viewfinder alerts you to check that the sender shows **LIVE** (a paused Universal first frame carries at most 1,708 of the sample photo's 7,438 blocks). If the display advances but the receiver gains at most four blocks in three seconds of lock, center the pattern, refocus, improve the lighting and try 30 FPS.
 
@@ -53,7 +53,7 @@ cmake --build build --parallel
 ctest --test-dir build --output-on-failure
 ```
 
-Both optical endpoints need compatible codewords. [CMake](../CMakeLists.txt) pins [Bobcat](https://github.com/catid/bobcat) and [Wirehair](https://github.com/catid/wirehair) with `AIRGAP_BOBCAT_TAG` and `AIRGAP_WIREHAIR_TAG`. The `airgap_inner` test checks the three 28-byte inner codewords against fixed vectors.
+Both optical endpoints need compatible codewords. [CMake](../CMakeLists.txt) pins [Bobcat 2.0.0](https://github.com/catid/bobcat) and [Wirehair](https://github.com/catid/wirehair) with `AIRGAP_BOBCAT_TAG` and `AIRGAP_WIREHAIR_TAG`. The `airgap_inner` test checks the three 28-byte inner codewords against fixed vectors.
 
 For an offline build, add `-DAIRGAP_BOBCAT_DIR=/path/to/bobcat -DAIRGAP_WIREHAIR_DIR=/path/to/wirehair` to the configure command. Each directory must contain the corresponding pinned source tree. See [camera integration](INTEGRATION.md) for Python, CMake and pkg-config consumers.
 
@@ -78,7 +78,7 @@ Use a fresh directory for each transfer. `recv` sorts paths with the lowercase e
 
 On completion, `recv` writes to the supplied output path, replacing an existing file.
 
-The manifest allows 15 name bytes. For the sample, the CLI reports `secret-photo.jp` and writes the requested `build/photo.jpg`. The [browser](../web/app.mjs#L182) shortens the sample name to `secretphoto.jpg` to keep the extension.
+The manifest allows 15 name bytes. For the sample, the CLI reports `secret-photo.jp` and writes the requested `build/photo.jpg`. The [browser](../web/app.mjs#L181) shortens the sample name to `secretphoto.jpg` to keep the extension.
 
 AirGap strips directory prefixes, control codes, non-ASCII bytes and selected punctuation, and clears all-dot names. Treat the result as a suggested basename that can be empty.
 
@@ -94,20 +94,20 @@ The JPEG uses 7,438 eight-byte source blocks. With two extra frames the totals a
 <details>
 <summary>How do I use an installed CMake package?</summary>
 
-Install the shared build with `cmake --install build --prefix /path/to/prefix`. Configure the consuming project with `-DCMAKE_PREFIX_PATH=/path/to/prefix` and link its target after creating it.
+Install the build with `cmake --install build --prefix /path/to/prefix`. Configure the consuming project with `-DCMAKE_PREFIX_PATH=/path/to/prefix` and link its target after creating it.
 
 ```cmake
 find_package(airgap CONFIG REQUIRED)
 target_link_libraries(my_app PRIVATE airgap::airgap)
 ```
 
-The shared install includes the CMake package. For a static build, set `BUILD_SHARED_LIBS=OFF` and use `add_subdirectory` with the same target name to keep the Bobcat and Wirehair link dependencies. The standalone static install supplies an archive without that CMake package.
+Both shared and static installs provide this CMake package. Set `-DBUILD_SHARED_LIBS=OFF` for a standalone archive that includes the Bobcat and Wirehair objects. On Linux the installed CLI locates the shared library relative to its executable when both install directories are relative and CMake uses its default RPATH settings.
 
 </details>
 
 ### Can I recover the photo from a crop?
 
-Try joining on frame 4. Its first slice number is `4 × 2048 = 8192`. The photo has only 7,438 source blocks, so every data block in this experiment is a [repair](../codec_details.md#which-blocks-lit-the-four-patches).
+Try joining on frame 4. Its first slice number is `4 × 2048 = 8192`. The photo has only 7,438 source blocks, so every data block in this experiment is a [repair](../codec_details.md#which-blocks-lit-the-four-squares).
 
 Cut a 624 × 384 rectangle from the middle of each image. It covers `624 × 384 / (1664 × 960) = 15%` of the display. All four corners are missing, and the receiver still has enough landmarks to assemble the photo.
 
@@ -255,11 +255,11 @@ The receiver reserves space for the largest allowed camera image and transfer. Q
 <details>
 <summary>How are sessions distinguished?</summary>
 
-The sender defaults to `session_seed = 0x50555252` and the receiver defaults to zero. If you explicitly set it to zero on the sender, the sender reads the first four SHA-256 bytes as a little-endian integer and sets its low bit. The receiver accepts any advertised seed with zero or the default, and otherwise requires a match.
+The sender defaults to `session_seed = 0x50555252` and the receiver defaults to zero. If you explicitly set it to zero on the sender, the sender reads the first four SHA-256 bytes as a little-endian integer and sets its low bit. On the receiver, only zero accepts any initial seed. Every nonzero value, including `0x50555252`, requires an exact match.
 
 The sender's `session_epoch` ranges from 0 to 255 and defaults to zero. The receiver learns the epoch from an accepted bootstrap descriptor and rejects later mismatches.
 
-Setting the receiver field alone doesn't pin the first descriptor. Use `airgap_receiver_reset` before changing files or display profiles, even if the filename and size match.
+The receiver’s `session_epoch` field does not pin the first descriptor. Use `airgap_receiver_reset` before changing files or display profiles, even if the filename and size match.
 
 Leave `abi_version`, `struct_size` and `reserved0` as initialized. The [C header](../include/airgap/airgap.h) fixes the sender and receiver configurations at 56 and 40 bytes, the public manifest at 72, frame statistics at 144 and diagnostics at 256. The [64-byte wire manifest](../codec_details.md#what-goes-into-the-fountain) has its own layout.
 
@@ -305,7 +305,7 @@ For an empty file, a null payload pointer and zero bytes are valid on input and 
 <details>
 <summary>Where are the 23 C functions declared?</summary>
 
-The [public header](../include/airgap/airgap.h) and [ELF version script](../src/airgap.map) describe the `AIRGAP_1.0` ABI. Both `airgap_abi_version()` and the header's `AIRGAP_ABI_VERSION` give `1u`. The separate diagnostic call `airgap_version_string()` returns `"1.1.0"`.
+The [public header](../include/airgap/airgap.h) and [ELF version script](../src/airgap.map) describe the `AIRGAP_1.0` ABI. Both `airgap_abi_version()` and the header's `AIRGAP_ABI_VERSION` give `1u`. Use `airgap_version_string()` for the build’s release string.
 
 | Purpose | Functions |
 | --- | --- |
@@ -349,7 +349,9 @@ The [build script](../scripts/build_wasm.sh) needs Bash, Clang and Clang++ with 
 
 The script looks for Wirehair in `AIRGAP_WIREHAIR_DIR`, `../wirehair`, or `build/_deps/wirehair-src`, and looks for Bobcat in `AIRGAP_BOBCAT_DIR`, `../bobcat`, or `build/_deps/bobcat-src`. A CMake cache variable won't set the shell variables, while a normal FetchContent configure in `build` populates both `build/_deps/*-src` paths.
 
-All three AirGap profiles use tail-biting convolutional coding. Standalone shared and browser builds omit LDPC. Native static libraries and CMake subprojects also enable LDPC so a linked Caracal reader can decode 64-byte tags. The differential test compares the C99 plan API with the general encoder and decoder for the same profiles. Use the same compiler, sysroot and Bobcat checkout for both scripts. The field tests use Node.js 22.15 or newer.
+The three inner profiles use 224-bit tail-biting codewords. The browser build sets `BOBCAT_MAX_BLOCK=256`. When CMake builds Bobcat for AirGap, it selects 256 for a standalone shared build and 2048 for native static builds and subprojects.
+
+The differential test compares the C99 plan API with the general encoder and decoder for the same profiles. Use the same compiler, sysroot and Bobcat checkout for both scripts. The field tests use Node.js 22.15 or newer.
 
 ```bash
 export AIRGAP_BOBCAT_DIR=build/_deps/bobcat-src
@@ -357,15 +359,18 @@ export AIRGAP_WIREHAIR_DIR=build/_deps/wirehair-src
 WASM_RELAXED_SIMD=ON bash scripts/build_wasm.sh build/wasm
 bash scripts/test_wasm_inner.sh build/wasm
 node bindings/wasm/test_node.mjs build/wasm
+node web/test_camera.mjs build/wasm
 node tests/web_field.mjs build/wasm
+mkdir -p web/wasm
+cp build/wasm/*.wasm web/wasm/
 python3 -m http.server 8000 --bind 127.0.0.1
 ```
 
-These commands use the dependencies fetched by the native build. For local checkouts, set the two directory variables to their absolute paths instead. The script builds `purrfec_airgap_scalar.wasm` and `purrfec_airgap_simd128.wasm` by default. The flag above adds `purrfec_airgap_relaxed_simd128.wasm`. All three have zero host imports.
+These commands use the dependencies fetched by the native build. For local checkouts, set the two directory variables to their absolute paths instead. The script builds `purrfec_airgap_scalar.wasm` and `purrfec_airgap_simd128.wasm` by default. The flag above adds `purrfec_airgap_relaxed_simd128.wasm`. All three have zero host imports. The app requests standard SIMD128 or scalar by default. Add `data-relaxed-simd="true"` to the `<html>` tag in `web/index.html` when you deploy the optional module and want compatible browsers to prefer it.
 
-Open `http://127.0.0.1:8000/web/` on that computer. The Node suite includes machine-dependent [timing checks](BENCHMARKS.md). The server command serves the repository locally so that `web/`, `bindings/wasm/` and `build/wasm/` share an origin.
+Open `http://127.0.0.1:8000/web/` on that computer. The Node suite includes machine-dependent [timing checks](BENCHMARKS.md). The server command serves the repository locally so that `web/`, `bindings/wasm/` and `web/wasm/` share an origin.
 
-For a second device, use an HTTPS address it can reach, or serve a local copy on each device. A phone opening `localhost` connects to itself. To host only the app, preserve the relative paths to the [web assets](../web/), [ES module](../bindings/wasm/airgap.mjs) and the generated modules under `build/wasm/`. Update the `?v=` values in `web/index.html` together when replacing assets. The app passes the module script’s cache query to the worker, JS dependencies and WASM binaries.
+For a second device, use an HTTPS address it can reach, or serve a local copy on each device. A phone opening `localhost` connects to itself. To host only the app, preserve the relative paths to the [web assets](../web/), [ES module](../bindings/wasm/airgap.mjs) and the generated modules under `web/wasm/`. Update the `?v=` values in `web/index.html` together when replacing assets. The app passes the module script’s cache query to the worker, JS dependencies and WASM binaries.
 
 The [page policy](../web/index.html) allows same-origin scripts, workers and fetches and enables `'wasm-unsafe-eval'`. The app loads the modules and sample from the server. File selection, rendering, decoding and download happen locally.
 
@@ -406,9 +411,11 @@ try {
 
 The [TypeScript declarations](../bindings/wasm/airgap.d.ts) describe the options and return types. The wrapper defaults to tightly packed RGBA32 rows and throws on negative C statuses. For NV12 or NV21 supply contiguous Y and chroma with the same stride. For I420 use an even Y stride and half that stride for each chroma plane. Pass `true` as the sixth `pushFrame` argument on resume. Use `Uint8Array` views and call `destroy()` or `free()` when finished.
 
+For immediate canvas drawing, `tx.renderFrameView(seq)` returns a borrowed RGBA `Uint8ClampedArray` in WASM memory. The next render overwrites it. Memory growth or sender destruction invalidates the view. Use `tx.renderFrame(seq, rgba)` to retain an independent copy.
+
 The JavaScript sender defaults to at least 1 MiB of transfer capacity and expands to fit the input up to 32 MiB. The JavaScript receiver defaults to **32 MiB**. Lower `maxTransferBytes` when the upper bound is known.
 
-The JavaScript receiver takes a discontinuity flag as the last argument of `pushFrame`. In Python, pass `discontinuity=True` to `Receiver.push`. The C function `airgap_receiver_push_frame` takes an optional metadata pointer directly.
+The [camera worker](../web/rx_worker.mjs) skips overlapping or stale frame copies. The app marks the next capture as discontinuous so the receiver can reacquire timing while keeping collected blocks. In Python, pass `discontinuity=True` to `Receiver.push`. The C function `airgap_receiver_push_frame` takes an optional metadata pointer directly.
 
 For automatic selection, call `loadAirgapWasmAuto(readBytes)`. The callback returns bytes for a requested filename or `null` for a missing file. Selection tries `relaxed_simd128`, `simd128` and `scalar` in that order. The browser app [selects a module and starts a worker](../simd_details.md) for you.
 
@@ -418,7 +425,7 @@ Pass an `airgap_frame_stats_t` pointer as the last argument to `airgap_receiver_
 
 | Observation | What to check |
 | --- | --- |
-| No anchors | Show a larger patch with several rows and columns of rings. Hold still and check focus. |
+| No anchors | Show a larger area with several rows and columns of rings. Hold still and check focus. |
 | Anchors but `blocks_needed` is zero | The receiver still needs a usable descriptor. Check the file limit and any seed filter. |
 | `tiles_cropped` rises as you move closer | Back up until more complete tiles fit. `corners_xy` gives projected corners, which may lie outside the camera image. |
 | `tiles_glared` rises or the bright reference clips | Change the viewing angle or reduce reflections. |
@@ -433,7 +440,7 @@ Pass an `airgap_frame_stats_t` pointer as the last argument to `airgap_receiver_
 - `level_decoded_frame`, `level_decoded_total` and `level_snr_db` use indices 0–4 for `S-1`, `Sfar`, `S0`, `S1` and `S2`. The sixth entry is unused.
 - `level_snr_db` reports an exponential moving average in dB for each shell. The first sample sets the estimate. Later updates use 35% of the new estimate and 65% of the stored estimate. An active shell with no new samples keeps its value. An inactive shell resets to zero. A single refresh uses either `Sfar` or `S0`, while a camera exposure straddling refreshes can include both. All four `band_snr_db` entries report the same collar estimate.
 - `level_rejected_total[0]` accumulates rejections across **all shells**, including units with an unconfirmed epoch or incompatible timing. Entries `1..5` give the corresponding per-shell totals for `S-1`, `Sfar`, `S0`, `S1` and `S2`. Several candidate tag checks can lead to one rejection. `units_mac_rejected` gives the corresponding count for the current frame.
-- `units_decoded_this_frame` counts inner units, including bootstrap information. `unique_blocks_collected` counts fountain packets that pass the [duplicate filter](../codec_details.md#when-is-the-transfer-complete). One unit can carry two slices, and a large packet needs several slices.
+- `units_decoded_this_frame` counts inner units, including bootstrap information. `unique_blocks_collected` counts fountain packets that pass the [duplicate filter](../codec_details.md#when-is-the-transfer-complete). One unit can carry two eight-byte slices. For files over 256 KiB, the receiver counts a packet only after all its slices arrive.
 - Native stage times use microseconds and the WASM build leaves them zero. In the app, **Copy Diagnostics** includes `cam.grabMs`, `cam.wasmMs`, `cam.lockedWasmMs`, `cam.unlockedWasmMs`, `cam.roi`, `worker.active` and `worker.droppedBusyFrames`. The separate moving averages split at four detected anchors. The busy count records newly arrived camera frames skipped while the worker was decoding, and resets when starting the camera or resetting the fountain.
 
 </details>
@@ -451,9 +458,9 @@ To add a return signal to the default one-way transfer, face two laptops toward 
 
 The card needs an output buffer of at least 180 × 96 pixels. The camera input to the beacon decoder must be at least 160 × 96 and fit the configured maxima. The [64-bit card](../codec_details.md#when-is-the-transfer-complete) carries a 32-bit status word and a 32-bit `SipHash-2-4` check.
 
-Only interpret `sha256_tag` as the first two digest bytes when `ack_done` is set. Before then, [receiver feedback](../src/airgap_receiver.cpp#L537-L553) reports zero until the fountain starts and the low 16 seed bits afterward.
+Only interpret `sha256_tag` as the first two digest bytes when `ack_done` is set. Before then, [receiver feedback](../src/airgap_receiver.cpp#L548-L564) reports zero until the fountain starts and the low 16 seed bits afterward.
 
-**Stop on `AIRGAP_COMPLETE` or `transferComplete`.** A valid card can report `DONE` while the sender keeps going. The [sender](../src/airgap_sender.cpp#L313-L317) checks the first two digest bytes, requires at least one rendered frame and waits for its [nominal emitted byte count](BENCHMARKS.md#2-how-many-bytes-fit-in-a-refresh) to reach the file length.
+**Stop on `AIRGAP_COMPLETE` or `transferComplete`.** A valid card can report `DONE` while the sender keeps going. The [sender](../src/airgap_sender.cpp#L320-L328) checks the first two digest bytes, requires at least one rendered frame and waits for its [nominal emitted byte count](BENCHMARKS.md#2-how-many-bytes-fit-in-a-refresh) to reach the file length.
 
 While waiting, a missing card returns `AIRGAP_NEED_MORE` and a valid card that doesn't finish the transfer returns `AIRGAP_OK`. Once complete, the sender keeps reporting completion on subsequent valid calls.
 

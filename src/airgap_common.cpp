@@ -118,8 +118,8 @@ static inline float sample_luma_bilerp(
   const float max_v = static_cast<float>(h - 1u) - 1e-4f;
   u = (u >= 0.0f) ? ((u <= max_u) ? u : max_u) : 0.0f;
   v = (v >= 0.0f) ? ((v <= max_v) ? v : max_v) : 0.0f;
-  const uint32_t x0 = static_cast<uint32_t>(u);
-  const uint32_t y0 = static_cast<uint32_t>(v);
+  const uint32_t x0 = std::min<uint32_t>(static_cast<uint32_t>(u), w - 2u);
+  const uint32_t y0 = std::min<uint32_t>(static_cast<uint32_t>(v), h - 2u);
   const float fx = u - static_cast<float>(x0);
   const float fy = v - static_cast<float>(y0);
   const uint8_t *r0 = luma + static_cast<size_t>(y0) * w + x0;

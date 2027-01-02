@@ -83,10 +83,59 @@ function verifyHeaderExportsDtsParity() {
   }
 }
 
+// Hold a copy across a second frame and a control message. The copy owns
+// the reusable buffer until it settles, including on a stale rejection.
+async function workerCopies(wasmBytes) {
+  const replies = [];
+  let onMessage;
+  globalThis.self = {
+    addEventListener(type, fn) { if (type === "message") onMessage = fn; },
+    postMessage(msg) { replies.push(msg); },
+  };
+  try {
+    await import("../../web/rx_worker.mjs");
+    const send = data => onMessage({ data });
+    await send({ type: "init", wasmBytes, maxTransferBytes: 65536 });
+    ensure(replies.pop()?.type === "ready", "worker ready");
+    for (const control of ["reset", "ensure"]) {
+      let finish, copies = 0, closed = 0;
+      const frame = gen => send({
+        type: "frame", gen, width: 160, height: 120,
+        frame: {
+          codedWidth: 160, codedHeight: 120, format: "RGBA",
+          copyTo() {
+            ++copies;
+            return new Promise((resolve, reject) => {
+              finish = control === "reset" ? resolve : reject;
+            });
+          },
+          close() { ++closed; },
+        },
+      });
+      const pending = frame(1);
+      const overlap = frame(2);
+      ensure(copies === 1, "overlapping copy touched shared pixels");
+      await overlap;
+      await send({ type: control, gen: 3 });
+      finish();
+      await pending;
+      ensure(closed === 2 && replies.length === 3, "released both frames and replied once each");
+      ensure(replies[0].type === "frameDropped" && replies[0].gen === 2 &&
+             replies[2].type === "frameDropped" && replies[2].gen === 1, "drop generations");
+      replies.length = 0;
+      await send({ type: "frame", gen: 4, width: 160, height: 120, buf: new ArrayBuffer(160 * 120 * 4) });
+      ensure(replies.pop()?.type === "frameResult", "copy lock released");
+    }
+  } finally {
+    delete globalThis.self;
+  }
+}
+
 async function main() {
   verifyHeaderExportsDtsParity();
 
   const simdPath = path.join(WASM_DIR, "purrfec_airgap_simd128.wasm");
+  await workerCopies(fs.readFileSync(simdPath));
   const scalPath = path.join(WASM_DIR, "purrfec_airgap_scalar.wasm");
   const simdBytes = fs.readFileSync(simdPath);
   const scalBytes = fs.readFileSync(scalPath);

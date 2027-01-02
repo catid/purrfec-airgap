@@ -154,6 +154,13 @@ test("running Reset re-arms once, overlay debounce, session changes and versione
   const file = { name: "data.bin", arrayBuffer: async () => new ArrayBuffer(photo.length) };
   await el("fileInput").change({ target: { files: [file] } });
   assert.deepEqual(epochs, [0, 1, 2]);
+  const oversize = { name: "oversize.bin", size: 32 * 1024 * 1024 + 1,
+    arrayBuffer() { assert.fail("oversized file was read"); } };
+  await el("fileInput").change({ target: { files: [oversize] } });
+  assert.match(el("txFileInfo").textContent, /32 MiB/);
+  el("displaySelect").change();
+  assert.equal(el("txToggleBtn").disabled, true);
+  assert.deepEqual(epochs, [0, 1, 2]);
   api.AirgapModule.prototype.createSender = create;
 
   await el("camStartBtn").click();

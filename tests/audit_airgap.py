@@ -121,7 +121,7 @@ def audit_native_build(build_dir: Path, require_shared: bool) -> None:
         f"Stack frame exceeds 12,288 B budget: {max_sz} B in {max_fn}",
     )
 
-    # 3. Zero mutable .bss globals (AirGap + embedded Bobcat 1.0) & zero weak executable .text COMDATs
+    # 3. Zero mutable .bss globals (AirGap + embedded Bobcat 2.0.0) & zero weak executable .text COMDATs
     bc_dir = build_dir / "_deps" / "bobcat-build"
     dep_objs = sorted(str(p) for p in bc_dir.rglob("*.o")) if bc_dir.is_dir() else []
     for obj in [*all_airgap_objs, *dep_objs]:

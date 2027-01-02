@@ -1,22 +1,28 @@
 # AirGap camera integration
 
-Build a shared library for Python and keep the module from the same release.
+AirGap 1.0 uses Bobcat 2.0.0 at both optical endpoints. For Python, build the shared library and use the binding from the same checkout.
 
 ```sh
-cmake -S . -B build -DBUILD_SHARED_LIBS=ON
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON
 cmake --build build
 cmake --install build --prefix /tmp/airgap
 ```
 
-Configure your CMake consumer with `-DCMAKE_PREFIX_PATH=/tmp/airgap` and use
+Both static and shared installs include the CMake package. Configure your CMake consumer with `-DCMAKE_PREFIX_PATH=/tmp/airgap` and use
 `find_package(airgap CONFIG REQUIRED)` followed by `target_link_libraries(app PRIVATE airgap::airgap)`.
 Alternatively, point `PKG_CONFIG_PATH` at the installed `pkgconfig` directory and query `pkg-config --cflags --libs airgap`.
+
+## Size the receiver for the stream
+
+Call `airgap_receiver_config_init` and set both camera limits before querying `airgap_receiver_workspace_size`. For 4K landscape input, use `max_camera_width = 3840` and `max_camera_height = 2160`. To accept both orientations at full resolution, allow 3840 on both axes. The [browser demo](../web/capture.mjs) scales captures to fit 1920 pixels per axis.
+
+Set `max_transfer_bytes` to the largest file you expect. On 32-bit targets (ILP32), query the size on the target itself. The library computes image and pyramid sizes in 64 bits and checks alignment and arena additions against `SIZE_MAX`. If the layout cannot fit, the query returns `AIRGAP_ERR_INVALID_ARG`. Check for success before allocating the 64-byte-aligned workspace and keep it at a fixed address for the receiver’s lifetime.
 
 ## Pass camera frames to the receiver
 
 Initialize an [`airgap_image_t`](../include/airgap/airgap.h) with zeroed reserved fields and byte strides. Use one plane for `GRAY8`, `RGB24`, `BGR24`, `RGBA32` or `BGRA32`, two for `NV12` or `NV21`, and three for `I420`.
 
-Call `airgap_receiver_push_frame(receiver, &image, meta, &stats)` while the planes are readable. For uninterrupted video, `meta` can be `NULL`. To supply [frame metadata](USAGE.md#what-lives-in-each-buffer), zero-initialize an `airgap_frame_meta_t` and set `timestamp_us` if available. On the first frame after an interruption, set `flags = AIRGAP_FRAME_DISCONTINUITY`. This clears optical evidence and lock while preserving verified fountain progress.
+Call `airgap_receiver_push_frame(receiver, &image, meta, &stats)` while the planes are readable. For uninterrupted video, `meta` can be `NULL`. To supply [frame metadata](USAGE.md#what-lives-in-each-buffer), zero-initialize an `airgap_frame_meta_t` and set `timestamp_us` if available. On the first frame after an interruption, set `flags = AIRGAP_FRAME_DISCONTINUITY`. This clears optical evidence, lock and partially assembled packets. The receiver keeps the packets already submitted to Wirehair and waits for a fresh descriptor.
 
 The C++20 wrapper takes the two optional pointers in the opposite order, `rx.push_frame(image, &stats, &meta)`. Keep the receiver alive until `AIRGAP_COMPLETE` and reset it for the next file.
 
@@ -49,7 +55,7 @@ for the next transfer. To send data, keep one `airgap.Sender(payload)` and call
 
 ## Web Canvas RGBA32
 
-Keep one receiver across frames and call `rx.free()` when closing the camera.
+Keep one receiver across frames. This example reads a 1280 × 720 canvas directly on the calling thread. Call `rx.free()` when closing the camera.
 
 ```js
 import {loadAirgapWasm, AirgapPixelFormat} from './airgap.mjs';
@@ -62,6 +68,8 @@ function onCanvas(ctx) {
   return stats.transferComplete ? rx.copyPayload() : null;
 }
 ```
+
+For a [worker-based camera loop](../web/rx_worker.mjs), keep one frame in flight. If the camera pauses, pass `true` as the sixth argument to `pushFrame` on resume. Use `rx.reset()` to discard the current transfer when switching files.
 
 ## Android CameraX NV12, NV21 and I420
 

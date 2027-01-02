@@ -12,7 +12,7 @@ function simdProbe(relaxed) {
   ]);
 }
 
-export async function loadBrowserDecoder(assetUrl, loadWasm) {
+export async function loadBrowserDecoder(assetUrl, loadWasm, { relaxed = false } = {}) {
   const wasm = globalThis.WebAssembly;
   if (!wasm?.instantiate) throw new Error("Enable WebAssembly or update your browser.");
   const variants = ["scalar"];
@@ -22,7 +22,7 @@ export async function loadBrowserDecoder(assetUrl, loadWasm) {
   if (valid(simdProbe(false))) {
     variants.unshift("simd128");
     // Optional deployment artifact. The two standard builds never require relaxed SIMD.
-    if (valid(simdProbe(true))) variants.unshift("relaxed_simd128");
+    if (relaxed && valid(simdProbe(true))) variants.unshift("relaxed_simd128");
   }
   let error;
   // Prefer a matching pair of assets from the deployment over a local development build.

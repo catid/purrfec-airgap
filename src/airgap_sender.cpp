@@ -59,29 +59,36 @@ static bool compute_sender_layout(
     return false;
   }
 
+  if (L->wh_req.arena_bytes > static_cast<uint64_t>(SIZE_MAX) - 64ULL) {
+    return false;
+  }
+
   size_t cur = 0u;
   L->off_hdr = cur;
-  cur += align_up_64(sizeof(airgap_sender_t));
+  if (!add_size_checked(cur, align_up_64(sizeof(airgap_sender_t)), cur)) return false;
 
   L->off_msg = cur;
-  cur += align_up_64(static_cast<size_t>(padded_fb));
+  if (!add_size_checked(cur, align_up_64(static_cast<size_t>(padded_fb)), cur)) return false;
 
   L->off_wh = cur;
-  cur += align_up_64(static_cast<size_t>(L->wh_req.arena_bytes));
+  if (!add_size_checked(cur, align_up_64(static_cast<size_t>(L->wh_req.arena_bytes)), cur)) return false;
 
   L->off_cont = cur;
   L->cont_bytes = align_up_64(continuous_tx_scratch_bytes());
-  cur += L->cont_bytes;
+  if (!add_size_checked(cur, L->cont_bytes, cur)) return false;
 
   if (L->beacon_rx) {
+    const uint64_t luma_u64 =
+        static_cast<uint64_t>(cfg->max_camera_width) *
+        static_cast<uint64_t>(cfg->max_camera_height);
+    if (luma_u64 > static_cast<uint64_t>(SIZE_MAX) - 64ULL) return false;
     L->off_luma = cur;
-    L->luma_bytes = align_up_64(static_cast<size_t>(cfg->max_camera_width) *
-                                static_cast<size_t>(cfg->max_camera_height));
-    cur += L->luma_bytes;
+    L->luma_bytes = align_up_64(static_cast<size_t>(luma_u64));
+    if (!add_size_checked(cur, L->luma_bytes, cur)) return false;
 
     L->off_cands = cur;
     L->cands_bytes = align_up_64(kBeaconMaxCands * sizeof(BeaconBullseyeCand));
-    cur += L->cands_bytes;
+    if (!add_size_checked(cur, L->cands_bytes, cur)) return false;
   }
 
   L->total_ws = cur;

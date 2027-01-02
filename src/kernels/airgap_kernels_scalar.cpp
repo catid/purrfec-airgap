@@ -5,6 +5,11 @@
  */
 
 #include "airgap_kernels.hpp"
+#include <bit>
+#include <cstring>
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+#include <intrin.h>
+#endif
 
 namespace airgap::kernels {
 namespace {
@@ -112,12 +117,26 @@ static uint32_t resample_tile56_q12_scalar(
       cell_cx, cell_cy, out_q4_q5, out_dpw4096);
 }
 
+static void linearize_rgba_q12_scalar(
+    const uint8_t *src, ptrdiff_t src_stride, uint16_t *dst,
+    uint32_t width, uint32_t height, const uint16_t lut[256]) noexcept {
+  linearize_rgba_q12_common(src, src_stride, dst, width, height, lut);
+}
+
+static void fine_tap_batch_2x2_q12_scalar(
+    const uint16_t *lin_q12, uint32_t w, uint32_t h,
+    const float a4[4], const float b4[4], float delta, float out_v4[4]) noexcept {
+  fine_tap_batch_2x2_q12_common(lin_q12, w, h, a4, b4, delta, out_v4);
+}
+
 static const KernelTable kScalarTable = {
     AIRGAP_BACKEND_SCALAR,
     &dpw_tree64_scalar,
     &dpw_tree64_batch_scalar,
     &pyr_down2x_q12_scalar,
     &resample_tile56_q12_scalar,
+    &linearize_rgba_q12_scalar,
+    &fine_tap_batch_2x2_q12_scalar,
 };
 
 #if defined(AIRGAP_HAS_AVX2)
@@ -125,6 +144,17 @@ static bool cpu_has_avx2() noexcept {
 #if defined(__GNUC__) || defined(__clang__)
   __builtin_cpu_init();
   return __builtin_cpu_supports("avx2") != 0;
+#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+  int info[4] = {};
+  __cpuid(info, 0);
+  if (info[0] < 7) return false;
+  __cpuid(info, 1);
+  const bool osxsave = (info[2] & (1 << 27)) != 0;
+  const bool avx = (info[2] & (1 << 28)) != 0;
+  if (!osxsave || !avx) return false;
+  if ((_xgetbv(0) & 0x6ULL) != 0x6ULL) return false;
+  __cpuidex(info, 7, 0);
+  return (info[1] & (1 << 5)) != 0;
 #else
   return false;
 #endif
@@ -138,6 +168,19 @@ static bool cpu_has_avx512bw() noexcept {
   return (__builtin_cpu_supports("avx512f") != 0) &&
          (__builtin_cpu_supports("avx512bw") != 0) &&
          (__builtin_cpu_supports("avx512vl") != 0);
+#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+  int info[4] = {};
+  __cpuid(info, 0);
+  if (info[0] < 7) return false;
+  __cpuid(info, 1);
+  const bool osxsave = (info[2] & (1 << 27)) != 0;
+  const bool avx = (info[2] & (1 << 28)) != 0;
+  if (!osxsave || !avx) return false;
+  if ((_xgetbv(0) & 0xE6ULL) != 0xE6ULL) return false;
+  __cpuidex(info, 7, 0);
+  const uint32_t ebx = static_cast<uint32_t>(info[1]);
+  constexpr uint32_t kReq = (1u << 16u) | (1u << 30u) | (1u << 31u);
+  return (ebx & kReq) == kReq;
 #else
   return false;
 #endif

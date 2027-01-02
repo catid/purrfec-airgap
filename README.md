@@ -9,8 +9,8 @@ Send a file from an offline display to a phone using its camera, with no network
 ## Why AirGap?
 
 - **Join late.** The phone can recover the entire sample photo from a centered 15% view with all four corners hidden.
-- **Run in a browser.** The decoder needs no host imports. The scalar module downloads in 178.1 KiB with Brotli compression.
-- **Verify the model.** Eleven Lean theorems cover parts of the optical model.
+- **Run in a browser.** Both WebAssembly modules have zero host imports. With Brotli quality 11, the scalar module is 161.1 KiB and SIMD128 is 182.2 KiB.
+- **Verify the model.** [Eleven Lean theorems](proofs/airgap_bounds/README.md) cover parts of the [optical model](math.md).
 - **Use it under BSD-3-Clause.** The author includes a royalty-free grant for covered patent claims.
 
 ## Try a photo
@@ -26,7 +26,7 @@ The QR code opens the receiver page. The moving pattern carries the file. Anyone
 
 ## How can a partial view be enough?
 
-The 59,437-byte sample photo needs 7,438 eight-byte blocks including its manifest. A grid of 91 bullseyes locates the visible patch. Bobcat corrects local errors and Wirehair combines blocks across captures. Moving closer can reveal more detail, but it also leaves fewer tiles in view.
+The 59,437-byte sample photo needs 7,438 eight-byte blocks including its manifest. The camera uses a grid of 91 bullseyes to locate the visible area. [Bobcat 2.0.0](codec_details.md#6-how-do-224-signs-become-bytes) corrects local errors and Wirehair combines blocks across captures.
 
 ![Simulated goodput rises as tiles become sharper, then falls as the camera crops the display. The right panel compares camera timing, crops, glare and blur.](docs/charts/airgap_graceful_fade.png)
 
@@ -48,7 +48,9 @@ Each sender displayed the same 59,437-byte JPEG in six simulated 1080p camera co
 | Animated QR Fountain (binary) | 19.17 | — | — | 18.97 | — | — | 3.56 ms | Possible |
 | QR ([txqr](https://github.com/divan/txqr)-style Base64) | 7.65 | — | — | 7.65 | — | — | 3.41 ms | No (txqr) |
 
-Rates are verified KB/s. A dash means the file never passed verification. The last two columns show median decode time per clean frame and browser receiver availability. Timings used one Zen 5 core with Node.js for WASM, Python for omd and zxing-cpp for QR. Both QR variants used Wirehair, one with binary data and one with txqr-style Base64 framing. See the [test conditions and full results](docs/BENCHMARKS.md#comparison-with-open-source-optical-camera-modems).
+Rates are verified KB/s. A dash means the file never passed verification. Clean p50 is the median decode time per frame on one Zen 5 core.
+
+Both QR tests used Wirehair, with binary or txqr-style Base64 framing. See the [test conditions and full results](docs/BENCHMARKS.md#comparison-with-open-source-optical-camera-modems).
 
 ## Quick Start
 
@@ -63,7 +65,7 @@ cmake --build build --parallel
 cmp web/secret-photo.jpg build/recovered.jpg
 ```
 
-This round trip uses RGB image files in a fresh directory, so you can check the whole codec without a camera. Expect nine PPM files, a message saying `SHA-256 verified` and no output from `cmp`. Use a separate directory for each transfer.
+These commands test the codec with RGB images in a fresh directory, without a camera. Expect nine PPM files, a message saying `SHA-256 verified` and no output from `cmp`. Use a separate directory for each transfer.
 
 The [usage guide](docs/USAGE.md) shows how to recover this photo using only the center 15% of each image, starting four frames into the transfer.
 
@@ -80,9 +82,7 @@ The receiver learns the setting from the pattern. Both profiles use the same 166
 
 Keep one receiver per stream. Pass each capture as an `airgap_image_t` to `airgap_receiver_push_frame` with optional frame metadata. The descriptor supports eight formats in up to three planes. You can pass full-range luma directly as `GRAY8`.
 
-The native library exposes 23 C99 functions under `AIRGAP_1.0` and a header-only C++20 wrapper. Each handle reuses a caller-owned, 64-byte-aligned workspace so native frame processing makes no heap allocations.
-
-[Camera integration](docs/INTEGRATION.md) · [Codec design](codec_details.md) · [SIMD kernels](simd_details.md) · [Mathematical model](math.md) · [11 Lean theorems](proofs/airgap_bounds/README.md) · [PurrFEC](https://purrfec.com)
+The [native library](docs/INTEGRATION.md) exposes 23 C99 functions under `AIRGAP_1.0` and a header-only C++20 wrapper. Each handle reuses a caller-owned, 64-byte-aligned workspace so native frame processing makes no heap allocations. The library selects [SIMD kernels](simd_details.md) at runtime.
 
 ## License
 

@@ -11,8 +11,8 @@
 
 namespace airgap::internal {
 
-static constexpr uint64_t kSenderMagic   = 0x41495247534E4431ULL; // "AIRGSND1"
-static constexpr uint64_t kReceiverMagic = 0x4149524752435631ULL; // "AIRGRCV1"
+inline constexpr uint64_t kSenderMagic   = 0x41495247534E4431ULL; // "AIRGSND1"
+inline constexpr uint64_t kReceiverMagic = 0x4149524752435631ULL; // "AIRGRCV1"
 
 void clear_receiver_fountain(airgap_receiver_t *receiver) noexcept;
 

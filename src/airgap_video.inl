@@ -290,34 +290,76 @@ static void cancel_leakage(const int8_t *dc, const int8_t *m, unsigned t, unsign
 // 2x2 display cell. Keep the original erasures for clipped highlights.
 static void integrate_fine(const uint16_t *lin, unsigned w, unsigned h,
                            const ContinuousTransientHdr &tr, const ContinuousPersistent &ps,
-                           unsigned t, int8_t *m) noexcept {
-  const unsigned qx = t & 1u, ty = t / kTilesX, qy = ty < 14 ? ty & 1u : 1u;
+                           unsigned t, int8_t *m,
+                           const airgap::kernels::KernelTable *kt = nullptr) noexcept {
+  const auto *kernels = (kt != nullptr) ? kt : &airgap::kernels::table_scalar();
+  const unsigned tx_tile = t % kTilesX, ty_tile = t / kTilesX;
+  const unsigned qx = t & 1u, qy = ty_tile < 14u ? (ty_tile & 1u) : 1u;
   const float amp = std::max(0.02f, 0.5f * (tr.tile_lwhite[t] - tr.tile_lblack[t]));
   const float delta = std::min(1.f, ps.est_px_per_tile * (0.44f / 64));
+
+  // Every sample in tile t lies inside [64*tx+1, 64*tx+63] x [64*ty+1, 64*ty+63],
+  // which maps strictly into one tile-invariant hub residual cell (u0, v0).
+  const float max_fu = static_cast<float>(kHubsX - 1u) - 1e-4f;
+  const float max_fv = static_cast<float>(kHubsY - 1u) - 1e-4f;
+  const float c_fu = std::clamp((static_cast<float>(64u * tx_tile + 32u) - 64.0f) * (1.0f / 128.0f), 0.0f, max_fu);
+  const float c_fv = std::clamp((static_cast<float>(64u * ty_tile + 32u) - 64.0f) * (1.0f / 128.0f), 0.0f, max_fv);
+  const uint32_t u0 = static_cast<uint32_t>(c_fu);
+  const uint32_t v0 = static_cast<uint32_t>(c_fv);
+  const uint32_t i00 = v0 * kHubsX + u0;
+  const float dx00 = ps.hub_res_dx[i00],          dx10 = ps.hub_res_dx[i00 + 1u];
+  const float dx01 = ps.hub_res_dx[i00 + kHubsX], dx11 = ps.hub_res_dx[i00 + kHubsX + 1u];
+  const float dy00 = ps.hub_res_dy[i00],          dy10 = ps.hub_res_dy[i00 + 1u];
+  const float dy01 = ps.hub_res_dy[i00 + kHubsX], dy11 = ps.hub_res_dy[i00 + kHubsX + 1u];
+  const float u0_f = static_cast<float>(u0);
+  const float v0_f = static_cast<float>(v0);
+
   for (unsigned i = 0; i < 224; ++i) {
     if (!(m[3 * i] || m[3 * i + 1] || m[3 * i + 2]))
       continue;
     const float x =
-        64 * (t % kTilesX) + 8 * kLatticeTables.data_cell_cx[qy][qx][i / 4] + 4 * (i & 1u) + 1;
-    const float y = 64 * ty + 8 * kLatticeTables.data_cell_cy[qy][qx][i / 4] + 2 * (i & 2u) + 1;
-    float v[4];
+        64 * tx_tile + 8 * kLatticeTables.data_cell_cx[qy][qx][i / 4] + 4 * (i & 1u) + 1;
+    const float y = 64 * ty_tile + 8 * kLatticeTables.data_cell_cy[qy][qx][i / 4] + 2 * (i & 2u) + 1;
+
+    const float raw_fu0 = (x - 64.0f) * (1.0f / 128.0f);
+    const float raw_fu1 = ((x + 2.0f) - 64.0f) * (1.0f / 128.0f);
+    const float raw_fv0 = (y - 64.0f) * (1.0f / 128.0f);
+    const float raw_fv1 = ((y + 2.0f) - 64.0f) * (1.0f / 128.0f);
+    const float tx_m[2] = {
+        ((raw_fu0 >= 0.0f) ? ((raw_fu0 <= max_fu) ? raw_fu0 : max_fu) : 0.0f) - u0_f,
+        ((raw_fu1 >= 0.0f) ? ((raw_fu1 <= max_fu) ? raw_fu1 : max_fu) : 0.0f) - u0_f,
+    };
+    const float ty_m[2] = {
+        ((raw_fv0 >= 0.0f) ? ((raw_fv0 <= max_fv) ? raw_fv0 : max_fv) : 0.0f) - v0_f,
+        ((raw_fv1 >= 0.0f) ? ((raw_fv1 <= max_fv) ? raw_fv1 : max_fv) : 0.0f) - v0_f,
+    };
+
+    float a4[4], b4[4];
     bool valid = true;
     for (unsigned j = 0; j < 4; ++j) {
+      const unsigned xi = j & 1u;
+      const unsigned yi = (j >> 1u) & 1u;
       float a, b;
-      project_disp_mesh(ps.H, ps.hub_res_dx, ps.hub_res_dy, x + 2 * (j & 1u), y + (j & 2u), a, b);
+      project_disp_raw(ps.H, x + 2.0f * static_cast<float>(xi), y + 2.0f * static_cast<float>(yi), a, b);
+      const float mtx = tx_m[xi];
+      const float mty = ty_m[yi];
+      a += (1.0f - mty) * ((1.0f - mtx) * dx00 + mtx * dx10) +
+           mty * ((1.0f - mtx) * dx01 + mtx * dx11);
+      b += (1.0f - mty) * ((1.0f - mtx) * dy00 + mtx * dy10) +
+           mty * ((1.0f - mtx) * dy01 + mtx * dy11);
       if (!(a >= 1 && b >= 1 && a < w - 2.f && b < h - 2.f)) {
         valid = false;
         break;
       }
-      v[j] = bilerp_q12_norm(lin, w, h, a - delta, b - delta) +
-             bilerp_q12_norm(lin, w, h, a + delta, b - delta) +
-             bilerp_q12_norm(lin, w, h, a - delta, b + delta) +
-             bilerp_q12_norm(lin, w, h, a + delta, b + delta);
+      a4[j] = a;
+      b4[j] = b;
     }
     if (!valid) {
       m[3 * i] = m[3 * i + 1] = m[3 * i + 2] = 0;
       continue;
     }
+    float v[4];
+    kernels->fine_tap_batch_2x2_q12(lin, w, h, a4, b4, delta, v);
     auto quantize = [amp](float s) noexcept {
       return static_cast<int8_t>(std::clamp(fast_round_i32(s * (16.f / amp)), -127, 127));
     };

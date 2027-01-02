@@ -227,6 +227,8 @@ export declare class AirgapSender {
   readonly height: number;
   readonly isDestroyed: boolean;
   manifest(): AirgapManifest;
+  /** Borrowed RGBA pixels. Consume synchronously before another render, memory growth or destroy(). */
+  renderFrameView(frameSeq: number): Uint8ClampedArray;
   renderFrame(frameSeq: number, outRgba?: Uint8Array | null, pixfmt?: AirgapPixelFormatValue): Uint8Array;
   pushBeacon(pixels: Uint8Array, width: number, height: number, pixfmt?: AirgapPixelFormatValue, strideBytes?: number): AirgapSenderFeedbackResult;
   destroy(): void;

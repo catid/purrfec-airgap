@@ -1,30 +1,30 @@
-# AirGap 1.1.0 · Optical modem architecture and worked examples
+# AirGap 1.0 · Optical modem architecture and worked examples
 
 ## Architecture and core innovations
 
-AirGap sends files of up to 32 MiB over a changing grayscale pattern. Interior landmarks let a camera join mid-transfer if its view contains enough sharp, well-spaced rings. The [23 C99 functions](include/airgap/airgap.h) use caller-owned workspaces, so the frame path needs no heap allocation.
+AirGap sends files of up to 32 MiB over a changing grayscale pattern. Interior landmarks let a camera join mid-transfer if its view contains enough sharp, well-spaced rings. The [23 C99 functions](include/airgap/airgap.h) use caller-owned workspaces.
 
 [Bobcat](https://github.com/catid/bobcat) corrects errors within a tile or group of tiles. AirGap checks each candidate with a 40-bit tag, combines accepted packets with [Wirehair](https://github.com/catid/wirehair) and verifies the whole file with SHA-256.
 
 ```mermaid
 flowchart LR
-    Cam["Camera Frame (sRGB -> Q12 Linear)"] --> Reg["91-Hub Lattice + 728-Chip Defocus + Median-DLT Prune"]
+    Cam["Camera frame (gamma 2.2 to linear Q12)"] --> Reg["91-Hub Lattice + 728-Chip Defocus + Median-DLT Prune"]
     Reg --> H8["Local 3x3 H8 Collar Timing (w_-1, w_0, w_+1, nu_h)"]
     H8 --> Haar["Adaptive Q12 Tile Resample + 64x64 5-Shell Haar Split"]
     Haar --> MRC["3-Tap Wiener LLR + Temporal MRC + Turbo-SIC"]
-    MRC --> BC1["Bobcat 1.0 Stage 1: O(N) Strict Clean Greedy (B=1, 0 Tokens)"]
-    BC1 -->|"Residual Errors"| BC2["Calibrated Q4 + Bobcat 1.0 Stage 2: 32 KiB soft decoding (B=8)"]
-    BC1 -->|"40-bit SipHash-2-4 OK"| WH["Mod-46 Slice LUT -> Wirehair Fountain + SHA-256"]
+    MRC --> BC1["Bobcat 2.0.0 Stage 1: O(N) Strict Clean Greedy (B=1, 0 Tokens)"]
+    BC1 -->|"Residual Errors"| BC2["Calibrated Q4 + Bobcat 2.0.0 Stage 2: 32 KiB soft decoding (B=8)"]
+    BC1 -->|"40-bit SipHash-2-4 OK"| WH["Slice lookup and packet assembly → Wirehair + SHA-256"]
     BC2 -->|"40-bit SipHash-2-4 OK"| WH
 ```
 
 | Subsystem | Mathematical / Algorithmic Mechanism | Memory & Complexity | Primary Source Anchors |
 | :--- | :--- | :--- | :--- |
-| **1. Find the grid** | Locate 91 interior bullseyes on a 26 × 15 grid of 64 × 64 tiles. Fit a projective map and reject outliers. | A 1080 × 768 receiver with a 65,472-byte file limit uses 4.62 MiB in the [reference build](docs/BENCHMARKS.md#6-how-much-space-does-it-take). | [Detection](src/airgap_continuous.cpp#L962), [fit](src/airgap_continuous.cpp#L1484), [indexing](src/airgap_continuous.cpp#L1866), [defocus](src/airgap_continuous.cpp#L3251) |
-| **2. Estimate timing** | Correlate eight collar cells per hub, then estimate how much of each of three refreshes reached the camera. | 15 groups in the tracking window, 512 in a full search | [Timing](src/airgap_continuous.cpp#L2429-L2561), [renderer](src/airgap_continuous.cpp#L2922) |
-| **3. Combine captures** | Weight each observation by signal strength and noise. Subtract known signs from overlapping exposures. | 1,011,104 bytes of [score and sign history](simd_details.md) | [Weights](src/airgap_continuous.cpp#L2698), [video history](src/airgap_video.inl) |
+| **1. Find the grid** | Locate 91 interior bullseyes on a 26 × 15 grid of 64 × 64 tiles. Fit a projective map and reject outliers. | A 1080 × 768 receiver with a 65,472-byte file limit uses 4.62 MiB in the [reference build](docs/BENCHMARKS.md#6-how-much-space-does-it-take). | [Detection](src/airgap_continuous.cpp#L992), [fit](src/airgap_continuous.cpp#L1511), [indexing](src/airgap_continuous.cpp#L1893), [defocus](src/airgap_continuous.cpp#L3288) |
+| **2. Estimate timing** | Correlate eight collar cells per hub, then estimate how much of each of three refreshes reached the camera. | 15 groups in the tracking window, 512 in a full search | [Timing](src/airgap_continuous.cpp#L2456-L2588), [renderer](src/airgap_continuous.cpp#L2959) |
+| **3. Combine captures** | Weight each observation by signal strength and noise. Subtract known signs from overlapping exposures. | 1,011,104 bytes of [score and sign history](simd_details.md) | [Weights](src/airgap_continuous.cpp#L2737), [video history](src/airgap_video.inl) |
 | **4. Decode inner words** | Check one hard decision, then try up to eight candidates on a soft retry. | 32 KiB of shared scratch for `B8`, `Boot142` and `H16` | [Bobcat integration](src/airgap_inner_fec.hpp), [receiver](src/airgap_continuous.cpp#L4284-L4520) |
-| **5. Assemble the file** | Combine eight-byte slices into fountain packets, discard duplicates and check the file digest. A return card can signal completion. | At most 32,776 source blocks | [Slice addresses](src/airgap_inner_fec.hpp#L820), [packet filter](src/airgap_receiver.cpp#L221-L279), [beacon](src/airgap_common.cpp#L544) |
+| **5. Assemble the file** | Combine eight-byte slices into fountain packets, discard duplicates and check the file digest. A return card can signal completion. | At most 32,776 source blocks | [Slice addresses](src/airgap_inner_fec.hpp#L841), [packet filter](src/airgap_receiver.cpp#L231-L285), [beacon](src/airgap_common.cpp#L544) |
 
 ---
 
@@ -36,7 +36,7 @@ Suppose the shutter opens halfway through one image and closes halfway through t
 
 ## 1. Read two signs by hand
 
-Take a 4 × 4 pixel square from the [sample photo transfer](README.md#quick-start). It contains four 2 × 2 patches. Call their brightnesses `a`, `b`, `c` and `d` in reading order.
+Take a 4 × 4 pixel square from the [sample photo transfer](README.md#quick-start). It contains four 2 × 2 squares. Call their brightnesses `a`, `b`, `c` and `d` in reading order.
 
 ```text
 a b     a + b − c − d     top minus bottom
@@ -69,20 +69,20 @@ Suppose error correction elsewhere in frame 0 recovers its checker sign as `+1`.
 <details>
 <summary>Where are those four numbers in the Quick Start images?</summary>
 
-With Universal and the supplied JPEG, start at pixel `(72, 4)`, counting from zero at the top left. Read one color channel at that point, two pixels to the right, two down and two along both axes. Each patch is a solid gray.
+With Universal and the supplied JPEG, start at pixel `(64, 8)`, counting from zero at the top left. Read one color channel at that point, two pixels to the right, two down and two along both axes. Each 2 × 2 square is a solid gray.
 
 | PPM | a | b | c | d |
 | --- | ---: | ---: | ---: | ---: |
-| `frame_00000.ppm` | 149 | 132 | 111 | 132 |
+| `frame_00000.ppm` | 161 | 145 | 127 | 145 |
 | `frame_00001.ppm` | 107 | 146 | 128 | 128 |
 
-Convert each value `g` to `round(4096 × (g / 255)^2.2)`. For example, 149 becomes 1256 and 107 becomes 606. Average the two rows in that space to get `(931, 1081.5, 778, 930.5)`.
+Convert each value `g` to `round(4096 × (g / 255)^2.2)`. For example, 161 becomes 1489 and 107 becomes 606. Average the two rows in that space to get `(1047.5, 1192, 891.5, 1041)`.
 
-Divide the three differences by `2 × 1946 × 0.155`, including the default display swing and the fine-layer amplitude. You get roughly `+0.504`, `−0.502` and `+0.003`. Averaging the original bytes would model the wrong part of the camera pipeline.
+Divide the three differences by `2 × 1946 × 0.155`, including the default display swing and the fine-layer amplitude. You get roughly `+0.509`, `−0.487` and `+0.008`. Averaging the original bytes would model the wrong part of the camera pipeline.
 
-Tile 1 starts at `(64, 0)`. Within it, `(8, 4)` is in cell column 1, row 0. The [cell order](#how-do-the-layers-fit-in-one-brightness-value) puts that cell at index 1.
+Tile 1 starts at `(64, 0)`. Within it, `(0, 8)` is in cell column 0, row 1. The [cell order](#how-do-the-layers-fit-in-one-brightness-value) puts that cell at index 2.
 
-Our square is its lower-left quadrant, number 2. That gives position `4 × 1 + 2 = 6` in both of the tile's finest codewords. We'll [follow those bytes](#which-blocks-lit-the-four-patches) back to the JPEG.
+Our square is its upper-left quadrant, number 0. That gives position `4 × 2 + 0 = 8` in both of the tile's finest codewords. We'll [follow those bytes](#which-blocks-lit-the-four-squares) back to the JPEG.
 
 </details>
 
@@ -117,14 +117,14 @@ Read the collar clockwise from the first `S` on the top edge. Each tile gives up
 
 Try hubs 0 and 63, numbered left to right, then top to bottom. Both have the same eight static signs, `− + − + + + + −`. To tell them apart, look at their neighbors.
 
-The receiver first finds nearby centers whose spacing fits a grid. It grows a patch by following local one-hub steps, then scores possible placements and quarter turns against the **whole patch** of static collars. A repeated pattern of circles in the background has to pass this test too.
+The receiver first finds nearby centers whose spacing fits a grid. It follows one-hub steps to build a local grid, then scores possible placements and quarter turns against **all the static collars in that grid**. A repeated pattern of circles in the background has to pass this test too.
 
 An ordinary fit needs at least four usable centers with spread in two dimensions. The receiver estimates a projective map from display to camera, rejects poor matches and refines positions at the predicted hubs. It interpolates the remaining offsets on the 13 × 7 grid to follow smooth lens distortion.
 
 <details>
 <summary>What changes with tilt, distance or a moving camera?</summary>
 
-At an angle the circles look like ellipses. The center search checks radial transitions in eight directions and allows weak responses on the short axis when the other directions support the shape. Building the patch locally helps when hubs near the top look much closer together than those near the bottom.
+At an angle the circles look like ellipses. The center search checks radial transitions in eight directions and allows weak responses on the short axis when the other directions support the shape. Building the grid locally helps when hubs near the top look much closer together than those near the bottom.
 
 For very small inputs, up to 600 × 360, a separate search can match the light and dark collar pattern across as many as `91 × 8 = 728` static cells. This can work after individual rings have blurred together.
 
@@ -163,7 +163,7 @@ For each tile, the receiver takes timing from a nearby reliable hub and estimate
 <details>
 <summary>Why might a 75% / 25% exposure read as 76% / 24%?</summary>
 
-The [local timing estimator](src/airgap_continuous.cpp#L2561) gives the hub itself twice the weight of each of its eight immediate neighbors. Imagine all nine see the same noiseless blend. The signed scores in receiver units are `0.96 × 0.75 = 0.72` and `0.96 × 0.25 = 0.24`.
+The [local timing estimator](src/airgap_continuous.cpp#L2586) gives the hub itself twice the weight of each of its eight immediate neighbors. Imagine all nine see the same noiseless blend. The signed scores in receiver units are `0.96 × 0.75 = 0.72` and `0.96 × 0.25 = 0.24`.
 
 The receiver estimates noise from the five rows outside the main frame and its two neighbors. It uses a minimum noise estimate of 0.035 and subtracts 45% of that estimate from each neighboring frame's score, stopping at zero. This discourages a small fluctuation from looking like a second exposure.
 
@@ -191,7 +191,7 @@ A jump of 202 images is about 25 groups, outside the short search but comfortabl
 
 ## 4. What survives as you step back?
 
-Squint at the four patches in the example and the differences become hard to see, but their **mean** survives. AirGap builds up the picture by adding detail whose mean is zero over its parent region. Reading the picture in reverse gives a sequence of averages and differences, much like a Haar wavelet transform.
+Squint at the four squares in the example and the differences become hard to see, but their **mean** survives. AirGap builds up the picture by adding detail whose mean is zero over its parent region. Reading the picture in reverse gives a sequence of averages and differences, much like a Haar wavelet transform.
 
 The codec calls each scale a **shell**. The sender draws the same schedule at every distance.
 
@@ -203,7 +203,7 @@ Two shells take turns in the coarse cells. If `q` is divisible by three the send
 | `Sfar` | 4 × 4 tiles × 14 signs | 18 | Groups of four usable cells carrying the same sign |
 | `S0` | 2 × 2 tiles × 56 signs | 91 | One sign per 8 × 8 cell |
 | `S1` | 2 tiles × 56 cells × 2 signs | 195 | Two diagonal differences between 4 × 4 quadrants |
-| `S2` | 1 tile × 56 cells × 4 signs per word | 780 | Two separate words per tile from the 2 × 2 patches |
+| `S2` | 1 tile × 56 cells × 4 signs per word | 780 | Two separate words per tile from the 2 × 2 squares |
 
 For `S-1` the receiver waits for at least 168 nonzero observations out of 224 before attempting a decode. For `Sfar` the cutoff is 140. Missing signs contribute zero evidence.
 
@@ -218,7 +218,7 @@ Number the usable cells of a tile in the order the encoder visits them, then spl
 ```text
 Cell level          0.115 × h + 0.400 × (s − m)
 Quadrant changes    0.330 × (u, v, −v, −u)
-Patch changes       0.155 × (x × direction + y × checker) / 2
+Fine changes        0.155 × (x × direction + y × checker) / 2
 ```
 
 Here `u` and `v` are two `S1` signs. Subtracting opposite quadrants gives `0.660 × u` or `0.660 × v`.
@@ -313,7 +313,7 @@ The ordinary readings become ±56 and the outlier becomes 448. Zeros stay zero. 
 
 ## 6. How do 224 signs become bytes?
 
-AirGap encodes every inner unit with the tail-biting convolutional code in [Bobcat 1.0](https://github.com/catid/bobcat). The sender appends a 40-bit `SipHash-2-4` tag, whitens the bits and asks Bobcat to produce 224 coded signs. Check both endpoints with the [wire vectors](tests/airgap_inner.cpp).
+AirGap encodes every inner unit with the tail-biting convolutional code in [Bobcat 2.0.0](https://github.com/catid/bobcat). The sender appends a 40-bit `SipHash-2-4` tag, whitens the bits and asks Bobcat to produce 224 coded signs. Check both endpoints with the [wire vectors](tests/airgap_inner.cpp).
 
 | Profile | Payload | Information bits | Trellis steps | What fits |
 | --- | ---: | ---: | ---: | --- |
@@ -321,7 +321,7 @@ AirGap encodes every inner unit with the tail-biting convolutional code in [Bobc
 | `Boot142` | 102 bits | 142 | 142 | One complete transfer descriptor |
 | `H16` | 128 bits | 168 | 170 | Two consecutive eight-byte slices |
 
-The [trellis closes on its starting state](math.md#5-how-does-tail-biting-inner-coding-work). The encoder maps the 224 retained bits to tile positions with stride 139. Bit 0 renders as +1 and bit 1 as −1.
+The [trellis closes on its starting state](math.md#5-how-does-tail-biting-inner-coding-work). Bobcat packs the 224 retained bits in trellis order. Bit 0 renders as +1 and bit 1 as −1.
 
 ### How does the two-stage decoder stay fast on clean frames?
 
@@ -357,7 +357,7 @@ A `Boot142` word carries all 102 bits and their check. Its whitening and tag con
 
 For the two coarsest shells the sender splits the descriptor in two. Each half fits a `B8` word with 51 descriptor bits, a 12-bit group label, one bit identifying A or B and the usual 40-bit check. The frame field is rounded down to a multiple of eight so the two halves remain compatible within that group.
 
-`Sfar` sends both halves in one image. `S-1` holds A for four frames, then B for four. The receiver can assemble independently verified halves with matching group labels.
+`Sfar` sends both halves in one image. `S-1` holds A for four frames, then B for four. Before storing either half, the [receiver](src/airgap_continuous.cpp#L3600-L3621) checks its seed bits against any configured or learned seed. A must match the known length and B must carry a valid marker and match any latched epoch and display profile. The receiver combines halves with matching group labels and clears the pair if assembly or descriptor validation fails.
 
 <details>
 <summary>Where does the receiver look for a descriptor?</summary>
@@ -421,15 +421,15 @@ Wirehair builds intermediate blocks and combines them into repairs. The seed, me
 
 </details>
 
-### Which blocks lit the four patches?
+### Which blocks lit the four squares?
 
-Each frame `t` reserves **2,048 addresses for eight-byte slices**, starting at `2048 × (t mod 2²¹)`. The [address calculation](src/airgap_inner_fec.hpp#L820-L831) uses 21 bits of the frame number and 11 bits for the offset. The address range repeats after `2^21` frame numbers (2,097,152 frames).
+Each frame `t` reserves **2,048 addresses for eight-byte slices**, starting at `2048 × (t mod 2²¹)`. The [address calculation](src/airgap_inner_fec.hpp#L841-L853) uses 21 frame bits and 11 offset bits. Both endpoints reduce each slice address modulo `0xFFFFFFE0` before mapping it to a packet, including the second slice of an `H16` word. The frame ranges repeat every 2,097,152 frames.
 
 The sender fills a consecutive prefix of the range and leaves the rest unused. `S-1` deliberately reuses the first frame's slice addresses throughout each group of four frames. For example, frames 0 through 3 share the same `S-1` addresses even as the other shells advance.
 
 In Universal frame 0, two slices go to `S-1` and sixteen go to `Sfar`. Of the 195 pairs in `S1`, eleven carry descriptors and the other 184 take two slices each. That puts the first `S2` data word at `2 + 16 + 184 × 2 = 386`.
 
-Tile 0 has a descriptor in `Sub0`, so tile 1 gets that first data word. Here are the actual slices for the [four patches](#1-read-two-signs-by-hand). Each row produces a whole codeword, and the example reads sign 6 of each.
+Tile 0 has a descriptor in `Sub0`, so tile 1 gets that first data word. Here are the actual slices for the [four squares](#1-read-two-signs-by-hand). Each row produces a whole codeword, and the example reads sign 8 of each.
 
 | Frame | Tile 1 word | Slice numbers | First eight bytes, hex |
 | --- | --- | --- | --- |
@@ -458,15 +458,17 @@ Within a frame, skip bootstrap words and assign addresses in this order. Within 
 
 For a block of `B` bytes, divide the slice number by `B / 8`. The quotient is the Wirehair packet number and the remainder is the position inside the packet. For example, with 32-byte blocks, slices 12, 13, 14 and 15 make packet 3.
 
-The receiver can stage 32 partial large packets, indexed by the low five packet-number bits. A collision can evict an incomplete packet, so one missing slice can cost a whole packet. Later repairs give the receiver another chance.
+For blocks larger than eight bytes, the [receiver](src/airgap_continuous.cpp#L5271-L5332) can hold **64 partial packets** in eight sets of eight. The low three packet ID bits select the set. A slice updates its matching entry or takes an empty slot. If the set is full, the receiver replaces its least recently used entry.
+
+Two 64-bit masks track up to 128 slices per packet. Once all slices arrive, the receiver releases the slot and submits the packet. An aligned two-slice word that fills a 16-byte block can go directly to the packet filter.
 
 </details>
 
 ### When is the transfer complete?
 
-The [receiver](src/airgap_receiver.cpp#L221-L279) filters duplicates and hands complete packets to Wirehair. It remembers every packet number below 262,144.
+The [receiver](src/airgap_receiver.cpp#L231-L285) filters duplicates and hands complete packets to Wirehair. It remembers every packet number below 262,144.
 
-For higher packet numbers the receiver keeps an exact set in the space reserved for the output. Its `2 × (K + 64)` slots allow linear probing when two numbers hash to the same position. A repeat adds nothing to the count.
+For higher packet numbers the receiver keeps an exact set in the space reserved for the output. Its `2 × (K + 64)` slots allow linear probing when two numbers hash to the same position. A repeat adds nothing to the count. If the table fills, the receiver skips new high IDs without marking the transfer corrupt. It can still accept unseen IDs below 262,144.
 
 Reaching `K` packets is necessary, but the repairs may still leave an unknown block undetermined. Keep sending new images until the decoder solves the system.
 
@@ -475,7 +477,7 @@ AirGap checks the reconstructed manifest, length, profile and session epoch, the
 <details>
 <summary>What does the sender see when the photo arrives?</summary>
 
-The receiver can draw a [return card](src/airgap_common.cpp#L544) with two bullseyes and an 8 × 8 array of bits between them. Each bit is a pair of patches. A brighter left patch means one, a brighter right patch means zero.
+The receiver can draw a [return card](src/airgap_common.cpp#L544) with two bullseyes and an 8 × 8 array of bits between them. Each bit is a pair of squares. A brighter left patch means one, a brighter right patch means zero.
 
 Start at the top left and read across each row, least significant bit first. The first four rows form a status word. For the sample JPEG with Universal and the default seed, the word changes from `0x5252a511` while locked and receiving to `0x2daaa531` on completion.
 
