@@ -213,7 +213,7 @@ int main(int argc, char **argv) {
       CHECK(!s0_frames && !st.units_decoded_this_frame && !d.fseq_delta);
       CHECK(d.hdr_phases_valid == 1 && !d.hdr_phase0_fseq && !d.level_snr_db[2]);
       if (view == View::Sweep) CHECK(st.unique_blocks_collected > 1600);
-      else CHECK(rejected == 108 && d.level_rejected_total[2] == 12 && d.level_rejected_total[5] == 96);
+      else CHECK(rejected == 84 && d.level_rejected_total[2] == 12 && d.level_rejected_total[5] == 72);
       // A fresh lock with new decodes followed by a blank must clear frame-local data.
       CHECK(rx.reset() == AIRGAP_OK);
       CHECK(rx.push_frame(airgap::image(AIRGAP_PIXFMT_GRAY8, out.data(), N, N, N), &st) == AIRGAP_NEED_MORE);

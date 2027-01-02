@@ -47,7 +47,7 @@ extern "C" int check_inner() {
     }
     for (bool strict : {false, true}) {
       auto opts = bobcat_decode_opts_default();
-      opts.flags = BOBCAT_FLAG_LOW_RAM_32K | (strict ? BOBCAT_FLAG_GREEDY_ONLY : 0u);
+      opts.flags = InnerFecWorkspace::kBobcatDecodeFlags | (strict ? BOBCAT_FLAG_GREEDY_ONLY : 0u);
       opts.effort = strict ? BOBCAT_EFFORT_ULTRA_FAST : BOBCAT_EFFORT_FAST;
       // Force budget exhaustion on rejected clean words as well as noisy trials.
       opts.max_verify_calls = strict ? 1 : (frame < 3 ? 2 : 8);

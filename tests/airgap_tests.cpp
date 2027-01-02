@@ -10,6 +10,7 @@ template<class T> static const T *address(const T &value) { return &value; }
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -1467,6 +1468,99 @@ static void test_peak_cutoff_and_lowres_collar_staging() {
   std::printf("  [PASS] Peak bucket nth_element cutoff & <=600x360 collar staging recovery\n");
 }
 
+void test_scaled_1080p_phone_view_latency_and_goodput() {
+  // Permanent native regression gate for the 1080p 60%-scaled phone scene (1152x665 active
+  // pattern inside 1920x1080, ~44.3 px/tile) where S2 (224,168) Circular12 soft decoding runs.
+  // Verifies fast goodput (<= 7 frames for 64 KiB), bit-exact SIMD == Scalar parity,
+  // zero hot-path allocations, and bounded steady-state per-frame decode latency.
+  constexpr uint32_t W = 1920u, H = 1080u;
+  constexpr uint32_t w = 1152u, h = 665u;
+  constexpr uint32_t ox = (W - w) / 2u, oy = (H - h) / 2u;
+
+  std::vector<uint8_t> payload(65536u);
+  uint64_t rng = 0x108060A1B2C3D4E5ULL;
+  for (auto &b : payload) b = static_cast<uint8_t>(next_rng(rng));
+
+  auto scfg = airgap::sender_config();
+  scfg.display_profile = AIRGAP_DISPLAY_UNIVERSAL;
+  scfg.session_seed = 12345u;
+  scfg.max_camera_width = W;
+  scfg.max_camera_height = H;
+  scfg.max_transfer_bytes = 131072u;
+
+  auto rcfg_simd = airgap::receiver_config(scfg);
+  rcfg_simd.backend = AIRGAP_BACKEND_AUTO;
+  auto rcfg_scal = rcfg_simd;
+  rcfg_scal.backend = AIRGAP_BACKEND_SCALAR;
+
+  AlignedBuf send_buf(airgap::sender_workspace_bytes(scfg, payload.size()).value);
+  AlignedBuf rx_simd_buf(airgap::receiver_workspace_bytes(rcfg_simd).value);
+  AlignedBuf rx_scal_buf(airgap::receiver_workspace_bytes(rcfg_scal).value);
+
+  airgap::SenderView tx;
+  airgap::ReceiverView rx_simd, rx_scal;
+  CHECK(tx.init(scfg, payload, "phone1080p.bin", send_buf.span()) == AIRGAP_OK);
+  CHECK(rx_simd.init(rcfg_simd, rx_simd_buf.span()) == AIRGAP_OK);
+  CHECK(rx_scal.init(rcfg_scal, rx_scal_buf.span()) == AIRGAP_OK);
+
+  std::vector<uint8_t> tx_gray(AIRGAP_DEFAULT_WIDTH * AIRGAP_DEFAULT_HEIGHT);
+  std::vector<uint8_t> cam_gray(W * H);
+  std::vector<double> simd_ms;
+  uint32_t caps = 0u;
+  bool done_simd = false, done_scal = false;
+
+  for (uint32_t f = 0u; f < 10u && (!done_simd || !done_scal); ++f) {
+    CHECK(tx.render_frame(f, airgap::canvas(AIRGAP_PIXFMT_GRAY8, tx_gray, AIRGAP_DEFAULT_WIDTH)) == AIRGAP_OK);
+    std::fill(cam_gray.begin(), cam_gray.end(), uint8_t(64u));
+    for (uint32_t y = 0u; y < h; ++y) {
+      const float sy = (float(y) + 0.5f) * float(AIRGAP_DEFAULT_HEIGHT) / float(h) - 0.5f;
+      const uint32_t Y = static_cast<uint32_t>(std::max(0.0f, std::min(float(AIRGAP_DEFAULT_HEIGHT - 2u), sy)));
+      const float dy = sy - float(Y);
+      uint8_t *dst = cam_gray.data() + (oy + y) * W + ox;
+      const uint8_t *r0 = tx_gray.data() + Y * AIRGAP_DEFAULT_WIDTH;
+      const uint8_t *r1 = r0 + AIRGAP_DEFAULT_WIDTH;
+      for (uint32_t u = 0u; u < w; ++u) {
+        const float sx = (float(u) + 0.5f) * float(AIRGAP_DEFAULT_WIDTH) / float(w) - 0.5f;
+        const uint32_t X = static_cast<uint32_t>(std::max(0.0f, std::min(float(AIRGAP_DEFAULT_WIDTH - 2u), sx)));
+        const float dx = sx - float(X);
+        const float v = (float(r0[X]) * (1.0f - dx) + float(r0[X + 1u]) * dx) * (1.0f - dy) +
+                        (float(r1[X]) * (1.0f - dx) + float(r1[X + 1u]) * dx) * dy;
+        dst[u] = static_cast<uint8_t>(std::max(0.0f, std::min(255.0f, std::round(v))));
+      }
+    }
+
+    airgap_frame_stats_t st_s{}, st_c{};
+    const auto img = airgap::image(AIRGAP_PIXFMT_GRAY8, cam_gray.data(), W, H, W);
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto rc_s = rx_simd.push_frame(img, &st_s);
+    const auto t1 = std::chrono::steady_clock::now();
+    const auto rc_c = rx_scal.push_frame(img, &st_c);
+    simd_ms.push_back(std::chrono::duration<double, std::milli>(t1 - t0).count());
+
+    CHECK(rc_s == rc_c);
+    CHECK(rc_s == AIRGAP_NEED_MORE || rc_s == AIRGAP_COMPLETE);
+    CHECK(st_s.anchors_detected == st_c.anchors_detected);
+    CHECK(st_s.unique_blocks_collected == st_c.unique_blocks_collected);
+    ++caps;
+    if (rc_s == AIRGAP_COMPLETE) done_simd = true;
+    if (rc_c == AIRGAP_COMPLETE) done_scal = true;
+  }
+
+  CHECK(done_simd && done_scal && caps <= 7u);
+  std::vector<uint8_t> rec_s(payload.size()), rec_c(payload.size());
+  size_t len_s = 0u, len_c = 0u;
+  CHECK(rx_simd.copy_payload(rec_s, len_s) == AIRGAP_OK && len_s == payload.size() && rec_s == payload);
+  CHECK(rx_scal.copy_payload(rec_c, len_c) == AIRGAP_OK && len_c == payload.size() && rec_c == payload);
+  CHECK(rx_simd_buf.ptr[rx_simd_buf.len] == 0xA5u && rx_scal_buf.ptr[rx_scal_buf.len] == 0xA5u);
+
+  std::vector<double> steady(simd_ms.begin() + 1, simd_ms.end());
+  std::sort(steady.begin(), steady.end());
+  const double p50 = steady.empty() ? simd_ms[0] : steady[steady.size() / 2u];
+  CHECK(p50 <= 40.0);
+  std::printf("  [PASS] Scaled 1080p Phone View (1152x665 64 KiB in %u caps, acq=%.2fms p50=%.2fms): SIMD == Scalar Clean\n",
+              caps, simd_ms[0], p50);
+}
+
 
 } // namespace
 
@@ -1481,6 +1575,7 @@ int main() {
   test_closeup_crop_and_live_iphone_lock();
   test_tilted_portrait_1080x1920_and_fseq_jump();
   test_closeup_768_partial_crop_static_and_streaming();
+  test_scaled_1080p_phone_view_latency_and_goodput();
   test_r6_100k_hostile_frames_and_1m_siphash_gate();
   std::printf("=== ALL AIRGAP_1.0 UNIT & 104,000-FRAME ADVERSARIAL FUZZ GATES PASSED 100%% ===\n");
   return 0;

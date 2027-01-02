@@ -1089,6 +1089,78 @@ async function main() {
       rxPhotoSimd.destroy();
       rxPhotoScal.destroy();
     }
+
+    // 7c. Permanent Regression Gate: Scaled 1080p Phone View (1152x665 active pattern inside 1920x1080,
+    //     ~44.3 px/tile) recovering web/secret-photo.jpg (59,437 B, 7,438 blocks) with bounded Stage-2 latency
+    //     and bit-exact SIMD128 == Scalar parity (prevents Bobcat-2.0 Circular12 escalation regressions).
+    {
+      const W = 1920, H = 1080;
+      const w = Math.round(AIRGAP_DEFAULT_WIDTH * 0.6923077); // 1152
+      const h = Math.round(AIRGAP_DEFAULT_HEIGHT * 0.6923077); // 665
+      const ox = Math.floor((W - w) / 2), oy = Math.floor((H - h) / 2);
+      const txPhone = modSimd.createSender(photoBytes, {
+        displayProfile: AirgapDisplayProfile.UNIVERSAL,
+        sessionSeed: 12345,
+        filename: "secretphoto.jpg",
+      });
+      const rxPhoneSimd = modSimd.createReceiver({ maxCameraWidth: W, maxCameraHeight: H, maxTransferBytes: 131072 });
+      const rxPhoneScal = modScal.createReceiver({ maxCameraWidth: W, maxCameraHeight: H, maxTransferBytes: 131072 });
+      const cam1080 = new Uint8Array(W * H * 4);
+      const camU32 = new Uint32Array(cam1080.buffer);
+      try {
+        let doneS = false, doneC = false, caps = 0;
+        const simdMs = [];
+        for (let f = 0; f < 8 && (!doneS || !doneC); f++) {
+          const rendered = txPhone.renderFrame(f);
+          const srcU32 = new Uint32Array(rendered.buffer, rendered.byteOffset, rendered.byteLength / 4);
+          camU32.fill(0xff404040);
+          for (let y = 0; y < h; y++) {
+            const sy = (y + 0.5) * AIRGAP_DEFAULT_HEIGHT / h - 0.5;
+            const Y = sy | 0, dy = sy - Y;
+            const rowOff = (oy + y) * W + ox;
+            for (let u = 0; u < w; u++) {
+              const sx = (u + 0.5) * AIRGAP_DEFAULT_WIDTH / w - 0.5;
+              const X = sx | 0, dx = sx - X, ix = Y * AIRGAP_DEFAULT_WIDTH + X;
+              const v = Math.round(
+                ((srcU32[ix] & 255) * (1 - dx) + (srcU32[ix + 1] & 255) * dx) * (1 - dy) +
+                ((srcU32[ix + AIRGAP_DEFAULT_WIDTH] & 255) * (1 - dx) + (srcU32[ix + AIRGAP_DEFAULT_WIDTH + 1] & 255) * dx) * dy
+              );
+              camU32[rowOff + u] = 0xff000000 + 65793 * v;
+            }
+          }
+          const t0 = performance.now();
+          const stS = rxPhoneSimd.pushFrame(cam1080, W, H, AirgapPixelFormat.RGBA32, 0, f === 0);
+          simdMs.push(performance.now() - t0);
+          const stC = rxPhoneScal.pushFrame(cam1080, W, H, AirgapPixelFormat.RGBA32, 0, f === 0);
+          ensure(
+            stS.status === stC.status &&
+            stS.anchorsDetected === stC.anchorsDetected &&
+            stS.uniqueBlocksCollected === stC.uniqueBlocksCollected,
+            `Scaled 1080p phone view SIMD128 != Scalar at f=${f}`
+          );
+          caps++;
+          if (stS.status === AirgapStatus.COMPLETE) doneS = true;
+          if (stC.status === AirgapStatus.COMPLETE) doneC = true;
+        }
+        ensure(doneS && doneC && caps <= 6, `Scaled 1080p phone view failed/slow goodput (done=${doneS}/${doneC}, caps=${caps})`);
+        ensure(Buffer.compare(rxPhoneSimd.copyPayload(), photoBytes) === 0, "Scaled 1080p SIMD128 payload mismatch");
+        ensure(Buffer.compare(rxPhoneScal.copyPayload(), photoBytes) === 0, "Scaled 1080p Scalar payload mismatch");
+        const steady = simdMs.slice(1).sort((a, b) => a - b);
+        const p50 = steady.length ? steady[Math.floor(steady.length / 2)] : simdMs[0];
+        const totalMs = simdMs.reduce((a, b) => a + b, 0);
+        // Guard against 5x-8x Circular12 soft-decode regressions (broken build took ~165ms/frame, ~654ms total).
+        ensure(p50 <= 90.0 && totalMs <= 480.0,
+          `Scaled 1080p phone view WASM latency regression: acq=${simdMs[0].toFixed(1)}ms p50=${p50.toFixed(1)}ms total=${totalMs.toFixed(1)}ms`);
+        console.log(
+          `  WASM Scaled 1080p Phone View (1152x665 secret-photo.jpg in ${caps} caps: ` +
+          `acq=${simdMs[0].toFixed(1)}ms p50=${p50.toFixed(1)}ms total=${totalMs.toFixed(1)}ms): SIMD128 == Scalar PASS`
+        );
+      } finally {
+        txPhone.destroy();
+        rxPhoneSimd.destroy();
+        rxPhoneScal.destroy();
+      }
+    }
   }
 
   console.log("test_node.mjs: ALL AIRGAP_1.0 WASM SIMD128 == SCALAR & HOSTILE CONTRACT GATES PASSED");

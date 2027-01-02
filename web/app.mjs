@@ -308,6 +308,8 @@ let rxPreviewRecovery = null;
 let rxStartedMs = 0;
 let rxLoopMs = 0;
 let rxBusySince = null;
+const workerSamples = [];
+let fallbackCount = 0, dropCount = 0;
 let rxFrameErrors = 0;
 let rxWarning = "";
 let rxHistory = [];
@@ -475,6 +477,8 @@ function clearScan(keepDecoder = false) {
   lastDiagSnapshot = lastBeaconState = null;
   rxWarning = "";
   rxHistory = [];
+  workerSamples.length = 0;
+  fallbackCount = dropCount = 0;
   rxStuckTracker.reset();
   rxFramePacer.reset();
   resetFraming();
@@ -941,7 +945,10 @@ async function initRxWorker(wasmBytes) {
         if (msg.gen !== rxCamGen) return;
         if (msg.type === "useImageData" || msg.type === "frameDropped") {
           rxDiscontinuity = true;
-          if (msg.type === "useImageData") transferVideoFrames = false;
+          if (msg.type === "useImageData") {
+            ++fallbackCount;
+            transferVideoFrames = false;
+          } else ++dropCount;
           rxWorkerBusy = false;
           rxBusySince = null;
           return;
@@ -959,6 +966,14 @@ async function initRxWorker(wasmBytes) {
         } else if (msg.type === "frameResult" && rxRunning) {
           rxWorkerBusy = false;
           rxBusySince = null;
+          if (Number.isFinite(msg.perf?.start)) {
+            const elapsed = performance.now() - msg.perf.start;
+            const slack = elapsed - msg.perf.main - msg.perf.worker;
+            workerSamples.push({ ...msg.perf, elapsed, slack, push: msg.wasmMs,
+              w: msg.width, h: msg.height, anchors: msg.st.anchorsDetected,
+              blocks: msg.st.uniqueBlocksCollected });
+            if (workerSamples.length > 120) workerSamples.shift();
+          }
           rxFrameErrors = 0;
           const bytes = msg.payloadBuf instanceof ArrayBuffer ? new Uint8Array(msg.payloadBuf) : null;
           try {
@@ -1794,6 +1809,7 @@ function postCameraFrame(w, h, start) {
       rxWorker.postMessage(frameMessage, frameTransfers);
       return;
     } catch {
+      ++fallbackCount;
       transferVideoFrames = false;
     } finally {
       frameMessage.frame?.close();
@@ -1848,6 +1864,8 @@ function rxCameraLoop() {
       const tGrab0 = performance.now();
       drawCamera(preview, previewContext, video, camMeta);
       if (useWorker) {
+        frameMessage.start = tGrab0;
+        frameMessage.draw = performance.now() - tGrab0;
         frameMessage.gen = rxCamGen;
         frameMessage.width = cw;
         frameMessage.height = ch;
@@ -2293,6 +2311,8 @@ function scanSnapshot() {
       roiDisabledForSession: rxRoiDisabledForSession,
       workerError: rxWorkerError, droppedBusyFrames: rxWorkerDroppedFrames,
     },
+    workerSamples, fallbackCount, dropCount,
+    wasm: resolvedWasmUrl?.pathname.split("/").pop(),
     recent: rxHistory,
   };
 }

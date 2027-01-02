@@ -173,8 +173,8 @@ inline constexpr InnerProfileSpec kInnerSpecs[3] = {
 
 // One immutable plan per profile, outside the receiver's transient image buffers.
 struct alignas(BOBCAT_WORKSPACE_ALIGN) InnerPlans {
-  // Covers the shared 2048-bit build as well as the standalone 256-bit build.
-  static constexpr size_t capacity = 6976;
+  // Covers the shared 2048-bit build (with H16 dual-OSD table) as well as the standalone 256-bit build.
+  static constexpr size_t capacity = 9216;
   static_assert(capacity % BOBCAT_WORKSPACE_ALIGN == 0);
   uint8_t data[3][capacity];
 
@@ -192,8 +192,8 @@ struct alignas(BOBCAT_WORKSPACE_ALIGN) InnerPlans {
 };
 
 struct alignas(64) InnerFecWorkspace {
-  static constexpr size_t   kBobcatScratchBytes = BOBCAT_SCRATCH_MAX_LOW_RAM_32K_BYTES;
-  static constexpr uint32_t kBobcatDecodeFlags  = BOBCAT_FLAG_LOW_RAM_32K;
+  static constexpr size_t   kBobcatScratchBytes = BOBCAT_SCRATCH_MAX_DEFAULT_BYTES;
+  static constexpr uint32_t kBobcatDecodeFlags  = 0u;
 
   alignas(64) uint8_t bobcat_scratch[kBobcatScratchBytes];
   int8_t  llr_q4[224];
@@ -202,17 +202,18 @@ struct alignas(64) InnerFecWorkspace {
 static_assert(alignof(InnerFecWorkspace) % BOBCAT_WORKSPACE_ALIGN == 0);
 static_assert(offsetof(InnerFecWorkspace, bobcat_scratch) % BOBCAT_WORKSPACE_ALIGN == 0);
 
-// Validate both decode paths once, before accepting a receiver arena.
+// Validate the decode paths once, before accepting a receiver arena.
 inline bool inner_workspace_supported() noexcept {
-  constexpr auto low = InnerFecWorkspace::kBobcatDecodeFlags;
+  constexpr auto flags = InnerFecWorkspace::kBobcatDecodeFlags;
   if (bobcat_workspace_alignment() != BOBCAT_WORKSPACE_ALIGN) return false;
   for (const auto &spec : kInnerSpecs) {
-    const auto fits = [&](bobcat_effort_t effort, uint32_t flags) {
-      const auto bytes = bobcat_scratch_bytes(spec.N, spec.K_info, effort, flags);
+    const auto fits = [&](bobcat_effort_t effort, uint32_t options) {
+      const auto bytes = bobcat_scratch_bytes(spec.N, spec.K_info, effort, options);
       return bytes && bytes <= InnerFecWorkspace::kBobcatScratchBytes;
     };
-    if (!fits(BOBCAT_EFFORT_ULTRA_FAST, low | BOBCAT_FLAG_GREEDY_ONLY) ||
-        !fits(BOBCAT_EFFORT_FAST, low)) return false;
+    if (!fits(BOBCAT_EFFORT_ULTRA_FAST, flags | BOBCAT_FLAG_GREEDY_ONLY) ||
+        !fits(BOBCAT_EFFORT_ULTRA_FAST, flags) ||
+        !fits(BOBCAT_EFFORT_FAST, flags)) return false;
   }
   return true;
 }

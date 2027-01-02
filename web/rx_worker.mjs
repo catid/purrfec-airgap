@@ -145,6 +145,8 @@ self.addEventListener("message", async (ev) => {
   }
 
   if (msg.type === "frame") {
+    const entered = performance.now();
+    const main = msg.grabMs || 0;
     const frame = msg.frame;
     try {
       // Control messages can advance the epoch while copyTo owns pixels.
@@ -228,6 +230,12 @@ self.addEventListener("message", async (ev) => {
       self.postMessage(
         {
           type: "frameResult",
+          perf: {
+            start: msg.start, draw: msg.draw, main,
+            path: frame ? frame.format : "ImageData",
+            videoCopy: (msg.grabMs || 0) - main,
+            worker: performance.now() - entered,
+          },
           gen: msg.gen,
           width: w,
           height: h,

@@ -87,7 +87,7 @@ void profile(unsigned id, uint8_t *arena) {
     return rc;
   };
 
-  constexpr auto low = InnerFecWorkspace::kBobcatDecodeFlags;
+  constexpr auto low = BOBCAT_FLAG_LOW_RAM_32K;
   constexpr auto greedy = BOBCAT_FLAG_GREEDY_ONLY;
   for (auto effort : {BOBCAT_EFFORT_ULTRA_FAST, BOBCAT_EFFORT_FAST, BOBCAT_EFFORT_BALANCED, BOBCAT_EFFORT_DEEP}) {
     opts.effort = effort;

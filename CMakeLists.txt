@@ -32,7 +32,7 @@ option(AIRGAP_ENABLE_ZERO_ALLOC_WRAP "Enable Linux --wrap=malloc zero-allocation
 set(AIRGAP_WIREHAIR_DIR "" CACHE PATH "Optional local source path to catid/wirehair")
 set(AIRGAP_WIREHAIR_TAG "4d0fdcdfd2974c676aa8d959fb4ee4ee9bd0cebe" CACHE STRING "Git revision for the bundled Wirehair dependency")
 set(AIRGAP_BOBCAT_DIR "" CACHE PATH "Optional local source path to catid/bobcat")
-set(AIRGAP_BOBCAT_TAG "8a5f8ccc7208289f8b54ed353759292c1b8ce47e" CACHE STRING "Git revision for the bundled Bobcat dependency")
+set(AIRGAP_BOBCAT_TAG "132a4b22c91a2c2d90fede35518027e8209239e8" CACHE STRING "Git revision for the bundled Bobcat dependency")
 
 if(_airgap_top_level AND AIRGAP_BUILD_TESTS)
   include(CTest)

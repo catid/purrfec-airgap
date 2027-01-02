@@ -357,8 +357,9 @@ struct ConvergedUnit {
   uint8_t  unit_kind;
   uint8_t  verified;
   uint8_t  num_cands;
+  uint8_t  pad;
+  uint16_t unver_slot;
   uint8_t  pay32[16];
-  uint8_t  raw_cands[4][38];
 };
 
 struct ContinuousTransientHdr {
@@ -397,11 +398,19 @@ struct ContinuousPhase1Scratch {
 };
 
 struct ContinuousPhase2Scratch {
-  alignas(64) int16_t dpw_in[4u * 4096u];
-  alignas(64) int16_t dpw_modes[4u * 4096u];
-  airgap::inner::InnerFecWorkspace inner_ws;
+  // dpw_in/dpw_modes are used strictly during resample_visible_tiles() before Bobcat inner decoding.
+  struct DpwBuf {
+    alignas(64) int16_t in[4u * 4096u];
+    alignas(64) int16_t modes[4u * 4096u];
+  };
+  union {
+    DpwBuf dpw;
+    airgap::inner::InnerFecWorkspace inner_ws;
+  };
   ConvergedUnit conv[1792];
   uint32_t      num_conv;
+  uint32_t      num_unver;
+  uint8_t       unver_cands[256][4][38];
   int8_t        tile_m16_q7[kNumTiles * 672u];
 };
 
@@ -2776,9 +2785,9 @@ static void resample_visible_tiles(
   auto flush_s2_dpw_batch = [&]() noexcept {
     if (dpw_batch_n == 0u) return;
     if (dpw_batch_n >= 2u) {
-      kt->dpw_tree64_batch_q12(p2.dpw_in, p2.dpw_modes, dpw_batch_n);
+      kt->dpw_tree64_batch_q12(p2.dpw.in, p2.dpw.modes, dpw_batch_n);
     } else {
-      kt->dpw_tree64_q12(p2.dpw_in, p2.dpw_modes);
+      kt->dpw_tree64_q12(p2.dpw.in, p2.dpw.modes);
     }
     for (uint32_t bi = 0u; bi < dpw_batch_n; ++bi) {
       const uint32_t tidx = dpw_batch_tidx[bi];
@@ -2786,7 +2795,7 @@ static void resample_visible_tiles(
       const uint32_t tx = tidx % kTilesX;
       const uint32_t qy = (ty < 14u) ? (ty & 1u) : 1u;
       const uint32_t qx = tx & 1u;
-      const int16_t *modes = p2.dpw_modes + static_cast<size_t>(bi) * 4096u;
+      const int16_t *modes = p2.dpw.modes + static_cast<size_t>(bi) * 4096u;
       int8_t *m_dst = p2.tile_m16_q7 + static_cast<size_t>(tidx) * 672u;
       for (uint32_t c = 0u; c < 56u; ++c) {
         const uint32_t cx = kLatticeTables.data_cell_cx[qy][qx][c];
@@ -2832,7 +2841,7 @@ static void resample_visible_tiles(
       project_disp_mesh(H, res_dx, res_dy, X0 + 64.0f, Y0 + 64.0f, u11, v11);
 
       int8_t *q4_dst = ps.tile_q4_q5 + static_cast<size_t>(tidx) * 224u;
-      int16_t *dpw_tile = sample_s2 ? (p2.dpw_in + static_cast<size_t>(dpw_batch_n) * 4096u) : nullptr;
+      int16_t *dpw_tile = sample_s2 ? (p2.dpw.in + static_cast<size_t>(dpw_batch_n) * 4096u) : nullptr;
       if (dpw_tile != nullptr) {
         std::memset(dpw_tile, 0, 4096u * sizeof(int16_t));
       }
@@ -4103,6 +4112,7 @@ AIRGAP_NOINLINE airgap_status_t ingest_continuous_frame(
   const uint32_t capture = receiver->diag.frames_ingested;
   expire_observations(ps, capture);
   p2.num_conv = 0u;
+  p2.num_unver = 0u;
   uint32_t mrc_combines = 0u;
   uint32_t sic_cancels  = 0u;
   uint32_t crc_rej      = 0u;
@@ -4373,11 +4383,19 @@ AIRGAP_NOINLINE airgap_status_t ingest_continuous_frame(
       cu.verified  = verified_now ? 1u : 0u;
       if (verified_now) {
         cu.num_cands = 1u;
+        cu.unver_slot = 0xFFFFu;
         std::memcpy(cu.pay32, win_pay32, 16u);
       } else {
         const uint8_t keep_c = static_cast<uint8_t>(std::min<uint32_t>(n_cands, 4u));
-        cu.num_cands = keep_c;
-        for (uint8_t p = 0u; p < keep_c; ++p) std::memcpy(cu.raw_cands[p], p2.inner_ws.dec_cands[p], 38u);
+        if (keep_c > 0u && p2.num_unver < 256u) {
+          const uint16_t us = static_cast<uint16_t>(p2.num_unver++);
+          cu.num_cands = keep_c;
+          cu.unver_slot = us;
+          for (uint8_t p = 0u; p < keep_c; ++p) std::memcpy(p2.unver_cands[us][p], p2.inner_ws.dec_cands[p], 38u);
+        } else {
+          cu.num_cands = 0u;
+          cu.unver_slot = 0xFFFFu;
+        }
       }
     } else if (!verified_now) {
       ++crc_rej;
@@ -4392,6 +4410,8 @@ AIRGAP_NOINLINE airgap_status_t ingest_continuous_frame(
     return verified_now;
   };
 
+  uint32_t s2_sub_consec_fail[2] = {};
+  uint32_t s2_sub_trellis_fails[2] = {};
   auto stage_converged_s2_224 = [&](UnitSlotI8 &slot, uint16_t uidx) noexcept -> bool {
     using namespace airgap::inner;
     if (slot.decoded != 0u) return true;
@@ -4457,12 +4477,39 @@ AIRGAP_NOINLINE airgap_status_t ingest_continuous_frame(
       if (ready && spend_esc_tokens(esc_cost, 2u)) {
         n_cands = 0u;
         bobcat_diag_t bdiag{};
-        bopts.effort = BOBCAT_EFFORT_FAST;
-        bopts.flags = InnerFecWorkspace::kBobcatDecodeFlags;
-        bopts.max_verify_calls = 8u;
+        const uint32_t sub = uidx & 1u;
+        const bool is_boot = is_bootstrap_kind(uk);
+        const bool wide_view = (vis_tiles >= 260u) && !is_boot && !want_unverified;
+        const bool osd_only = wide_view && (s2_sub_consec_fail[sub] >= 12u ||
+                              (mean_alpha < 0.08f && s2_sub_trellis_fails[sub] >= 8u));
+        if (osd_only) {
+          // Bounded wide-view tail / hopeless sub-channel: ML-ordered OSD-0/1/2 only (zero trellis burn).
+          bopts.effort = BOBCAT_EFFORT_ULTRA_FAST;
+          bopts.flags = InnerFecWorkspace::kBobcatDecodeFlags;
+          bopts.max_verify_calls = 1u;
+        } else if (wide_view && mean_alpha < 0.08f) {
+          // Wide single-phase phone view: OSD-0/1/2 + resident WAVA + bounded Engine(0) rescue.
+          bopts.effort = BOBCAT_EFFORT_ULTRA_FAST;
+          bopts.flags = InnerFecWorkspace::kBobcatDecodeFlags;
+          bopts.max_verify_calls = 4u;
+        } else if (wide_view) {
+          // Active-blend wide phone view: OSD-0/1/2 + resident WAVA + Engine(0) (v=8).
+          bopts.effort = BOBCAT_EFFORT_ULTRA_FAST;
+          bopts.flags = InnerFecWorkspace::kBobcatDecodeFlags;
+          bopts.max_verify_calls = 8u;
+        } else {
+          // Partial crops, bootstrap, or unverified epoch lock: full OSD-0/1/2 + FAST (v=8).
+          bopts.effort = BOBCAT_EFFORT_FAST;
+          bopts.flags = InnerFecWorkspace::kBobcatDecodeFlags;
+          bopts.max_verify_calls = 8u;
+        }
         verified_now = decode_inner(receiver->plans, p2.inner_ws, prof, bopts, bc_msg, &bdiag);
-        if (verified_now && bdiag.verify_calls <= 1u) {
-          refund_esc_tokens(10, 2u);
+        if (verified_now) {
+          if (!is_boot) s2_sub_consec_fail[sub] = 0u;
+          if (bdiag.verify_calls <= 1u) refund_esc_tokens(10, 2u);
+        } else if (!is_boot) {
+          ++s2_sub_consec_fail[sub];
+          if (wide_view && !osd_only) ++s2_sub_trellis_fails[sub];
         }
       }
     }
@@ -4495,11 +4542,19 @@ AIRGAP_NOINLINE airgap_status_t ingest_continuous_frame(
       cu.verified  = verified_now ? 1u : 0u;
       if (verified_now) {
         cu.num_cands = 1u;
+        cu.unver_slot = 0xFFFFu;
         std::memcpy(cu.pay32, win_pay32, 16u);
       } else {
         const uint8_t keep_c = static_cast<uint8_t>(std::min<uint32_t>(n_cands, 4u));
-        cu.num_cands = keep_c;
-        for (uint8_t p = 0u; p < keep_c; ++p) std::memcpy(cu.raw_cands[p], p2.inner_ws.dec_cands[p], 38u);
+        if (keep_c > 0u && p2.num_unver < 256u) {
+          const uint16_t us = static_cast<uint16_t>(p2.num_unver++);
+          cu.num_cands = keep_c;
+          cu.unver_slot = us;
+          for (uint8_t p = 0u; p < keep_c; ++p) std::memcpy(p2.unver_cands[us][p], p2.inner_ws.dec_cands[p], 38u);
+        } else {
+          cu.num_cands = 0u;
+          cu.unver_slot = 0xFFFFu;
+        }
       }
     } else if (!verified_now) {
       ++crc_rej;
@@ -5142,6 +5197,10 @@ AIRGAP_NOINLINE airgap_status_t ingest_continuous_frame(
     }
     if (ci0 >= 0) {
       const ConvergedUnit &cu0 = p2.conv[ci0];
+      if (cu0.unver_slot >= 256u) { ci0 = -1; }
+    }
+    if (ci0 >= 0) {
+      const ConvergedUnit &cu0 = p2.conv[ci0];
       const auto uk0 = static_cast<airgap::inner::UnitKind>(cu0.unit_kind);
       const uint8_t prof0 = airgap::inner::profile_for_kind(uk0);
       const uint32_t r0 = cu0.q_fseq & 7u;
@@ -5153,7 +5212,7 @@ AIRGAP_NOINLINE airgap_status_t ingest_continuous_frame(
         const uint16_t cq0 = (cu0.ring_kind == 4u) ? static_cast<uint16_t>(q_try0 & ~3u) : static_cast<uint16_t>(q_try0);
         airgap::inner::ValidationBudget b0{};
         if (!airgap::inner::verify_data_cand(
-                prof0, cu0.raw_cands[0], frame_cand_ep8, cq0,
+                prof0, p2.unver_cands[cu0.unver_slot][0], frame_cand_ep8, cq0,
                 static_cast<uint8_t>(cu0.ring_kind), cu0.unit_idx, b0, tmp_pay)) {
           continue;
         }
@@ -5162,7 +5221,7 @@ AIRGAP_NOINLINE airgap_status_t ingest_continuous_frame(
         for (uint32_t ci1 = static_cast<uint32_t>(ci0 + 1); ci1 < p2.num_conv && !peer_agreed; ++ci1) {
           const ConvergedUnit &cu1 = p2.conv[ci1];
           const auto uk1 = static_cast<airgap::inner::UnitKind>(cu1.unit_kind);
-          if (cu1.verified || airgap::inner::is_bootstrap_kind(uk1)) continue;
+          if (cu1.verified || airgap::inner::is_bootstrap_kind(uk1) || cu1.unver_slot >= 256u) continue;
           const uint8_t prof1 = airgap::inner::profile_for_kind(uk1);
           const uint32_t q_try1 = static_cast<uint32_t>((static_cast<int>(cu1.q_fseq) + cand_shift) & 4095);
           if (cu1.ring_kind == 3u && (q_try1 % 3u) != 0u) continue;
@@ -5171,7 +5230,7 @@ AIRGAP_NOINLINE airgap_status_t ingest_continuous_frame(
           airgap::inner::ValidationBudget b1{};
           for (uint8_t p = 0u; p < cu1.num_cands; ++p) {
             if (airgap::inner::verify_data_cand(
-                    prof1, cu1.raw_cands[p], frame_cand_ep8, cq1,
+                    prof1, p2.unver_cands[cu1.unver_slot][p], frame_cand_ep8, cq1,
                     static_cast<uint8_t>(cu1.ring_kind), cu1.unit_idx, b1, tmp_pay)) {
               peer_agreed = true;
               break;
@@ -5423,13 +5482,15 @@ AIRGAP_NOINLINE airgap_status_t ingest_continuous_frame(
     uint8_t pay32[32] = {};
     uint8_t win_idx = 0u;
     bool ok = false;
-    for (uint8_t p = 0u; p < cu.num_cands; ++p) {
-      if (airgap::inner::verify_data_cand(
-              prof, cu.raw_cands[p], frame_cand_ep8, cq12,
-              static_cast<uint8_t>(cu.ring_kind), cu.unit_idx, budget, pay32)) {
-        win_idx = p;
-        ok = true;
-        break;
+    if (cu.unver_slot < 256u) {
+      for (uint8_t p = 0u; p < cu.num_cands; ++p) {
+        if (airgap::inner::verify_data_cand(
+                prof, p2.unver_cands[cu.unver_slot][p], frame_cand_ep8, cq12,
+                static_cast<uint8_t>(cu.ring_kind), cu.unit_idx, budget, pay32)) {
+          win_idx = p;
+          ok = true;
+          break;
+        }
       }
     }
     if (!ok) {
@@ -5438,7 +5499,7 @@ AIRGAP_NOINLINE airgap_status_t ingest_continuous_frame(
       continue;
     }
 
-    mark_ring_slot_decoded(cu.ring_kind, cu.unit_idx, q_eff, uk, cu.raw_cands[win_idx]);
+    mark_ring_slot_decoded(cu.ring_kind, cu.unit_idx, q_eff, uk, p2.unver_cands[cu.unver_slot][win_idx]);
     dec_per_shell[sh_diag] += dec_inc;
     verified_dominant_phase |= q_eff == dom_fseq;
     push_inner_unit_data(cu.ring_kind, cu.unit_idx, q_eff, n_slices, pay32);
