@@ -84,6 +84,16 @@ Keep one receiver per stream. Pass each capture as an `airgap_image_t` to `airga
 
 The [native library](docs/INTEGRATION.md) exposes 23 C99 functions under `AIRGAP_1.0` and a header-only C++20 wrapper. Each handle reuses a caller-owned, 64-byte-aligned workspace so native frame processing makes no heap allocations. The library selects [SIMD kernels](simd_details.md) at runtime.
 
+## Credits
+
+Christopher A. Taylor created AirGap as part of [PurrFEC](https://purrfec.com/). AI research tools (including Google Gemini and OpenAI models) assisted with algorithm exploration, proof search and benchmarking; the [11 Lean 4 theorems](proofs/airgap_bounds/README.md) are machine-checked and all implementations are independently tested and verified.
+
+Main references:
+
+- **[Bobcat](https://github.com/catid/bobcat)** ([Zenodo](https://doi.org/10.5281/zenodo.25764168)) and **[Wirehair](https://github.com/catid/wirehair)** ([Zenodo](https://doi.org/10.5281/zenodo.25497474)) — Inner soft-decision bit-FEC and outer fountain coding.
+- **Luby (2002) and Shokrollahi (2006)** — Rateless fountain coding concepts for lossy broadcast and one-way channels.
+- **Hartley & Zisserman (2003)** — Direct linear transformation (DLT) planar homography estimation and projective geometry for screen-to-camera tracking.
+
 ## License
 
-AirGap (`purrfec-airgap`) is distributed under the [BSD 3-Clause License](LICENSE). See the [patent notes](PATENTS.md).
+AirGap (`purrfec-airgap`) is released under the [BSD-3-Clause license](LICENSE) with an irrevocable [patent grant and non-assertion pledge](PATENTS.md).
